@@ -35,12 +35,16 @@ internal sealed class CilCompiler(CompilerOptions options)
     // entry points) go to further internal classes, also named Program (in namespaces LlvmNet.Methods<n>). Exports and
     // the entry methods stay on Program, whose type initializer every entry into the image runs first, and take its room
     // first (ProgramMethods); the methods are internal rather than private so they can call one another across these
-    // classes.
+    // classes. A library with more exports than Program holds spreads them over Program and up to 255 further public
+    // classes by a hash of each export's name (ExportClassIndex, BE-50).
     private const int MethodsPerType = 32768;
     private const int MethodsInType = 65535;
+    private const int ExportClasses = 256;
     private readonly List<TypeBuilder> methodHolders = [];
     private int methodsInHolder;
     private int programMethods;
+    // Program01 to ProgramFF by their index, in a library whose exports do not fit Program; null in any other image.
+    private TypeBuilder?[]? exportClasses;
     internal HostInterop? Host { get; private set; }
     internal bool TrapMissingArguments => options.TrapMissingArguments;
     internal bool CheckIndirectCalls => options.CheckIndirectCalls;
@@ -451,14 +455,16 @@ internal sealed class CilCompiler(CompilerOptions options)
             // visibility attributes decide, as for a native library); the rest, and everything in an executable, is private.
             bool exported = options.Library && Llvm.IsExported(function) && (options.EmbeddedExports is null || options.EmbeddedExports.Contains(Llvm.Name(function)));
             // A library that embeds the C library, or whose function returns a vector of at most 16 bytes, exports a
-            // wrapper (ExportWrapper) of the function, which the library's own code calls directly.
-            bool wrapped = exported && (options.EmbedLibc || Types.ReturnsBytes(Llvm.LLVMGetReturnType(signature)));
+            // wrapper (ExportWrapper) of the function, which the library's own code calls directly; so does a library
+            // for an export that its size puts in a class other than Program (BE-50).
+            TypeBuilder exportClass = exported ? ExportClass(Llvm.Name(function)) : Program;
+            bool wrapped = exported && (options.EmbedLibc || Types.ReturnsBytes(Llvm.LLVMGetReturnType(signature)) || exportClass != Program);
             MethodBuilder method;
             try
             {
                 method = (exported && !wrapped ? Program : MethodHolder()).DefineMethod(Llvm.Name(function), (exported && !wrapped ? MethodAttributes.Public : MethodAttributes.Assembly) | MethodAttributes.Static,
                     Types.Return(Llvm.LLVMGetReturnType(signature)), Types.Parameters(signature));
-                if (wrapped) exportWrappers[function] = ExportWrapper(Llvm.Name(function), function, method);
+                if (wrapped) exportWrappers[function] = ExportWrapper(exportClass, Llvm.Name(function), function, method);
             }
             catch (Exception error) { throw CompilationError.InFunction(error, function); }
             if (exported) (wrapped ? exportWrappers[function] : method).SetCustomAttribute(new CustomAttributeBuilder(typeof(CExportAttribute).GetConstructor([typeof(string)])!, [Llvm.Name(function)]));
@@ -467,7 +473,8 @@ internal sealed class CilCompiler(CompilerOptions options)
         for (nint alias = Llvm.LLVMGetFirstGlobalAlias(module); alias != 0; alias = Llvm.LLVMGetNextGlobalAlias(alias))
         {
             // Library builds export each public alias of a function under its own name too: on the function's export,
-            // or, for a static or hidden function, on a wrapper of the alias's name (BE-49).
+            // in its class, or, for a static or hidden function, on a wrapper of the alias's name, in the alias's class
+            // (BE-49, BE-50).
             nint aliasee = ResolveAlias(alias);
             if (!options.Library || !Llvm.IsExported(alias) || options.EmbeddedExports is not null && !options.EmbeddedExports.Contains(Llvm.Name(alias)) ||
                 !Methods.TryGetValue(aliasee, out MethodInfo? aliased) || aliased is not MethodBuilder builder)
@@ -475,7 +482,7 @@ internal sealed class CilCompiler(CompilerOptions options)
             MethodBuilder export = exportWrappers.GetValueOrDefault(aliasee) ?? builder;
             if (!export.IsPublic)
             {
-                try { export = ExportWrapper(Llvm.Name(alias), aliasee, builder); }
+                try { export = ExportWrapper(ExportClass(Llvm.Name(alias)), Llvm.Name(alias), aliasee, builder); }
                 catch (Exception error) { throw CompilationError.InFunction(error, aliasee); }
             }
             export.SetCustomAttribute(new CustomAttributeBuilder(typeof(CExportAttribute).GetConstructor([typeof(string)])!, [Llvm.Name(alias)]));
@@ -512,7 +519,7 @@ internal sealed class CilCompiler(CompilerOptions options)
         if (main is null && !options.Library)
             throw new NotSupportedException("No main function found.");
         MethodBuilder? entry = options.Library ? null : EmitStartup(cilModule, EmitEntry(main!));
-        foreach (TypeBuilder holder in fieldHolders.Concat(methodHolders).Distinct())
+        foreach (TypeBuilder holder in fieldHolders.Concat(methodHolders).Concat((exportClasses ?? []).OfType<TypeBuilder>()).Distinct())
             holder.CreateType();
         calliHelper?.CreateType();
         MetadataBuilder metadata = assembly.GenerateMetadata(out BlobBuilder ilStream, out BlobBuilder fieldData);
@@ -605,19 +612,75 @@ internal sealed class CilCompiler(CompilerOptions options)
     /// library, one public method (the function or its wrapper) per exported definition and one per public alias. Internal
     /// methods leave Program for further classes once these and they fill <see cref="MethodsPerType"/>, so that a library
     /// with tens of thousands of exports still loads (BE-49).
+    /// <para>
+    /// A library whose exports do not all fit Program (more than 65,527) places each export method in the class its name
+    /// hashes to (<see cref="ExportClassIndex"/>): Program keeps those of class 0 and the others go to the public classes
+    /// Program01 to ProgramFF, which this defines (BE-50). An export method is an exported function's, named by the
+    /// function, or the wrapper of an exported alias of a static or hidden function, named by the alias; an alias of an
+    /// exported function adds its name to the function's method, in that method's class.
+    /// </para>
     /// </summary>
     private int ProgramMethods(nint module)
     {
         const int entries = 8;
         if (!options.Library) return entries;
         bool exported(nint global) => Llvm.IsExported(global) && (options.EmbeddedExports is null || options.EmbeddedExports.Contains(Llvm.Name(global)));
-        int exports = Llvm.Functions(module).Count(function => Llvm.LLVMIsDeclaration(function) == 0 && exported(function));
+        List<string> methods = [.. Llvm.Functions(module).Where(function => Llvm.LLVMIsDeclaration(function) == 0 && exported(function)).Select(function => Llvm.Name(function))];
+        int exports = methods.Count;
         for (nint alias = Llvm.LLVMGetFirstGlobalAlias(module); alias != 0; alias = Llvm.LLVMGetNextGlobalAlias(alias))
-            if (exported(alias)) exports++;
-        if (entries + exports > MethodsInType)
-            throw new NotSupportedException($"This library exports {exports} functions and aliases, but the CLR allows at most {MethodsInType} methods in one class, " +
-                $"and a library's exports are public methods of its Program class: export at most {MethodsInType - entries} (-fvisibility=hidden and visibility attributes select them).");
-        return entries + exports;
+        {
+            if (!exported(alias)) continue;
+            exports++;
+            nint aliasee = ResolveAlias(alias);
+            if (Llvm.LLVMIsAFunction(aliasee) != 0 && Llvm.LLVMIsDeclaration(aliasee) == 0 && !exported(aliasee)) methods.Add(Llvm.Name(alias));
+        }
+        // Every export fits Program, which keeps them as BE-49 placed them.
+        if (entries + exports <= MethodsInType) return entries + exports;
+        int[] counts = new int[ExportClasses];
+        foreach (string name in methods) counts[ExportClassIndex(name)]++;
+        for (int index = 0; index < ExportClasses; index++)
+        {
+            // Program also holds its entry methods; a further class, its type initializer.
+            int room = MethodsInType - (index == 0 ? entries : 1);
+            if (counts[index] > room)
+                throw new NotSupportedException($"This library exports {exports} functions and aliases, and the names of {counts[index]} of them hash to the class {ExportClassName(index)}, " +
+                    $"but the CLR allows at most {MethodsInType} methods in one class, so that class holds at most {room} exports: rename or hide some of them (-fvisibility=hidden and visibility attributes select the exports).");
+        }
+        // A further class's type initializer reads a field of Program, so that Program's type initializer has run before
+        // any of its exports does, as it has before an export of Program. The library's own code calls the functions
+        // themselves and never enters these classes.
+        FieldBuilder initialized = Program.DefineField("__llvmnet_exports", typeof(int), FieldAttributes.Assembly | FieldAttributes.Static);
+        exportClasses = new TypeBuilder?[ExportClasses];
+        for (int index = 1; index < ExportClasses; index++)
+        {
+            if (counts[index] == 0) continue;
+            TypeBuilder exportClass = ((ModuleBuilder)Program.Module).DefineType(ExportClassName(index), TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed);
+            ILGenerator il = exportClass.DefineTypeInitializer().GetILGenerator();
+            il.Emit(OpCodes.Ldsfld, initialized);
+            il.Emit(OpCodes.Pop);
+            il.Emit(OpCodes.Ret);
+            exportClasses[index] = exportClass;
+        }
+        return entries + counts[0];
+    }
+
+    /// <summary>
+    /// The class of a library's export method named <paramref name="name"/> when the library's exports do not fit
+    /// Program: the first byte of the SHA-256 of the name's UTF-8 bytes, 0 for Program and 1 to 255 for Program01 to
+    /// ProgramFF. It depends on the name alone, so an export keeps its class when other exports are added or removed,
+    /// and the classes fill evenly (BE-50).
+    /// </summary>
+    internal static int ExportClassIndex(string name) => System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(name))[0];
+
+    /// <summary>The name of export class <paramref name="index"/>: Program, or Program and the index in two hexadecimal digits.</summary>
+    internal static string ExportClassName(int index) => index == 0 ? "Program" : $"Program{index:X2}";
+
+    /// <summary>The class that holds the export method named <paramref name="name"/> (see <see cref="ProgramMethods"/>).</summary>
+    private TypeBuilder ExportClass(string name)
+    {
+        if (exportClasses is null) return Program;
+        int index = ExportClassIndex(name);
+        return index == 0 ? Program : exportClasses[index] ?? throw new InvalidOperationException($"Export {name} was not counted for its class {ExportClassName(index)}.");
     }
 
     /// <summary>The class for the next <paramref name="methods"/> internal methods (see <see cref="MethodsPerType"/>).</summary>
@@ -795,18 +858,19 @@ internal sealed class CilCompiler(CompilerOptions options)
 
     /// <summary>
     /// The public CExport method <paramref name="name"/> of a library's function, or of a public alias of a static or
-    /// hidden one, that calls the translated function. In a library that embeds
+    /// hidden one, on <paramref name="owner"/> (Program, or the export class of a library whose exports do not fit it,
+    /// BE-50), that calls the translated function. In a library that embeds
     /// the C library it first gives a .NET thread that has no musl thread state yet one (NativeCallbacks.Enter, a
     /// thread-local test on later calls). A vector of at most 16 bytes, which translated code returns as its bytes
     /// (TypeSystem.Return), a type of the library's own, it returns as its CIL vector type, as the runtime's exports
     /// return vectors, so that a program referencing the library (--cil-reference) resolves and calls it (BE-49).
     /// </summary>
-    private MethodBuilder ExportWrapper(string name, nint function, MethodBuilder implementation)
+    private MethodBuilder ExportWrapper(TypeBuilder owner, string name, nint function, MethodBuilder implementation)
     {
         nint signature = Llvm.LLVMGlobalGetValueType(function);
         nint returnType = Llvm.LLVMGetReturnType(signature);
         Type[] parameters = Types.Parameters(signature);
-        MethodBuilder wrapper = Program.DefineMethod(name, MethodAttributes.Public | MethodAttributes.Static, Types.Map(returnType), parameters);
+        MethodBuilder wrapper = owner.DefineMethod(name, MethodAttributes.Public | MethodAttributes.Static, Types.Map(returnType), parameters);
         ILGenerator il = wrapper.GetILGenerator();
         if (options.EmbedLibc) il.Emit(OpCodes.Call, typeof(NativeCallbacks).GetMethod(nameof(NativeCallbacks.Enter))!);
         for (int index = 0; index < parameters.Length; index++)

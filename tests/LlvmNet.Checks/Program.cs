@@ -275,6 +275,15 @@ try
         return 0;
     }
 #endif
+    // Each C name a library exports and the class of its method, one "name class" line per name in name order (BE-50).
+    if (args is ["export-classes", string classesPath])
+    {
+        using FileStream stream = File.OpenRead(classesPath);
+        using var image = new PEReader(stream);
+        foreach ((string name, string type) in ExportClasses(image.GetMetadataReader()).OrderBy(export => export.Name, StringComparer.Ordinal))
+            Console.WriteLine($"{name} {type}");
+        return 0;
+    }
     if (args is ["inspect", string assemblyPath])
     {
         using FileStream stream = File.OpenRead(assemblyPath);
@@ -294,26 +303,14 @@ try
             methods++;
         }
         Console.WriteLine($"IL-only: {methods} method bodies, {imports} explicit P/Invoke imports.");
-        // The C names a library exports (CExport attributes on public static methods), for the visibility tests.
-        List<string> exports = [];
-        foreach (TypeDefinitionHandle typeHandle in metadata.TypeDefinitions)
-            foreach (MethodDefinitionHandle methodHandle in metadata.GetTypeDefinition(typeHandle).GetMethods())
-            {
-                MethodDefinition method = metadata.GetMethodDefinition(methodHandle);
-                if (!method.Attributes.HasFlag(MethodAttributes.Public)) continue;
-                foreach (CustomAttributeHandle attributeHandle in method.GetCustomAttributes())
-                {
-                    CustomAttribute attribute = metadata.GetCustomAttribute(attributeHandle);
-                    if (attribute.Constructor.Kind != HandleKind.MemberReference) continue;
-                    MemberReference constructor = metadata.GetMemberReference((MemberReferenceHandle)attribute.Constructor);
-                    if (constructor.Parent.Kind != HandleKind.TypeReference ||
-                        metadata.GetString(metadata.GetTypeReference((TypeReferenceHandle)constructor.Parent).Name) != "CExportAttribute") continue;
-                    BlobReader reader = metadata.GetBlobReader(attribute.Value);
-                    reader.ReadUInt16();
-                    exports.Add(reader.ReadSerializedString() ?? "");
-                }
-            }
-        if (exports.Count > 0) Console.WriteLine("exports: " + string.Join(" ", exports.Order(StringComparer.Ordinal)));
+        // The C names a library exports (CExport attributes on public static methods), for the visibility tests, and how
+        // many of them each class other than Program holds: a library with more exports than Program holds places the
+        // others in the classes Program01 to ProgramFF (BE-50).
+        List<(string Name, string Class)> exports = ExportClasses(metadata);
+        if (exports.Count > 0) Console.WriteLine("exports: " + string.Join(" ", exports.Select(export => export.Name).Order(StringComparer.Ordinal)));
+        foreach (IGrouping<string, (string Name, string Class)> group in exports.Where(export => export.Class != "Program")
+            .GroupBy(export => export.Class).OrderBy(group => group.Key, StringComparer.Ordinal))
+            Console.WriteLine($"exports of {group.Key}: {group.Count()}");
         foreach (CustomAttributeHandle attributeHandle in metadata.GetAssemblyDefinition().GetCustomAttributes())
         {
             CustomAttribute attribute = metadata.GetCustomAttribute(attributeHandle);
@@ -329,11 +326,40 @@ try
         }
         return 0;
     }
-    Console.Error.WriteLine("Usage: LlvmNet.Checks compare-numeric expected actual absolute-tolerance | inspect assembly.dll | jit-all path... | call-exports library.dll [thread:]name... | inspect-methods assembly.dll name-filter | il-opcodes assembly.dll method [--locals] | inspect-signatures assembly.dll | pinvokes assembly.dll | vector-calls assembly.dll | simd128-probe inputs.bin");
+    Console.Error.WriteLine("Usage: LlvmNet.Checks compare-numeric expected actual absolute-tolerance | inspect assembly.dll | export-classes library.dll | jit-all path... | call-exports library.dll [thread:]name... | inspect-methods assembly.dll name-filter | il-opcodes assembly.dll method [--locals] | inspect-signatures assembly.dll | pinvokes assembly.dll | vector-calls assembly.dll | simd128-probe inputs.bin");
     return 2;
 }
 catch (Exception error)
 {
     Console.Error.WriteLine(error.Message);
     return 1;
+}
+
+// The C names of the CExport attributes on a library's public methods, each with the full name of the method's class.
+static List<(string Name, string Class)> ExportClasses(MetadataReader metadata)
+{
+    List<(string Name, string Class)> exports = [];
+    foreach (TypeDefinitionHandle typeHandle in metadata.TypeDefinitions)
+    {
+        TypeDefinition type = metadata.GetTypeDefinition(typeHandle);
+        string typeName = type.Namespace.IsNil || metadata.GetString(type.Namespace).Length == 0
+            ? metadata.GetString(type.Name) : $"{metadata.GetString(type.Namespace)}.{metadata.GetString(type.Name)}";
+        foreach (MethodDefinitionHandle methodHandle in type.GetMethods())
+        {
+            MethodDefinition method = metadata.GetMethodDefinition(methodHandle);
+            if (!method.Attributes.HasFlag(MethodAttributes.Public)) continue;
+            foreach (CustomAttributeHandle attributeHandle in method.GetCustomAttributes())
+            {
+                CustomAttribute attribute = metadata.GetCustomAttribute(attributeHandle);
+                if (attribute.Constructor.Kind != HandleKind.MemberReference) continue;
+                MemberReference constructor = metadata.GetMemberReference((MemberReferenceHandle)attribute.Constructor);
+                if (constructor.Parent.Kind != HandleKind.TypeReference ||
+                    metadata.GetString(metadata.GetTypeReference((TypeReferenceHandle)constructor.Parent).Name) != "CExportAttribute") continue;
+                BlobReader reader = metadata.GetBlobReader(attribute.Value);
+                reader.ReadUInt16();
+                exports.Add((reader.ReadSerializedString() ?? "", typeName));
+            }
+        }
+    }
+    return exports;
 }
