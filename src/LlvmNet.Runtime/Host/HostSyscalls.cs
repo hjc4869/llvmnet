@@ -82,8 +82,8 @@ public static unsafe partial class HostSyscalls
                 Linux.Syscall.Ioctl => Control((int)a, b, (nint)c),
                 Linux.Syscall.Pread64 => ReadAt((int)a, (nint)b, c, d),
                 Linux.Syscall.Pwrite64 => WriteAt((int)a, (nint)b, c, d),
-                Linux.Syscall.Sendfile => CopyRange((int)b, (nint)c, (int)a, 0, d),
-                Linux.Syscall.CopyFileRange => f != 0 ? -EINVAL : CopyRange((int)a, (nint)b, (int)c, (nint)d, e),
+                Linux.Syscall.Sendfile => CopyRange((int)b, (nint)c, (int)a, 0, d, fileRange: false),
+                Linux.Syscall.CopyFileRange => f != 0 ? -EINVAL : CopyRange((int)a, (nint)b, (int)c, (nint)d, e, fileRange: true),
                 Linux.Syscall.Readv => Vector((int)a, (nint)b, (int)c, read: true, offset: null),
                 Linux.Syscall.Writev => Vector((int)a, (nint)b, (int)c, read: false, offset: null),
                 Linux.Syscall.Preadv => d < 0 ? -EINVAL : Vector((int)a, (nint)b, (int)c, read: true, offset: d),
@@ -91,7 +91,7 @@ public static unsafe partial class HostSyscalls
                 // preadv2 and pwritev2 at offset -1 use and move the descriptor's offset.
                 Linux.Syscall.Preadv2 => d < -1 ? -EINVAL : Vector((int)a, (nint)b, (int)c, read: true, offset: d == -1 ? null : d, (int)f),
                 Linux.Syscall.Pwritev2 => d < -1 ? -EINVAL : Vector((int)a, (nint)b, (int)c, read: false, offset: d == -1 ? null : d, (int)f),
-                Linux.Syscall.Access => Access(AT_FDCWD, (nint)a, (int)b),
+                Linux.Syscall.Access => Access(AT_FDCWD, (nint)a, (int)b, 0),
                 Linux.Syscall.Pipe => CreatePipe((int*)a, 0),
                 Linux.Syscall.Pipe2 => CreatePipe((int*)a, (int)b),
                 Linux.Syscall.Select => Select((int)a, (ulong*)b, (ulong*)c, (ulong*)d, e == 0 ? -1 : MillisecondsFromTimeval((long*)e)),
@@ -139,9 +139,10 @@ public static unsafe partial class HostSyscalls
                 Linux.Syscall.Chmod => ChangeMode(AT_FDCWD, (nint)a, (int)b),
                 Linux.Syscall.Fchmod => ChangeMode((int)a, 0, (int)b),
                 Linux.Syscall.Fchmodat => ChangeMode((int)a, (nint)b, (int)c),
-                Linux.Syscall.Chown or Linux.Syscall.Lchown => ChangeOwner(AT_FDCWD, (nint)a, (int)b, (int)c),
-                Linux.Syscall.Fchown => ChangeOwner((int)a, 0, (int)b, (int)c),
-                Linux.Syscall.Fchownat => ChangeOwner((int)a, (nint)b, (int)c, (int)d),
+                Linux.Syscall.Chown => ChangeOwner(AT_FDCWD, (nint)a, (int)b, (int)c, 0),
+                Linux.Syscall.Lchown => ChangeOwner(AT_FDCWD, (nint)a, (int)b, (int)c, AT_SYMLINK_NOFOLLOW),
+                Linux.Syscall.Fchown => ChangeOwner((int)a, 0, (int)b, (int)c, 0),
+                Linux.Syscall.Fchownat => ChangeOwner((int)a, (nint)b, (int)c, (int)d, (int)e),
                 Linux.Syscall.Umask => SetFileCreationMask((int)a),
                 Linux.Syscall.Gettimeofday => TimeOfDay((long*)a),
                 Linux.Syscall.Getrusage => ResourceUsage((int)a, (long*)b),
@@ -182,7 +183,8 @@ public static unsafe partial class HostSyscalls
                 Linux.Syscall.Utimensat => SetTimes((int)a, (nint)b, (long*)c, microseconds: false, (int)d),
                 Linux.Syscall.Openat => Open((int)a, (nint)b, (int)c, (int)d),
                 Linux.Syscall.Newfstatat => StatPath((int)a, (nint)b, (nint)c, (int)d),
-                Linux.Syscall.Faccessat or Linux.Syscall.Faccessat2 => Access((int)a, (nint)b, (int)c),
+                Linux.Syscall.Faccessat => Access((int)a, (nint)b, (int)c, 0),
+                Linux.Syscall.Faccessat2 => Access((int)a, (nint)b, (int)c, (int)d),
                 Linux.Syscall.Getrandom => Random((byte*)a, b),
                 Linux.Syscall.Membarrier => 0,
                 _ => -ENOSYS
@@ -301,6 +303,8 @@ public static unsafe partial class HostSyscalls
         // or ".." after one of its files is ENOTDIR, and after a directory ("/dev/.") resolves on the host.
         if (HostPaths.IsVirtual(path))
         {
+            // /dev/stdout and the like name the program's descriptor: a file or directory it opened by name is that file.
+            if (end is PathEnd.Name or PathEnd.Slash && NamedDescriptor(path) is >= 0 and int named && Lookup(named)?.Path is string opened) return opened;
             if (end is PathEnd.Name or PathEnd.Slash) return path;
             if (IsVirtualFile(path[..path.LastIndexOf('/')])) throw new HostException(ENOTDIR);
         }

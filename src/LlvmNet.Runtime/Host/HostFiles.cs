@@ -91,7 +91,10 @@ public static unsafe partial class HostSyscalls
         }
     }
 
-    /// <summary>The lowest free descriptor at or above <paramref name="minimum"/>, or -EMFILE beyond RLIMIT_NOFILE.</summary>
+    /// <summary>
+    /// The lowest free descriptor at or above <paramref name="minimum"/> for one reference to <paramref name="file"/>, or
+    /// -EMFILE beyond RLIMIT_NOFILE, which gives the reference up (closing a file no other descriptor holds).
+    /// </summary>
     private static int Install(OpenFile file, bool closeOnExec, int minimum = 0)
     {
         ulong limit = SoftLimit(RLIMIT_NOFILE);
@@ -99,14 +102,15 @@ public static unsafe partial class HostSyscalls
         {
             int descriptor = minimum;
             while (descriptors.ContainsKey(descriptor)) descriptor++;
-            if ((ulong)descriptor >= limit)
+            if ((ulong)descriptor < limit)
             {
-                if (file.References == 1 && file.Kind != FileKind.Console) file.Stream?.Dispose();
-                return -EMFILE;
+                descriptors[descriptor] = new Descriptor(file, closeOnExec);
+                return descriptor;
             }
-            descriptors[descriptor] = new Descriptor(file, closeOnExec);
-            return descriptor;
         }
+        // Outside the table's lock: releasing a pipe end wakes poll, which looks descriptors up under its own lock.
+        Release(file);
+        return -EMFILE;
     }
 
     private static OpenFile Retain(OpenFile file)
@@ -189,6 +193,8 @@ public static unsafe partial class HostSyscalls
         OpenFile? file = held.File;
         if (file is null || !file.CanRead) return -EBADF;
         if (file.Kind == FileKind.Directory) return -EISDIR;
+        // Character devices (/dev/null, /dev/zero, /dev/urandom) take an offset and ignore it.
+        if (file.Kind == FileKind.Device) return offset < 0 || count < 0 ? -EINVAL : Read(descriptor, buffer, count);
         if (file.Stream is not { CanSeek: true } stream) return -ESPIPE;
         if (offset < 0 || count < 0) return -EINVAL;
         var target = new Span<byte>((void*)buffer, (int)Math.Min(count, int.MaxValue));
@@ -209,6 +215,7 @@ public static unsafe partial class HostSyscalls
         using FileHold held = Hold(descriptor);
         OpenFile? file = held.File;
         if (file is null || !file.CanWrite) return -EBADF;
+        if (file.Kind == FileKind.Device) return offset < 0 || count < 0 ? -EINVAL : Write(descriptor, buffer, count);
         if (file.Stream is not FileStream stream) return file.Pipe is not null || file.Kind == FileKind.Console ? -ESPIPE : -EINVAL;
         if (offset < 0 || count < 0) return -EINVAL;
         var source = new ReadOnlySpan<byte>((void*)buffer, (int)Math.Min(count, int.MaxValue));
@@ -220,15 +227,26 @@ public static unsafe partial class HostSyscalls
     }
 
     /// <summary>
-    /// sendfile and copy_file_range: copies from a regular file through a buffer, from its position or from *inputOffset
-    /// (which then advances instead), to the output's position or *outputOffset, at most 0x7ffff000 bytes per call as in Linux.
+    /// sendfile and copy_file_range (<paramref name="fileRange"/>): copies from a regular file through a buffer, from its
+    /// position or from *inputOffset (which then advances instead), to the output's position or *outputOffset, at most
+    /// 0x7ffff000 bytes per call as in Linux. An input read from its position moves on by what was written, not read.
     /// </summary>
-    private static long CopyRange(int input, nint inputOffset, int output, nint outputOffset, long count)
+    private static long CopyRange(int input, nint inputOffset, int output, nint outputOffset, long count, bool fileRange)
     {
         OpenFile? source = Lookup(input), destination = Lookup(output);
         if (source is null || !source.CanRead || destination is null || !destination.CanWrite) return -EBADF;
+        // copy_file_range refuses an O_APPEND output with EBADF, sendfile with EINVAL.
+        if ((destination.Flags & O_APPEND) != 0) return fileRange ? -EBADF : -EINVAL;
         if (source.Kind != FileKind.Regular || count < 0) return -EINVAL;
         if (outputOffset != 0 && destination.Kind != FileKind.Regular) return -EINVAL;
+        if (inputOffset != 0 && *(long*)inputOffset < 0 || outputOffset != 0 && *(long*)outputOffset < 0) return -EINVAL;
+        // copy_file_range within one file refuses overlapping ranges.
+        if (fileRange && source.Path is not null && destination.Path is not null && SameFile(source.Path, destination.Path))
+        {
+            long from = inputOffset != 0 ? *(long*)inputOffset : Seek(input, 0, SEEK_CUR);
+            long to = outputOffset != 0 ? *(long*)outputOffset : Seek(output, 0, SEEK_CUR);
+            if (from < to + count && to < from + count) return -EINVAL;
+        }
         count = Math.Min(count, 0x7ffff000);
         const int size = 65536;
         byte* buffer = (byte*)NativeMemory.Alloc(size);
@@ -245,6 +263,8 @@ public static unsafe partial class HostSyscalls
                     break;
                 }
                 long written = outputOffset != 0 ? WriteAt(output, (nint)buffer, read, *(long*)outputOffset + total) : Write(output, (nint)buffer, read);
+                // Bytes read but not written go back to the input, as they were never taken from it.
+                if (inputOffset == 0 && written < read) Seek(input, -(read - Math.Max(written, 0)), SEEK_CUR);
                 if (written <= 0)
                 {
                     if (total == 0) return written;
@@ -335,7 +355,6 @@ public static unsafe partial class HostSyscalls
 
     private static long Seek(int descriptor, long offset, int whence)
     {
-        const int SeekSet = 0, SeekCurrent = 1, SeekEnd = 2, SeekData = 3, SeekHole = 4;
         using FileHold held = Hold(descriptor);
         OpenFile? file = held.File;
         if (file is null || file.PathOnly) return -EBADF;
@@ -344,7 +363,7 @@ public static unsafe partial class HostSyscalls
             // Directory offsets are entry positions, as getdents64 reports them in d_off (rewinddir, seekdir, telldir).
             lock (file)
             {
-                long entry = whence switch { SeekSet => offset, SeekCurrent => file.EntryIndex + offset, _ => -1 };
+                long entry = whence switch { SEEK_SET => offset, SEEK_CUR => file.EntryIndex + offset, _ => -1 };
                 if (entry < 0) return -EINVAL;
                 if (entry == 0) file.Entries = null;
                 file.EntryIndex = (int)Math.Min(entry, int.MaxValue);
@@ -357,14 +376,14 @@ public static unsafe partial class HostSyscalls
         {
             long length = stream.Length;
             // SEEK_DATA and SEEK_HOLE fail with ENXIO outside the file; every host file is data up to its one hole at the end.
-            if (whence is SeekData or SeekHole && (offset < 0 || offset >= length)) return -ENXIO;
+            if (whence is SEEK_DATA or SEEK_HOLE && (offset < 0 || offset >= length)) return -ENXIO;
             long position = whence switch
             {
-                SeekSet => offset,
-                SeekCurrent => stream.Position + offset,
-                SeekEnd => length + offset,
-                SeekData => offset,
-                SeekHole => length,
+                SEEK_SET => offset,
+                SEEK_CUR => stream.Position + offset,
+                SEEK_END => length + offset,
+                SEEK_DATA => offset,
+                SEEK_HOLE => length,
                 _ => -1
             };
             if (position < 0) return -EINVAL;
@@ -432,7 +451,6 @@ public static unsafe partial class HostSyscalls
 
     private static long FileControl(int descriptor, int command, long argument)
     {
-        const int SetPipeSize = 1031, GetPipeSize = 1032, Unlocked = 2;
         Descriptor? entry;
         lock (gate) entry = descriptors.GetValueOrDefault(descriptor);
         if (entry is null) return -EBADF;
@@ -441,15 +459,19 @@ public static unsafe partial class HostSyscalls
         switch (command)
         {
             case F_DUPFD or F_DUPFD_CLOEXEC:
-                if (argument is < 0 or > int.MaxValue) return -EINVAL;
-                int duplicate = Install(Retain(file), command == F_DUPFD_CLOEXEC, (int)argument);
-                if (duplicate < 0) Release(file);
-                return duplicate;
+                // The kernel takes the lowest descriptor as an int and refuses one at or past RLIMIT_NOFILE.
+                int lowest = (int)argument;
+                if ((uint)lowest >= SoftLimit(RLIMIT_NOFILE)) return -EINVAL;
+                return Install(Retain(file), command == F_DUPFD_CLOEXEC, lowest);
             case F_GETFD:
                 return entry.CloseOnExec ? FD_CLOEXEC : 0;
             case F_SETFD:
+                // Whatever the descriptor names now: another thread may have closed or replaced it since the lookup.
                 lock (gate)
-                    if (descriptors.ContainsKey(descriptor)) descriptors[descriptor] = entry with { CloseOnExec = (argument & FD_CLOEXEC) != 0 };
+                {
+                    if (descriptors.GetValueOrDefault(descriptor) is not Descriptor current) return -EBADF;
+                    descriptors[descriptor] = current with { CloseOnExec = (argument & FD_CLOEXEC) != 0 };
+                }
                 return 0;
             case F_GETFL:
                 return file.Flags & ~O_CLOEXEC;
@@ -458,13 +480,11 @@ public static unsafe partial class HostSyscalls
                 lock (file) file.Flags = file.Flags & ~changeable | (int)argument & changeable;
                 return 0;
             case F_GETLK or F_OFD_GETLK:
-                *(short*)argument = Unlocked;                        // struct flock l_type: one process holds every lock
+                *(short*)argument = F_UNLCK;                         // struct flock l_type: one process holds every lock
                 return 0;
             case F_SETLK or F_SETLKW or F_OFD_SETLK or F_OFD_SETLKW:
                 return 0;
-            case GetPipeSize:
-                return file.Pipe is null ? -EBADF : Pipe.Capacity;
-            case SetPipeSize:
+            case F_GETPIPE_SZ or F_SETPIPE_SZ:
                 return file.Pipe is null ? -EBADF : Pipe.Capacity;
             default:
                 return -EINVAL;
@@ -505,8 +525,15 @@ public static unsafe partial class HostSyscalls
         if (file.Stream is not FileStream stream) return -ENODEV;
         if (mode != 0) return -EOPNOTSUPP;
         if (offset < 0 || length <= 0) return -EINVAL;
+        if (offset > long.MaxValue - length) return -EFBIG;
         lock (stream)
-            if (stream.Length < offset + length) stream.SetLength(offset + length);
+            if (stream.Length < offset + length)
+            {
+                // FileStream moves a position past the new end back to it; the descriptor's offset stays where it was.
+                long position = stream.Position;
+                stream.SetLength(offset + length);
+                stream.Position = position;
+            }
         return 0;
     }
 
@@ -533,7 +560,7 @@ public static unsafe partial class HostSyscalls
                 byte* characters = (byte*)argument + 17;
                 characters[0] = 3; characters[1] = 28; characters[2] = 127; characters[3] = 21; characters[4] = 4; characters[6] = 1;
                 return 0;
-            case 0x5402 or 0x5403 or 0x5404:                           // TCSETS, TCSETSW, TCSETSF
+            case TCSETS or TCSETSW or TCSETSF:
                 return file.Terminal ? 0 : -ENOTTY;
             case FIONREAD:
                 *(int*)argument = file.Pipe is Pipe pipe ? pipe.Available
@@ -557,6 +584,9 @@ public static unsafe partial class HostSyscalls
     private static long Open(int directory, nint pathPointer, int flags, int mode)
     {
         bool create = (flags & O_CREAT) != 0, exclusive = (flags & O_EXCL) != 0, truncate = (flags & O_TRUNC) != 0;
+        int access = flags & O_ACCMODE;
+        // O_TMPFILE (an unnamed file in a directory) is not provided; its bit without O_DIRECTORY is EINVAL, as on Linux.
+        if ((flags & __O_TMPFILE) != 0) return (flags & O_TMPFILE) != O_TMPFILE ? -EINVAL : -EOPNOTSUPP;
         string path = ResolveEntry(directory, pathPointer, out PathEnd end);
         if (end != PathEnd.Name)
         {
@@ -565,10 +595,15 @@ public static unsafe partial class HostSyscalls
             path = DirectoryAt(path);
         }
         bool closeOnExec = (flags & O_CLOEXEC) != 0;
+        if (VirtualFile(path) is (uint virtualMode, _))
+        {
+            if (create && exclusive) return -EEXIST;
+            if ((flags & O_DIRECTORY) != 0) return -ENOTDIR;
+            // The identity files and time zones are read-only (0444), as the real ones are to an unprivileged user.
+            if ((virtualMode & 0x80) == 0 && (access != O_RDONLY || truncate)) return -EACCES;
+        }
         if (OpenDevice(path, flags) is OpenFile device) return Install(device, closeOnExec);
         if (HostPaths.IsExecutableLink(path) && (flags & O_NOFOLLOW) == 0 && ProcessRuntime.Executable is string executable) path = executable;
-        if ((flags & O_TMPFILE) == O_TMPFILE) return -EOPNOTSUPP;
-        int access = flags & O_ACCMODE;
         if (SymbolicLinkAt(path) is not null)
         {
             if (create && exclusive) return -EEXIST;
@@ -626,15 +661,64 @@ public static unsafe partial class HostSyscalls
             _ => null
         };
         if (stream is not null) return new OpenFile(stream is MemoryStream ? FileKind.Regular : FileKind.Device, stream, null, flags);
-        int console = path switch
+        if (path == "/dev/tty")
+            return (flags & O_ACCMODE) switch
+            {
+                O_RDONLY => StandardStream(0),
+                O_WRONLY => StandardStream(1),
+                _ => new OpenFile(FileKind.Console, new TerminalStream(), null, O_RDWR) { Console = Console.IsInputRedirected ? 1 : 0 }
+            };
+        // A named descriptor that is no file by name (ResolveEntry gave its path): a terminal opens anew; a pipe or device
+        // is shared, as reopening it through /proc/self/fd reaches the same pipe or device.
+        int named = NamedDescriptor(path);
+        if (named < 0) return null;
+        OpenFile file = RetainDescriptor(named) ?? throw new HostException(ENOENT);
+        if (file.Kind != FileKind.Console) return file;
+        Release(file);
+        return StandardStream(file.Console);
+    }
+
+    /// <summary>The descriptor /dev/stdin, /dev/stdout, /dev/stderr or /dev/fd/N names (Linux links them to /proc/self/fd/N), or -1.</summary>
+    private static int NamedDescriptor(string path) => path switch
+    {
+        "/dev/stdin" => 0,
+        "/dev/stdout" => 1,
+        "/dev/stderr" => 2,
+        _ when path.StartsWith("/dev/fd/", StringComparison.Ordinal) &&
+            int.TryParse(path.AsSpan(8), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int number) => number,
+        _ => -1
+    };
+
+    /// <summary>A reference to a descriptor's open file, taken in one step with the lookup so a close on another thread cannot come between; null when it is not open.</summary>
+    private static OpenFile? RetainDescriptor(int descriptor)
+    {
+        OpenFile? file;
+        lock (gate)
         {
-            "/dev/stdin" => 0,
-            "/dev/stdout" => 1,
-            "/dev/stderr" => 2,
-            "/dev/tty" => (flags & O_ACCMODE) == O_RDONLY ? 0 : 1,
-            _ => -1
-        };
-        return console < 0 ? null : StandardStream(console);
+            file = descriptors.GetValueOrDefault(descriptor)?.File;
+            if (file is null) return null;
+            file.References++;
+        }
+        file.Pipe?.Retain(file.PipeWriter);
+        return file;
+    }
+
+    /// <summary>/dev/tty opened for reading and writing: reads come from standard input and writes go to standard output.</summary>
+    private sealed class TerminalStream : Stream
+    {
+        private readonly Stream input = Console.OpenStandardInput(), output = Console.OpenStandardOutput();
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override int Read(byte[] buffer, int offset, int count) => input.Read(buffer, offset, count);
+        public override int Read(Span<byte> buffer) => input.Read(buffer);
+        public override void Write(byte[] buffer, int offset, int count) => output.Write(buffer, offset, count);
+        public override void Write(ReadOnlySpan<byte> buffer) => output.Write(buffer);
+        public override void Flush() => output.Flush();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
     }
 
     private sealed class RandomStream : Stream

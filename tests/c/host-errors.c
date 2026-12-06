@@ -747,6 +747,126 @@ static void creation_modes(void)
     CHECK("umask returns the previous mask", umask(inherited));
 }
 
+/* sendfile and copy_file_range, fallocate and fcntl at their limits, the files the host serves itself, and the flags of
+ * utimensat, faccessat2 and the chown family. */
+static void copies_and_devices(void)
+{
+    struct stat metadata;
+    char buffer[256];
+    mkdir("edges", 0755);
+    chdir("edges");
+    char *data = malloc(61440);
+    memset(data, 'q', 61440);
+    int source = open("source", O_RDWR | O_CREAT, 0644);
+    write(source, data, 20000);
+    lseek(source, 0, SEEK_SET);
+    int ends[2];
+    pipe2(ends, O_NONBLOCK);
+    write(ends[1], data, 61440);
+    long sent = sendfile(ends[1], source, 0, 20000);
+    CHECK("sendfile into a pipe with one page free", sent);
+    FACT("the input moved by what was sent", lseek(source, 0, SEEK_CUR) == sent);
+    close(ends[0]);
+    close(ends[1]);
+    free(data);
+    loff_t from = 0, to = 10;
+    CHECK("copy_file_range overlapping in one file", copy_file_range(source, &from, source, &to, 100, 0));
+    from = 0, to = 5000;
+    CHECK("copy_file_range apart in one file", copy_file_range(source, &from, source, &to, 100, 0));
+    int appended = open("appended", O_WRONLY | O_CREAT | O_APPEND, 0644);
+    from = 0;
+    CHECK("copy_file_range to O_APPEND", copy_file_range(source, &from, appended, 0, 10, 0));
+    off_t offset = 0;
+    CHECK("sendfile to O_APPEND", sendfile(appended, source, &offset, 10));
+    close(appended);
+    int plain = open("plain", O_WRONLY | O_CREAT, 0644);
+    from = -1;
+    CHECK("copy_file_range at -1, 0 bytes", copy_file_range(source, &from, plain, 0, 0, 0));
+    offset = -1;
+    CHECK("sendfile at -1, 0 bytes", sendfile(plain, source, &offset, 0));
+    close(plain);
+    int grown = open("grown", O_RDWR | O_CREAT, 0644);
+    CHECK("fallocate past the largest offset", fallocate(grown, 0, LLONG_MAX - 1, 10));
+    lseek(grown, 5000, SEEK_SET);
+    CHECK("fallocate 0..100", fallocate(grown, 0, 0, 100));
+    CHECK("the position stays past the end", lseek(grown, 0, SEEK_CUR));
+    close(grown);
+    struct rlimit limit;
+    getrlimit(RLIMIT_NOFILE, &limit);
+    CHECK("F_DUPFD at RLIMIT_NOFILE", fcntl(source, F_DUPFD, (long)limit.rlim_cur));
+    int lowest = syscall(SYS_fcntl, source, F_DUPFD, 1L << 40);
+    CHECK("F_DUPFD takes an int (2^40 is 0)", lowest >= 0 ? close(lowest) : -1);
+    CHECK("F_GETPIPE_SZ on a file", fcntl(source, F_GETPIPE_SZ));
+    /* The identity files are read-only, devices are not executable, and neither is created or opened as a directory. */
+    CHECK("open /etc/passwd for writing", open("/etc/passwd", O_WRONLY));
+    CHECK("open /etc/passwd for reading and writing", open("/etc/passwd", O_RDWR));
+    CHECK("access /etc/passwd W_OK", access("/etc/passwd", W_OK));
+    CHECK("access /dev/null W_OK", access("/dev/null", W_OK));
+    CHECK("access /dev/null X_OK", access("/dev/null", X_OK));
+    CHECK("open /dev/null with O_CREAT|O_EXCL", open("/dev/null", O_WRONLY | O_CREAT | O_EXCL, 0644));
+    CHECK("open /dev/null with O_DIRECTORY", open("/dev/null", O_RDONLY | O_DIRECTORY));
+    int null = open("/dev/null", O_WRONLY), zero = open("/dev/zero", O_RDONLY);
+    CHECK("pwrite to /dev/null", pwrite(null, "abc", 3, 100));
+    CHECK("pread from /dev/zero", pread(zero, buffer, 8, 100));
+    close(null);
+    close(zero);
+    /* /dev/stdout and /dev/fd/N name the program's descriptors, so they follow dup2. */
+    int saved = dup(1), redirected = open("redirected", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    dup2(redirected, 1);
+    int reopened = open("/dev/stdout", O_WRONLY);
+    write(reopened, "via /dev/stdout\n", 16);
+    close(reopened);
+    reopened = open("/dev/fd/1", O_WRONLY | O_APPEND);
+    write(reopened, "via /dev/fd/1\n", 14);
+    close(reopened);
+    int regular = stat("/dev/stdout", &metadata) == 0 && S_ISREG(metadata.st_mode);
+    dup2(saved, 1);
+    close(saved);
+    close(redirected);
+    FILE *written = fopen("redirected", "r");
+    size_t length = fread(buffer, 1, sizeof buffer - 1, written);
+    buffer[length] = 0;
+    fclose(written);
+    FACT("/dev/stdout and /dev/fd/1 after dup2", strcmp(buffer, "via /dev/stdout\nvia /dev/fd/1\n") == 0);
+    FACT("stat /dev/stdout after dup2 is the file", regular);
+    CHECK("open /dev/fd/ of a closed descriptor", open("/dev/fd/99", O_RDONLY));
+    /* utimensat: AT_SYMLINK_NOFOLLOW sets the link's own times, and a bad time changes neither. */
+    write_file("timed", "x");
+    symlink("timed", "timedlink");
+    struct timespec times[2] = {{1000, 0}, {2000, 0}};
+    CHECK("utimensat AT_SYMLINK_NOFOLLOW", utimensat(AT_FDCWD, "timedlink", times, AT_SYMLINK_NOFOLLOW));
+    lstat("timedlink", &metadata);
+    CHECK("the link's modification time", metadata.st_mtime);
+    stat("timed", &metadata);
+    FACT("the target's is unchanged", metadata.st_mtime != 2000);
+    CHECK("utimensat with an unknown flag", utimensat(AT_FDCWD, "timed", times, 0x4));
+    struct timespec bad[2] = {{3000, 0}, {4000, 2000000000}};
+    CHECK("utimensat with a bad modification time", utimensat(AT_FDCWD, "timed", bad, 0));
+    stat("timed", &metadata);
+    FACT("the access time is unchanged", metadata.st_atime != 3000);
+    /* faccessat2 and the chown family follow links or not as asked, take AT_EMPTY_PATH, and refuse other flags. */
+    symlink("nowhere", "dangling");
+    symlink("loop", "loop");
+    CHECK("faccessat2 AT_SYMLINK_NOFOLLOW, dangling", syscall(SYS_faccessat2, AT_FDCWD, "dangling", F_OK, AT_SYMLINK_NOFOLLOW));
+    CHECK("faccessat2 with an unknown flag", syscall(SYS_faccessat2, AT_FDCWD, "timed", F_OK, 0x4));
+    CHECK("faccessat2 AT_EMPTY_PATH", syscall(SYS_faccessat2, source, "", R_OK, AT_EMPTY_PATH));
+    CHECK("chown of a dangling link", chown("dangling", -1, -1));
+    CHECK("lchown of a dangling link", lchown("dangling", -1, -1));
+    CHECK("chown of a link loop", chown("loop", -1, -1));
+    CHECK("lchown of a link loop", lchown("loop", -1, -1));
+    CHECK("fchownat AT_SYMLINK_NOFOLLOW, dangling", fchownat(AT_FDCWD, "dangling", -1, -1, AT_SYMLINK_NOFOLLOW));
+    CHECK("fchownat with an unknown flag", fchownat(AT_FDCWD, "timed", -1, -1, 0x4));
+    CHECK("fchownat AT_EMPTY_PATH", fchownat(source, "", -1, -1, AT_EMPTY_PATH));
+    int unlinked = open("gone", O_RDWR | O_CREAT, 0644);
+    unlink("gone");
+    CHECK("fchown of an unlinked file", fchown(unlinked, -1, -1));
+    struct statfs volume;
+    CHECK("fstatfs of an unlinked file", fstatfs(unlinked, &volume));
+    close(unlinked);
+    close(source);
+    chdir("..");
+}
+
 static void memory(void)
 {
     char *anonymous = mmap(0, 1 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -1054,6 +1174,7 @@ int main(void)
     paths();
     path_descriptors();
     creation_modes();
+    copies_and_devices();
     memory();
     process();
     masked_waits();

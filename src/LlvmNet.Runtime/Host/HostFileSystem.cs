@@ -97,12 +97,65 @@ public static unsafe partial class HostSyscalls
         catch (IOException error) { return -Errno(error); }
     }
 
-    /// <summary>Whether a path the host serves itself names a file: what <see cref="OpenDevice"/> opens, and /proc/self/exe.</summary>
-    private static bool IsVirtualFile(string path) =>
-        path is "/dev/urandom" or "/dev/random" or "/dev/null" or "/dev/zero" or "/dev/stdin" or "/dev/stdout" or "/dev/stderr" or
-            "/dev/tty" or "/etc/passwd" or "/etc/group" || HostPaths.IsExecutableLink(path) || HostZoneInfo.Image(path) is not null;
+    /// <summary>Whether a path the host serves itself names a file: a <see cref="VirtualFile"/>, or /proc/self/exe.</summary>
+    private static bool IsVirtualFile(string path) => VirtualFile(path) is not null || HostPaths.IsExecutableLink(path);
 
-    private static ulong InodeOf(string path) => (ulong)(uint)StringComparer.Ordinal.GetHashCode(Path.GetFullPath(path)) + 2;
+    /// <summary>
+    /// What a file the host serves itself is, as stat and access see it without opening it: its st_mode and size, or null
+    /// for any other path. Devices are 0666, the identity files and time zones read-only regular files (0444), and a
+    /// /dev/stdout or /dev/fd/N that names no file by name (ResolveEntry handles those) the pipe or terminal it is.
+    /// </summary>
+    private static (uint Mode, long Size)? VirtualFile(string path)
+    {
+        switch (path)
+        {
+            case "/dev/urandom" or "/dev/random" or "/dev/null" or "/dev/zero" or "/dev/tty":
+                return (S_IFCHR | 0x1b6, 0);
+            case "/etc/passwd":
+                return (S_IFREG | 0x124, Encoding.UTF8.GetByteCount(PasswordFile()));
+            case "/etc/group":
+                return (S_IFREG | 0x124, Encoding.UTF8.GetByteCount(GroupFile()));
+        }
+        int named = NamedDescriptor(path);
+        if (named >= 0)
+        {
+            OpenFile file = Lookup(named) ?? throw new HostException(ENOENT);
+            return file.Stream is MemoryStream memory ? (S_IFREG | 0x124, memory.Length)
+                : file.Kind == FileKind.Pipe || file.Kind == FileKind.Console && !file.Terminal ? (S_IFIFO | 0x180, 0)
+                : file.Kind == FileKind.Console ? (S_IFCHR | 0x190, 0) : (S_IFCHR | 0x1b6, 0);
+        }
+        return HostZoneInfo.Image(path) is byte[] zone ? (S_IFREG | 0x124, zone.Length) : null;
+    }
+
+    /// <summary>Whether a call names its descriptor itself: AT_EMPTY_PATH with an empty path.</summary>
+    private static bool NamesDescriptor(nint pathPointer, int flags) => (flags & AT_EMPTY_PATH) != 0 && pathPointer != 0 && *(byte*)pathPointer == 0;
+
+    /// <summary>Whether two host paths name one file by name, case aside on Windows, whose file names ignore case.</summary>
+    private static bool SameFile(string left, string right) =>
+        string.Equals(Path.GetFullPath(left), Path.GetFullPath(right), OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+
+    /// <summary>
+    /// st_ino. .NET does not report the host's inode numbers, so the layer derives one from the full path: a 64-bit FNV-1a
+    /// hash, the same in every run (string hash codes are not), of the path in upper case on Windows, whose file names
+    /// ignore case. Hard links of one file get different numbers.
+    /// </summary>
+    private static ulong InodeOf(string path)
+    {
+        string full = Path.GetFullPath(path);
+        if (OperatingSystem.IsWindows()) full = full.ToUpperInvariant();
+        ulong hash = 14695981039346656037;
+        foreach (char character in full)
+        {
+            hash ^= character;
+            hash *= 1099511628211;
+        }
+        return Math.Max(hash, 2);
+    }
+
+    /// <summary>The owner bits decide, since the process owns every file it can see.</summary>
+    private static long Permitted(uint permissions, int mode) =>
+        (mode & R_OK) != 0 && (permissions & 0x100) == 0 || (mode & W_OK) != 0 && (permissions & 0x80) == 0 ||
+        (mode & X_OK) != 0 && (permissions & 0x40) == 0 ? -EACCES : 0;
 
     private static uint PermissionsOf(FileSystemInfo info, bool directory)
     {
@@ -150,7 +203,7 @@ public static unsafe partial class HostSyscalls
                 using (redirected)
                 {
                     stat->Device = 1;
-                    stat->Inode = (ulong)file.GetHashCode();
+                    stat->Inode = (ulong)(uint)file.GetHashCode() + 2;
                     stat->Mode = S_IFREG | (OperatingSystem.IsWindows() ? 0x1a4u : (uint)File.GetUnixFileMode(redirected.SafeFileHandle) & 0xfff);
                     stat->Size = redirected.Length;
                     stat->Blocks = (stat->Size + 511) / 512;
@@ -161,7 +214,7 @@ public static unsafe partial class HostSyscalls
             else if (file.Path is null)
             {
                 stat->Device = 1;
-                stat->Inode = (ulong)file.GetHashCode();
+                stat->Inode = (ulong)(uint)file.GetHashCode() + 2;
                 stat->Mode = file.Kind switch
                 {
                     FileKind.Pipe => S_IFIFO | 0x180,
@@ -192,12 +245,23 @@ public static unsafe partial class HostSyscalls
             }
         }
         else path = Resolve(directory, pathPointer);
-        if (OpenDevice(path, O_RDONLY) is OpenFile device)
+        if (VirtualFile(path) is (uint mode, long size))
         {
             stat->Device = 1;
             stat->Inode = InodeOf(path);
-            stat->Mode = device.Stream is MemoryStream ? S_IFREG | 0x124 : S_IFCHR | 0x1b6;
-            if (device.Stream is MemoryStream memory) stat->Size = memory.Length;
+            stat->Mode = mode;
+            stat->Size = size;
+            return 0;
+        }
+        // On a host without /proc, /proc and /proc/<pid> are directories and /proc/self a link to the latter, as readlink says.
+        if (HostPaths.IsProcessDirectory(path))
+        {
+            bool selfLink = path == "/proc/self" && (flags & AT_SYMLINK_NOFOLLOW) != 0;
+            string process = Environment.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            stat->Device = 1;
+            stat->Inode = InodeOf(path == "/proc/self" && !selfLink ? "/proc/" + process : path);
+            stat->Mode = selfLink ? S_IFLNK | 0x1ff : S_IFDIR | 0x16d;
+            stat->Size = selfLink ? process.Length : 0;
             return 0;
         }
         FileSystemInfo? info;
@@ -226,19 +290,28 @@ public static unsafe partial class HostSyscalls
         return 0;
     }
 
-    private static long Access(int directory, nint pathPointer, int mode)
+    /// <summary>access, faccessat and faccessat2 (<paramref name="flags"/>: AT_EACCESS, AT_SYMLINK_NOFOLLOW, AT_EMPTY_PATH).</summary>
+    private static long Access(int directory, nint pathPointer, int mode, int flags)
     {
-        if ((mode & ~(R_OK | W_OK | X_OK)) != 0) return -EINVAL;
-        string path = Resolve(directory, pathPointer);
-        if (OpenDevice(path, O_RDONLY) is not null) return 0;
+        if ((mode & ~(R_OK | W_OK | X_OK)) != 0 || (flags & ~(AT_EACCESS | AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH)) != 0) return -EINVAL;
+        string path;
+        if (NamesDescriptor(pathPointer, flags) && directory != AT_FDCWD)
+        {
+            // The descriptor's file, through its handle where it has one, so an unlinked file works.
+            using FileHold held = Hold(directory);
+            if (held.File is not OpenFile file) return -EBADF;
+            if (file.Stream is FileStream stream && !OperatingSystem.IsWindows()) return Permitted((uint)File.GetUnixFileMode(stream.SafeFileHandle), mode);
+            if (file.Path is null) return Permitted(file.Kind == FileKind.Pipe ? 0x180u : 0x1b6u, mode);
+            path = file.Path;
+        }
+        else path = NamesDescriptor(pathPointer, flags) ? Directory.GetCurrentDirectory() : Resolve(directory, pathPointer);
+        if (VirtualFile(path) is (uint virtualMode, _)) return Permitted(virtualMode, mode);
+        if (HostPaths.IsProcessDirectory(path)) return Permitted(0x16d, mode);
+        // A symbolic link itself (AT_SYMLINK_NOFOLLOW) has mode 0777.
+        if ((flags & AT_SYMLINK_NOFOLLOW) != 0 && SymbolicLinkAt(path) is not null) return 0;
         FileSystemInfo? info = Target(path);
         if (info is null) return Unreachable(path);
-        uint permissions = PermissionsOf(info, info is DirectoryInfo);
-        // The process owns every file it can see, so the owner bits decide.
-        if ((mode & R_OK) != 0 && (permissions & 0x100) == 0 || (mode & W_OK) != 0 && (permissions & 0x80) == 0 ||
-            (mode & X_OK) != 0 && (permissions & 0x40) == 0)
-            return -EACCES;
-        return 0;
+        return Permitted(PermissionsOf(info, info is DirectoryInfo), mode);
     }
 
     private static long DirectoryEntries(int descriptor, byte* buffer, int count)
@@ -336,8 +409,7 @@ public static unsafe partial class HostSyscalls
 
     private static long Rename(int fromDirectory, nint from, int toDirectory, nint to, int flags)
     {
-        const int NoReplace = 1;
-        if ((flags & ~NoReplace) != 0) return -EINVAL;
+        if ((flags & ~RENAME_NOREPLACE) != 0) return -EINVAL;
         string source = ResolveEntry(fromDirectory, from, out PathEnd sourceEnd), destination = ResolveEntry(toDirectory, to, out PathEnd destinationEnd);
         // "." and ".." can be neither renamed nor replaced.
         if (sourceEnd is PathEnd.Dot or PathEnd.DotDot || destinationEnd is PathEnd.Dot or PathEnd.DotDot) return -EBUSY;
@@ -348,7 +420,7 @@ public static unsafe partial class HostSyscalls
         if (!sourceDirectory && (sourceEnd == PathEnd.Slash || destinationEnd == PathEnd.Slash)) return -ENOTDIR;
         bool destinationDirectory = !destinationLink && Directory.Exists(destination);
         bool destinationExists = destinationLink || destinationDirectory || File.Exists(destination);
-        if (destinationExists && (flags & NoReplace) != 0) return -EEXIST;
+        if (destinationExists && (flags & RENAME_NOREPLACE) != 0) return -EEXIST;
         string sourcePath = Path.GetFullPath(source), destinationPath = Path.GetFullPath(destination);
         if (sourcePath == destinationPath) return 0;
         if (!Directory.Exists(Path.GetDirectoryName(destination))) return Missing(destination);
@@ -490,12 +562,24 @@ public static unsafe partial class HostSyscalls
         return 0;
     }
 
-    /// <summary>Ownership cannot change: every file belongs to the one user and group.</summary>
-    private static long ChangeOwner(int directory, nint pathPointer, int user, int group)
+    /// <summary>
+    /// chown, lchown (AT_SYMLINK_NOFOLLOW), fchown (a null path) and fchownat. Ownership cannot change: every file belongs
+    /// to the one user and group, so the call checks that the file is there and succeeds only for those ids or -1.
+    /// </summary>
+    private static long ChangeOwner(int directory, nint pathPointer, int user, int group, int flags)
     {
-        string? path = PathOf(directory, pathPointer, out long error, pathOnly: true);
-        if (path is null) return error;
-        if (Target(path) is null && SymbolicLinkAt(path) is null) return Missing(path);
+        if ((flags & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH)) != 0) return -EINVAL;
+        if (pathPointer == 0 || NamesDescriptor(pathPointer, flags) && directory != AT_FDCWD)
+        {
+            // An open file is there even once unlinked. O_PATH descriptors are taken, as for fchmod (see PathOf).
+            if (Lookup(directory) is null) return -EBADF;
+        }
+        else if (!NamesDescriptor(pathPointer, flags))
+        {
+            string path = Resolve(directory, pathPointer);
+            bool there = VirtualFile(path) is not null || (flags & AT_SYMLINK_NOFOLLOW) != 0 && SymbolicLinkAt(path) is not null || Target(path) is not null;
+            if (!there) return Unreachable(path);
+        }
         return user is -1 or UserId && group is -1 or GroupId ? 0 : -EPERM;
     }
 
@@ -537,27 +621,42 @@ public static unsafe partial class HostSyscalls
         return 0;
     }
 
-    /// <summary>utimes (timeval pairs) and utimensat (timespec pairs, UTIME_NOW, UTIME_OMIT); a null path names the descriptor.</summary>
+    /// <summary>
+    /// utimes (timeval pairs) and utimensat (timespec pairs, UTIME_NOW, UTIME_OMIT; AT_SYMLINK_NOFOLLOW sets a link's own
+    /// times, AT_EMPTY_PATH names the descriptor); a null path names the descriptor (futimens) and takes no flags.
+    /// </summary>
     private static long SetTimes(int directory, nint pathPointer, long* times, bool microseconds, int flags)
     {
+        if ((flags & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH)) != 0 || pathPointer == 0 && flags != 0) return -EINVAL;
+        // Both times are checked before either is set; with both omitted there is nothing to do, and Linux looks nothing up.
+        Span<long> fractions = stackalloc long[2];
+        for (int index = 0; index < 2; index++)
+        {
+            long fraction = times == null ? UTIME_NOW : times[index * 2 + 1];
+            if (microseconds && times != null) fraction = fraction is < 0 or >= 1_000_000 ? -1 : fraction * 1000;
+            if (fraction is not (UTIME_NOW or UTIME_OMIT) && fraction is < 0 or >= 1_000_000_000) return -EINVAL;
+            fractions[index] = fraction;
+        }
+        if (fractions[0] == UTIME_OMIT && fractions[1] == UTIME_OMIT) return 0;
         // futimens on an open file works through its handle, even after the file was unlinked.
-        using FileHold held = Hold(pathPointer == 0 ? directory : -1);
+        bool descriptor = pathPointer == 0 || NamesDescriptor(pathPointer, flags) && directory != AT_FDCWD;
+        using FileHold held = Hold(descriptor ? directory : -1);
         FileStream? handle = held.File?.Stream as FileStream;
         FileSystemInfo? info = null;
         if (handle is null)
         {
-            string? path = PathOf(directory, pathPointer, out long error);
+            long error = 0;
+            string? path = NamesDescriptor(pathPointer, flags) && directory == AT_FDCWD ? Directory.GetCurrentDirectory()
+                : PathOf(directory, descriptor ? 0 : pathPointer, out error, pathOnly: pathPointer != 0);
             if (path is null) return error;
-            info = Target(path);
+            info = (flags & AT_SYMLINK_NOFOLLOW) != 0 ? SymbolicLinkAt(path) ?? Target(path) : Target(path);
             if (info is null) return Unreachable(path);
         }
         DateTime now = DateTime.UtcNow;
         for (int index = 0; index < 2; index++)
         {
-            long seconds = times == null ? 0 : times[index * 2], fraction = times == null ? UTIME_NOW : times[index * 2 + 1];
-            if (microseconds) fraction = fraction is < 0 or >= 1_000_000 ? -1 : fraction * 1000;
+            long seconds = times == null ? 0 : times[index * 2], fraction = fractions[index];
             if (fraction == UTIME_OMIT) continue;
-            if (fraction != UTIME_NOW && fraction is < 0 or >= 1_000_000_000) return -EINVAL;
             DateTime time = fraction == UTIME_NOW ? now : DateTime.UnixEpoch.AddTicks(seconds * TimeSpan.TicksPerSecond + fraction / 100);
             if (handle is not null && index == 0) File.SetLastAccessTimeUtc(handle.SafeFileHandle, time);
             else if (handle is not null) File.SetLastWriteTimeUtc(handle.SafeFileHandle, time);
@@ -572,8 +671,15 @@ public static unsafe partial class HostSyscalls
     {
         string? path = PathOf(directory, pathPointer, out long error, pathOnly: true);
         if (path is null) return error == -EINVAL ? FillUnknown(status) : error;
-        if (Target(path) is null) return Unreachable(path);
-        DriveInfo? drive = DriveInfo.GetDrives().Where(candidate => path.StartsWith(candidate.RootDirectory.FullName, StringComparison.Ordinal))
+        // A descriptor names its file even once unlinked; a path must lead somewhere, and the volume is its final target's.
+        if (pathPointer != 0)
+        {
+            if (Target(path) is not FileSystemInfo target) return Unreachable(path);
+            path = target.FullName;
+        }
+        else path = Path.GetFullPath(path);
+        StringComparison comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        DriveInfo? drive = DriveInfo.GetDrives().Where(candidate => Within(path, candidate.RootDirectory.FullName, comparison))
             .MaxBy(candidate => candidate.RootDirectory.FullName.Length);
         FillUnknown(status);
         try
@@ -587,6 +693,10 @@ public static unsafe partial class HostSyscalls
         }
         catch (Exception failure) when (failure is IOException or UnauthorizedAccessException) { }
         return 0;
+
+        // A mount point holds the paths below it at a separator, so /mnt does not hold /mnt2.
+        static bool Within(string path, string root, StringComparison comparison) =>
+            path.StartsWith(root, comparison) && (path.Length == root.Length || Path.EndsInDirectorySeparator(root) || path[root.Length] == Path.DirectorySeparatorChar);
 
         static long FillUnknown(FileSystemStatus* status)
         {

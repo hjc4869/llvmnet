@@ -10,7 +10,8 @@ namespace LlvmNet.UnitTests;
 /// </summary>
 public sealed unsafe partial class HostFilesTests
 {
-    private const long SysWrite = 1, SysClose = 3, SysPoll = 7, SysPipe2 = 293;
+    private const long SysRead = 0, SysWrite = 1, SysOpen = 2, SysClose = 3, SysPoll = 7, SysFcntl = 72, SysPipe2 = 293;
+    private const int ReadWrite = 2, GetStatusFlags = 3;
     private const short PollIn = 1;
 
     [LibraryImport("libc", EntryPoint = "gettid")]
@@ -108,6 +109,23 @@ public sealed unsafe partial class HostFilesTests
             HostRandom.Fill(new byte[16]);
             Assert.Equal("/dev/urandom", (device.GetValue(null) as FileStream)?.Name);
         }
+    }
+
+    /// <summary>Review 1.94: /dev/tty opened for reading and writing was standard output alone, so reads failed with EBADF.</summary>
+    [Fact]
+    public void TerminalOpensForReadingAndWriting()
+    {
+        byte* path = stackalloc byte[] { (byte)'/', (byte)'d', (byte)'e', (byte)'v', (byte)'/', (byte)'t', (byte)'t', (byte)'y', 0 };
+        long terminal = HostSyscalls.Syscall(SysOpen, (nint)path, ReadWrite, 0, 0, 0, 0);
+        Assert.True(terminal >= 0, $"open /dev/tty: {terminal}");
+        try
+        {
+            Assert.Equal(ReadWrite, HostSyscalls.Syscall(SysFcntl, terminal, GetStatusFlags, 0, 0, 0, 0) & 3);
+            byte unused;
+            Assert.Equal(0, HostSyscalls.Syscall(SysRead, terminal, (nint)(&unused), 0, 0, 0, 0));
+            Assert.Equal(0, HostSyscalls.Syscall(SysWrite, terminal, (nint)(&unused), 0, 0, 0, 0));
+        }
+        finally { HostSyscalls.Syscall(SysClose, terminal, 0, 0, 0, 0, 0); }
     }
 
     [Theory]
