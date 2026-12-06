@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -158,6 +159,38 @@ static int external_default(void)
     return 0;
 }
 
+/* review 1.63: a thread's thread-local storage is released when it exits, so the peak memory stays bounded. */
+static _Thread_local char tls_block[4 << 20];
+
+static void *touch_tls(void *unused)
+{
+    memset(tls_block, 1, sizeof tls_block);
+    return &tls_block[sizeof tls_block - 1];
+}
+
+static long peak_kilobytes(void)
+{
+    struct rusage usage;
+    getrusage(RUSAGE_SELF, &usage);
+    return usage.ru_maxrss;
+}
+
+static int tls_release(void)
+{
+    pthread_t thread;
+    pthread_create(&thread, 0, touch_tls, 0);
+    pthread_join(thread, 0);
+    long before = peak_kilobytes();
+    for (int round = 0; round < 64; round++) {
+        pthread_create(&thread, 0, touch_tls, 0);
+        pthread_join(thread, 0);
+    }
+    long grown = peak_kilobytes() - before;
+    printf("thread-local storage released: %s\n", grown < 100 * 1024 ? "yes" : "no");
+    if (grown >= 100 * 1024) fprintf(stderr, "peak grew by %ld KiB\n", grown);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) return 2;
@@ -168,6 +201,7 @@ int main(int argc, char **argv)
     if (!strcmp(name, "fast-formats")) return fast_formats();
     if (!strcmp(name, "external-mask")) return external_mask();
     if (!strcmp(name, "external-default")) return external_default();
+    if (!strcmp(name, "tls-release")) return tls_release();
     fprintf(stderr, "unknown check %s\n", name);
     return 2;
 }

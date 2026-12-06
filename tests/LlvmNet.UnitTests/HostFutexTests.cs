@@ -132,4 +132,42 @@ public sealed unsafe class HostFutexTests : IDisposable
         Assert.Equal(0, words[0]);
         Assert.Equal(0, HostSyscalls.PriorityFutexesInUse);
     }
+
+    private static ManualResetEventSlim? clonedWaiterEvent;
+
+    /// <summary>A cloned thread's body: one futex wait that times out, which gives the thread its waiter and event.</summary>
+    private static int WaitOnce(nint word)
+    {
+        long* timeout = stackalloc long[2] { 0, 1_000_000 };
+        HostSyscalls.Syscall(SysFutex, word, Wait | Private, 0, (nint)timeout, 0, 0);
+        clonedWaiterEvent = HostSyscalls.FutexWaiterEvent;
+        return 0;
+    }
+
+    /// <summary>Review 2.6 (LC-34): a thread that musl's pthread_create started disposes its futex wait event when it exits.</summary>
+    [Fact]
+    public void ClonedThreadDisposesItsFutexEventOnExit()
+    {
+        const int ChildClearTid = 0x200000;
+        words[1] = 1;
+        delegate* managed<nint, int> body = &WaitOnce;
+        int tid = HostSyscalls.Clone((nint)body, (nint)words, ChildClearTid, 0, 0, (nint)(words + 1), 0);
+        Assert.True(tid > 0);
+        var clock = Stopwatch.StartNew();
+        while (Volatile.Read(ref words[1]) != 0)
+        {
+            Assert.True(clock.Elapsed < TimeSpan.FromSeconds(30), "the cloned thread did not exit");
+            Thread.Sleep(1);
+        }
+        // The child-tid word is cleared just before the thread releases its resources.
+        while (clonedWaiterEvent is { } waiter && !IsDisposed(waiter) && clock.Elapsed < TimeSpan.FromSeconds(30)) Thread.Sleep(1);
+        Assert.NotNull(clonedWaiterEvent);
+        Assert.True(IsDisposed(clonedWaiterEvent));
+    }
+
+    private static bool IsDisposed(ManualResetEventSlim waiter)
+    {
+        try { _ = waiter.WaitHandle; return false; }
+        catch (ObjectDisposedException) { return true; }
+    }
 }

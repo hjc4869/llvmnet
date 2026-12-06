@@ -302,6 +302,9 @@ public static unsafe partial class HostSyscalls
         return 0;
     }
 
+    /// <summary>The calling thread's futex wait event, for tests (tests/LlvmNet.UnitTests/HostFutexTests.cs).</summary>
+    internal static ManualResetEventSlim? FutexWaiterEvent => futexWaiter?.Woken;
+
     /// <summary>The waiters queued on an address, for tests (tests/LlvmNet.UnitTests/HostFutexTests.cs).</summary>
     internal static int QueuedFutexWaiters(nint address)
     {
@@ -529,7 +532,11 @@ public static unsafe partial class HostSyscalls
             {
                 ClearChildTid();
                 threads.TryRemove(tid, out _);
+                // The thread's own native memory: thread-local globals, the stack arena, and the futex waiter's event.
+                ThreadStorage.Release();
                 StackMemory.ReleaseThread();
+                futexWaiter?.Woken.Dispose();
+                futexWaiter = null;
                 Interlocked.Decrement(ref clonedThreads);
             }
         }, StackSizeFor(stack))
