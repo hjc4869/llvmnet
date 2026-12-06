@@ -316,7 +316,7 @@ public static unsafe partial class HostSyscalls
             if (end == PathEnd.DotDot) return -ENOTEMPTY;
             if (link || File.Exists(path)) return -ENOTDIR;
             if (!Directory.Exists(path)) return Missing(path);
-            if (Directory.EnumerateFileSystemEntries(path).Any()) return -ENOTEMPTY;
+            if (HasEntries(path)) return -ENOTEMPTY;
             Directory.Delete(path);
             return 0;
         }
@@ -325,9 +325,7 @@ public static unsafe partial class HostSyscalls
         if (end == PathEnd.Slash) return !link && Directory.Exists(path) ? -EISDIR : link || File.Exists(path) ? -ENOTDIR : Missing(path);
         if (link)
         {
-            // Windows keeps directory links apart from file links; Unix unlinks either the same way.
-            if (OperatingSystem.IsWindows() && (File.GetAttributes(path) & FileAttributes.Directory) != 0) Directory.Delete(path);
-            else File.Delete(path);
+            DeleteLink(path);
             return 0;
         }
         if (Directory.Exists(path)) return -EISDIR;
@@ -351,24 +349,81 @@ public static unsafe partial class HostSyscalls
         bool destinationDirectory = !destinationLink && Directory.Exists(destination);
         bool destinationExists = destinationLink || destinationDirectory || File.Exists(destination);
         if (destinationExists && (flags & NoReplace) != 0) return -EEXIST;
-        if (Path.GetFullPath(source) == Path.GetFullPath(destination)) return 0;
+        string sourcePath = Path.GetFullPath(source), destinationPath = Path.GetFullPath(destination);
+        if (sourcePath == destinationPath) return 0;
         if (!Directory.Exists(Path.GetDirectoryName(destination))) return Missing(destination);
+        // On a file system that ignores case (Windows, macOS by default) a name differing from the source only in case is
+        // the source itself, which rename gives the new case; the parent then lists no entry of exactly that name.
+        if (destinationExists && string.Equals(sourcePath, destinationPath, StringComparison.OrdinalIgnoreCase) && !ListsExactly(destination))
+        {
+            if (sourceDirectory) Directory.Move(source, destination);
+            else File.Move(source, destination);
+            return 0;
+        }
         if (sourceDirectory)
         {
             if (destinationExists && !destinationDirectory) return -ENOTDIR;
-            if (Path.GetFullPath(destination).StartsWith(Path.GetFullPath(source) + Path.DirectorySeparatorChar, StringComparison.Ordinal)) return -EINVAL;
-            if (destinationDirectory)
-            {
-                if (Directory.EnumerateFileSystemEntries(destination).Any()) return -ENOTEMPTY;
-                Directory.Delete(destination);
-            }
+            if (destinationPath.StartsWith(sourcePath + Path.DirectorySeparatorChar, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)) return -EINVAL;
+            if (destinationDirectory) return ReplaceDirectory(source, destination);
             Directory.Move(source, destination);
             return 0;
         }
         if (destinationDirectory) return -EISDIR;
-        if (destinationLink) File.Delete(destination);
+        if (destinationLink) DeleteLink(destination);
         File.Move(source, destination, overwrite: true);
         return 0;
+    }
+
+    /// <summary>Whether the directory holding <paramref name="path"/> lists an entry of exactly its name, case included.</summary>
+    private static bool ListsExactly(string path)
+    {
+        string name = Path.GetFileName(path);
+        return Directory.EnumerateFileSystemEntries(Path.GetDirectoryName(path)!).Any(entry => Path.GetFileName(entry.AsSpan()).SequenceEqual(name));
+    }
+
+    /// <summary>
+    /// rename of a directory over another, which must be empty. Linux replaces it in one step; .NET refuses an existing
+    /// destination, so it moves aside under a temporary name first. A move that fails puts it back, and so does a
+    /// destination that turns out not to be empty, which puts the source back too; it is removed only once the source is
+    /// in place. Removing an empty directory needs no permission on it, so one of mode 0000 is replaced as on Linux.
+    /// </summary>
+    private static long ReplaceDirectory(string source, string destination)
+    {
+        if (HasEntries(destination)) return -ENOTEMPTY;
+        string aside = Path.Combine(Path.GetDirectoryName(destination)!, $".llvmnet-rename-{Guid.NewGuid():N}");
+        Directory.Move(destination, aside);
+        try { Directory.Move(source, destination); }
+        catch
+        {
+            Directory.Move(aside, destination);
+            throw;
+        }
+        try { Directory.Delete(aside); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            Directory.Move(destination, source);
+            Directory.Move(aside, destination);
+            if (error is UnauthorizedAccessException) throw;
+            return -ENOTEMPTY;
+        }
+        return 0;
+    }
+
+    /// <summary>
+    /// Whether a directory has entries. One the process may not list (mode 0000) counts as empty: removing or replacing
+    /// an empty directory needs no permission on the directory itself, and the host refuses a full one (ENOTEMPTY).
+    /// </summary>
+    private static bool HasEntries(string path)
+    {
+        try { return Directory.EnumerateFileSystemEntries(path).Any(); }
+        catch (UnauthorizedAccessException) { return false; }
+    }
+
+    /// <summary>Removes a symbolic link itself. Windows keeps directory links apart from file links; Unix removes either the same way.</summary>
+    private static void DeleteLink(string path)
+    {
+        if (OperatingSystem.IsWindows() && (File.GetAttributes(path) & FileAttributes.Directory) != 0) Directory.Delete(path);
+        else File.Delete(path);
     }
 
     private static long SymbolicLink(nint targetPointer, int directory, nint pathPointer)

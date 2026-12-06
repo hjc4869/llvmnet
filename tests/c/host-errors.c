@@ -652,6 +652,25 @@ static void paths(void)
     descriptor = open("dangling", O_WRONLY | O_CREAT, 0644);
     CHECK("open dangling with O_CREAT", descriptor >= 0 ? close(descriptor) : -1);
     CHECK("its target now exists", access("missing-target", F_OK));
+    /* Removing or replacing an empty directory needs no permission on it; a full one is ENOTEMPTY whatever its mode. */
+    mkdir("locked", 0);
+    CHECK("rmdir an empty mode-0000 directory", rmdir("locked"));
+    mkdir("moving", 0755);
+    write_file("moving/kept", "x");
+    mkdir("locked", 0);
+    CHECK("rename over an empty mode-0000 directory", rename("moving", "locked"));
+    CHECK("the moved directory's file", access("locked/kept", F_OK));
+    mkdir("full", 0755);
+    write_file("full/kept", "x");
+    chmod("full", 0);
+    mkdir("moving", 0755);
+    CHECK("rename over a full mode-0000 directory", rename("moving", "full"));
+    CHECK("rmdir a full mode-0000 directory", rmdir("full"));
+    chmod("full", 0755);
+    CHECK("the source is still there", access("moving", F_OK));
+    write_file("plain", "x");
+    CHECK("rename a file over a directory link", rename("plain", "dirlink"));
+    CHECK("which replaced the link", lstat("dirlink", &metadata) == 0 ? (long)S_ISREG(metadata.st_mode) : -1);
     chdir("..");
 }
 
