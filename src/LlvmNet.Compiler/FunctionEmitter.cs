@@ -2638,11 +2638,25 @@ internal sealed class FunctionEmitter : ValueEmitter
         }
         if (name.StartsWith("llvm.memcpy.", StringComparison.Ordinal) || name.StartsWith("llvm.memmove.", StringComparison.Ordinal) || name.StartsWith("llvm.memset.", StringComparison.Ordinal))
         {
+            // Memory.Copy is memmove (NativeMemory.Copy). The element.unordered.atomic forms copy element by element, each
+            // element one access (BE-49); their fourth operand is the element size, where the others' is isvolatile,
+            // which a call that is never removed or merged satisfies.
+            bool elements = name.Contains(".element.unordered.atomic.", StringComparison.Ordinal);
+            int elementSize = elements ? checked((int)Llvm.LLVMConstIntGetSExtValue(Llvm.LLVMGetOperand(instruction, 3))) : 0;
+            if (elements && elementSize is not (1 or 2 or 4 or 8))
+                throw new NotSupportedException($"{name} with elements of {elementSize} bytes: unordered atomic elements of 1, 2, 4 or 8 bytes are supported.");
             for (uint index = 0; index < 3; index++)
             {
                 Load(Llvm.LLVMGetOperand(instruction, index));
                 if (index == 2)
                     Il.Emit(OpCodes.Conv_U8);
+            }
+            if (elements)
+            {
+                Il.Emit(OpCodes.Ldc_I4, elementSize);
+                Il.Emit(OpCodes.Call, typeof(UnorderedAtomicMemory).GetMethod(name.StartsWith("llvm.memset.", StringComparison.Ordinal)
+                    ? nameof(UnorderedAtomicMemory.Set) : nameof(UnorderedAtomicMemory.Copy))!);
+                return;
             }
             Il.Emit(OpCodes.Call, typeof(Memory).GetMethod(name.StartsWith("llvm.memset.", StringComparison.Ordinal) ? nameof(Memory.Set) : nameof(Memory.Copy))!);
             Il.Emit(OpCodes.Pop);
