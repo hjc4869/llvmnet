@@ -17,6 +17,7 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -433,6 +434,55 @@ static int thread_atexit_keys(void)
     return 0;
 }
 
+/* review 4.10: a raw nanosleep that pthread_cancel interrupts (not a cancellation point, so the thread goes on) fails
+ * with EINTR and reports the time left; clock_nanosleep refuses the clocks Linux cannot sleep on. */
+static long raw_sleep_result;
+static int raw_sleep_errno;
+static struct timespec raw_sleep_left = { -1, -1 };
+static volatile int raw_sleep_started;
+
+static void *raw_sleeper(void *unused)
+{
+    struct timespec request = { 5, 0 };
+    raw_sleep_started = 1;
+    raw_sleep_result = syscall(SYS_nanosleep, &request, &raw_sleep_left);
+    raw_sleep_errno = errno;
+    return 0;
+}
+
+static int sleep_remaining(void)
+{
+    pthread_t thread;
+    pthread_create(&thread, 0, raw_sleeper, 0);
+    while (!raw_sleep_started) sched_yield();
+    pause_ms(200);
+    pthread_cancel(thread);
+    void *result;
+    pthread_join(thread, &result);
+    printf("raw nanosleep: %ld (%s)\n", raw_sleep_result, raw_sleep_result < 0 ? strerror(raw_sleep_errno) : "no error");
+    printf("time left between 3 and 5 s: %s\n",
+        raw_sleep_left.tv_sec >= 3 && raw_sleep_left.tv_sec < 5 && raw_sleep_left.tv_nsec >= 0 && raw_sleep_left.tv_nsec < 1000000000 ? "yes" : "no");
+    printf("thread went on: %s\n", result == PTHREAD_CANCELED ? "no" : "yes");
+    return 0;
+}
+
+static int sleep_clocks(void)
+{
+    static const struct { clockid_t clock; const char *name; } clocks[] = {
+        { CLOCK_REALTIME, "CLOCK_REALTIME" }, { CLOCK_MONOTONIC, "CLOCK_MONOTONIC" },
+        { CLOCK_BOOTTIME, "CLOCK_BOOTTIME" }, { CLOCK_MONOTONIC_RAW, "CLOCK_MONOTONIC_RAW" },
+        { CLOCK_REALTIME_COARSE, "CLOCK_REALTIME_COARSE" }, { CLOCK_MONOTONIC_COARSE, "CLOCK_MONOTONIC_COARSE" },
+        { CLOCK_THREAD_CPUTIME_ID, "CLOCK_THREAD_CPUTIME_ID" }, { 99, "clock 99" },
+    };
+    struct timespec request = { 0, 1000000 };
+    for (size_t i = 0; i < sizeof clocks / sizeof *clocks; i++) {
+        int result = clock_nanosleep(clocks[i].clock, 0, &request, 0);
+        printf("clock_nanosleep(%s): %s\n", clocks[i].name, !result ? "slept" : result == EOPNOTSUPP ? "EOPNOTSUPP" :
+            result == EINVAL ? "EINVAL" : strerror(result));
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) return 2;
@@ -450,6 +500,8 @@ int main(int argc, char **argv)
     if (!strcmp(name, "spawn-actions")) return spawn_actions();
     if (!strcmp(name, "cancel-disabled")) return cancel_disabled();
     if (!strcmp(name, "thread-atexit-keys")) return thread_atexit_keys();
+    if (!strcmp(name, "sleep-remaining")) return sleep_remaining();
+    if (!strcmp(name, "sleep-clocks")) return sleep_clocks();
     fprintf(stderr, "unknown check %s\n", name);
     return 2;
 }
