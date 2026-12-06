@@ -55,6 +55,53 @@ public sealed class HostZoneInfoTests
         Assert.Equal(footer, Parse(HostZoneInfo.Generate(zone)).Footer);
     }
 
+    private static TimeZoneInfo CustomZone(TimeSpan standard, TimeZoneInfo.TransitionTime start, TimeZoneInfo.TransitionTime end)
+    {
+        var rule = TimeZoneInfo.AdjustmentRule.CreateAdjustmentRule(new DateTime(2000, 1, 1), DateTime.MaxValue.Date, TimeSpan.FromHours(1), start, end);
+        return TimeZoneInfo.CreateCustomTimeZone("Custom", standard, "Custom", "Custom", "Custom daylight", [rule]);
+    }
+
+    private static readonly DateTime midnight = new(1, 1, 1, 0, 0, 0, DateTimeKind.Unspecified);
+
+    /// <summary>Review 4.12: a rule on fixed dates kept daylight time only until 2037; it is a POSIX Jn rule.</summary>
+    [Fact]
+    public void FooterStatesFixedDateRules()
+    {
+        TimeZoneInfo zone = CustomZone(new TimeSpan(3, 30, 0),
+            TimeZoneInfo.TransitionTime.CreateFixedDateRule(midnight, 3, 22), TimeZoneInfo.TransitionTime.CreateFixedDateRule(midnight, 9, 22));
+        Assert.Equal("<+0330>-3:30<+0430>-4:30,J81/0,J265/0", Parse(HostZoneInfo.Generate(zone)).Footer);
+    }
+
+    /// <summary>Review 4.12: a southern zone in daylight time on 1 January 2038 kept its daylight offset as standard time.</summary>
+    [Fact]
+    public void FooterOfASouthernZoneHasItsStandardOffset()
+    {
+        TimeZoneInfo zone = CustomZone(TimeSpan.FromHours(-3),
+            TimeZoneInfo.TransitionTime.CreateFixedDateRule(midnight, 10, 15), TimeZoneInfo.TransitionTime.CreateFixedDateRule(midnight, 2, 15));
+        Assert.Equal("<-03>3<-02>2,J288/0,J46/0", Parse(HostZoneInfo.Generate(zone)).Footer);
+    }
+
+    /// <summary>Review 4.12: Windows states midnight at a day's end as 23:59:59.999, which the footer truncated to 23:59:59.</summary>
+    [Fact]
+    public void FooterRoundsTransitionTimes()
+    {
+        var late = new DateTime(1, 1, 1, 23, 59, 59, 999, DateTimeKind.Unspecified);
+        TimeZoneInfo zone = CustomZone(TimeSpan.FromHours(1),
+            TimeZoneInfo.TransitionTime.CreateFloatingDateRule(late, 3, 5, DayOfWeek.Sunday), TimeZoneInfo.TransitionTime.CreateFloatingDateRule(late, 10, 5, DayOfWeek.Sunday));
+        Assert.Equal("<+01>-1<+02>-2,M3.5.0/24,M10.5.0/24", Parse(HostZoneInfo.Generate(zone)).Footer);
+    }
+
+    /// <summary>Review 2.6: names that are no zone were cached as misses without bound.</summary>
+    [Fact]
+    public void MissingZonesAreNotCached()
+    {
+        if (Environment.GetEnvironmentVariable("LLVMNET_ZONEINFO") == "host") return;
+        var images = (System.Collections.IDictionary)typeof(HostZoneInfo).GetField("images", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.GetValue(null)!;
+        string name = "Nowhere/No_Such_Zone_" + Guid.NewGuid().ToString("N");
+        Assert.Null(HostZoneInfo.Image("/usr/share/zoneinfo/" + name));
+        Assert.False(images.Contains(name));
+    }
+
     [Theory]
     [InlineData("America/New_York")]
     [InlineData("Europe/Berlin")]
