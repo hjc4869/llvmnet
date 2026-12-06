@@ -43,14 +43,14 @@ public sealed class LaunchersTests : IDisposable
     public void PayloadReadsALongSecondLine()
     {
         // Review 1.66: the payload's path on the launcher's second line may be longer than the 1 KB that was read.
-        string nested = directory;
-        for (int level = 0; level < 6; level++) nested = Path.Combine(nested, new string((char)('a' + level), 200) + "é");
-        string payload = Path.Combine(Directory.CreateDirectory(nested).FullName, "program.dll");
+        // The "./" steps make the line long while the path stays inside macOS's 1024-byte PATH_MAX.
+        string nested = Directory.CreateDirectory(Path.Combine(directory, new string('a', 200) + "é")).FullName;
+        string payload = Path.Combine(nested, "program.dll");
         File.WriteAllText(payload, "");
         string launcher = Path.Combine(directory, "prog");
-        string relative = Path.GetRelativePath(directory, payload).Replace('\\', '/');
+        string relative = string.Concat(Enumerable.Repeat("./", 450)) + Path.GetRelativePath(directory, payload).Replace('\\', '/');
         Assert.True(System.Text.Encoding.UTF8.GetByteCount(relative) > 1100);
         File.WriteAllText(launcher, $"#!/bin/sh\n# {Launchers.Marker}{relative}\nexec dotnet \"$0\"\n");
-        Assert.Equal(RealPath(Path.Combine(Launchers.Resolve(directory), relative)), Launchers.Payload(launcher));
+        Assert.Equal(RealPath(Path.Combine(Launchers.Resolve(directory), Path.GetRelativePath(directory, payload))), Launchers.Payload(launcher));
     }
 }
