@@ -112,3 +112,17 @@ for runtime in portable system; do
         "$(sed -n 's/^set(CMAKE_C_COMPILER_VERSION "\(.*\)")$/\1/p' "$build"/CMakeFiles/*/CMakeCCompiler.cmake)" \
         "$(wc -l <"$build/probes.txt")" "$languages" "$runtime"
 done
+# The SHARED-library rule (llvmnet-rules.cmake) reads the link line as a linker does: the separate value of an option is
+# not an object, -L and -l take theirs, and -l:<file> names the archive exactly (TC-26, review 1.24).
+rules="$test_output/rules"
+mkdir -p "$rules/lib"
+for name in own dependency exact; do
+    printf 'int %s(void) { return 1; }\n' "$name" >"$rules/$name.c"
+    clang-22 -c -emit-llvm "$rules/$name.c" -o "$rules/$name.o"
+done
+llvm-ar-22 qc "$rules/lib/libdependency.a" "$rules/dependency.o"
+llvm-ar-22 qc "$rules/lib/exact.a" "$rules/exact.o"
+cmake -DLLVMNET_ARCHIVE="$rules/libown.so" -DLLVMNET_AR=llvm-ar-22 -DLLVMNET_RANLIB=llvm-ranlib-22 -P "$root/cmake/llvmnet-rules.cmake" -- \
+    "$rules/own.o" -z relro -Xlinker --version-script -Xlinker "$rules/exports.map" -L "$rules/lib" -l dependency -l:exact.a -lc
+test "$(llvm-ar-22 t "$rules/libown.so" | LC_ALL=C sort | tr '\n' ' ')" == "dependency.o exact.o own.o "
+printf 'PASS: the SHARED-library rule skips the values of two-argument options and finds -l and -l:<file> archives\n'
