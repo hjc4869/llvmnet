@@ -21,6 +21,19 @@ public sealed unsafe class WideIntegerTests
         Assert.Equal(expected, WideInteger.Low(WideInteger.ExtendSign((UInt128)(ulong)bits, width)));
 
     [Fact]
+    public void OversizedShiftsArePoisonNotATrap()
+    {
+        // Review 1.55: Clang -O2 speculates `n < 128 ? x << n : 0` into the shift and a select.
+        UInt128 minusForty = WideInteger.Mask(unchecked((UInt128)(Int128)(-40)), 96);
+        Assert.Equal(UInt128.Zero, WideInteger.Binary(1, 128, 20, 128));
+        Assert.Equal(UInt128.Zero, WideInteger.Binary(UInt128.MaxValue, new UInt128(1, 0), 21, 128));
+        Assert.Equal(UInt128.Zero, WideInteger.Binary(1, 96, 20, 96));
+        Assert.Equal(WideInteger.Mask(UInt128.MaxValue, 96), WideInteger.Binary(minusForty, 300, 22, 96));
+        Assert.Equal((UInt128)8, WideInteger.Binary(1, 3, 20, 128));
+        Assert.Equal(WideInteger.Mask(unchecked((UInt128)(Int128)(-5)), 96), WideInteger.Binary(minusForty, 3, 22, 96));
+    }
+
+    [Fact]
     public void CountsAreBoundedByWidth()
     {
         Assert.Equal((UInt128)3, WideInteger.CountBits(0b1011, 80, 0));

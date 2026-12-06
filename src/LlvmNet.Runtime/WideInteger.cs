@@ -132,6 +132,11 @@ public static unsafe class WideInteger
         return whole >= (double)umax ? umax : (UInt128)whole;
     }
 
+    /// <summary>
+    /// An LLVM binary operator on 65- to 128-bit integers. A shift by the width or more is poison, not undefined
+    /// behavior: Clang speculates <c>n &lt; 128 ? x &lt;&lt; n : 0</c> into the shift and a select, so the shift runs with
+    /// the oversized count and must not trap. It gives 0 (shl, lshr) or the sign (ashr), as other poison values here do.
+    /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static UInt128 Binary(UInt128 left, UInt128 right, int opcode, int width)
     {
@@ -149,20 +154,14 @@ public static unsafe class WideInteger
             case 15: return Mask(unchecked((UInt128)((Int128)ExtendSign(left, width) / (Int128)ExtendSign(right, width))), width);
             case 17: return Mask(left % right, width);
             case 18: return Mask(unchecked((UInt128)((Int128)ExtendSign(left, width) % (Int128)ExtendSign(right, width))), width);
-            case 20: return Mask(left << ShiftAmount(right, width), width);
-            case 21: return Mask(left >> ShiftAmount(right, width), width);
-            case 22: return Mask(unchecked((UInt128)((Int128)ExtendSign(left, width) >> ShiftAmount(right, width))), width);
+            case 20: return right >= (uint)width ? UInt128.Zero : Mask(left << (int)(ulong)right, width);
+            case 21: return right >= (uint)width ? UInt128.Zero : Mask(left >> (int)(ulong)right, width);
+            case 22: return Mask(unchecked((UInt128)((Int128)ExtendSign(left, width) >> (right >= (uint)width ? width - 1 : (int)(ulong)right))), width);
             case 23: return Mask(new UInt128(High(left) & High(right), (ulong)left & (ulong)right), width);
             case 24: return Mask(new UInt128(High(left) | High(right), (ulong)left | (ulong)right), width);
             case 25: return Mask(new UInt128(High(left) ^ High(right), (ulong)left ^ (ulong)right), width);
             default: throw new NotSupportedException($"Wide integer opcode {opcode}");
         }
-    }
-
-    private static int ShiftAmount(UInt128 amount, int width)
-    {
-        if (amount >= (uint)width) throw new ArithmeticException("Undefined oversized LLVM integer shift.");
-        return (int)(ulong)amount;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
