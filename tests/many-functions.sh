@@ -5,8 +5,9 @@
 # writes 70,000 functions that call their neighbours across the class boundaries and are all called through a table of
 # function pointers (in system mode each also gets a native callback entry point), with a thread-local counter and
 # calls into the C library from the last class; the program must print what the native build prints in both runtime
-# modes. A library with as many internal functions is entered through its export, which runs Program's type
-# initializer (the globals) before any of them.
+# modes. A library with as many functions, half of them exported (more public methods than Program has room for beside
+# its share of internal ones, BE-49), is entered through its exports, which run Program's type initializer (the
+# globals) before any of them.
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 rm -rf "$test_output"
 mkdir -p "$test_output"

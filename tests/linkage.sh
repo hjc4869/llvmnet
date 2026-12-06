@@ -18,9 +18,11 @@ for runtime in system portable; do
     llvm-ar-22 rcs "$out/libmember.a" "$out/member.o"
     "$llvmnet" --runtime="$runtime" "$fixtures/weak-default.c" "$fixtures/strong.c" "$out/libmember.a" -o "$out/weak.dll"
     dotnet "$out/weak.dll"
-    "$llvmnet" --runtime="$runtime" -shared "$fixtures/library.c" -o "$out/AliasLibrary.dll"
-    "$llvmnet" --runtime="$runtime" "$fixtures/client.c" --cil-reference "$out/AliasLibrary.dll" -o "$out/alias-client.dll"
-    dotnet "$out/alias-client.dll"
+    for level in -O0 -O2; do
+        "$llvmnet" --runtime="$runtime" "$level" -shared "$fixtures/library.c" -o "$out/AliasLibrary$level.dll"
+        "$llvmnet" --runtime="$runtime" "$fixtures/client.c" --cil-reference "$out/AliasLibrary$level.dll" -o "$out/alias-client$level.dll"
+        dotnet "$out/alias-client$level.dll"
+    done
     abi=dotnet64-v2
     [[ "$runtime" == system ]] && abi=system-linux-x64-v1
     { cat "$root/tests/ir/linkage.ll"; printf '\n!llvm.module.flags = !{!0}\n!0 = !{i32 1, !"llvmnet.abi", !"%s"}\n' "$abi"; } >"$out/linkage.ll"
