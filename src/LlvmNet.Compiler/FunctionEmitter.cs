@@ -2300,7 +2300,8 @@ internal sealed class FunctionEmitter : ValueEmitter
     /// caller's frame, forwarded variadic arguments, and calls through a prototype other than the callee's. Windows x64
     /// also passes 16-byte values (vectors, long double, i128) by reference, so there NativeAOT makes a call with one an
     /// ordinary call; Skia's skcms passes &lt;4 x float&gt;. Returns false for the calls made as ordinary calls: an
-    /// undefined weak callee, which traps, and in system mode a native callee.
+    /// undefined weak callee, which traps, in system mode a native callee, and a managed callee of another CIL signature
+    /// (a runtime export or a referenced library's export that returns a vector).
     /// </summary>
     private bool MustTailCall(nint instruction)
     {
@@ -2318,6 +2319,13 @@ internal sealed class FunctionEmitter : ValueEmitter
             throw new NotSupportedException($"musttail call to {name}: calls that forward variadic arguments cannot be tail calls.");
         if (direct && signature != Llvm.LLVMGlobalGetValueType(target))
             throw new NotSupportedException($"musttail call to {name} through another prototype: {Llvm.PrintType(signature)} versus {Llvm.PrintType(Llvm.LLVMGlobalGetValueType(target))}");
+        // A runtime export or an export of a referenced library returns a vector as its CIL vector type, not as the bytes
+        // this method returns, and may take vectors of other lanes: a tail. call needs the same CIL signature, so such a
+        // call is an ordinary one, a frame that ends the chain.
+        if (direct && (Compiler.Methods.TryGetValue(target, out MethodInfo? resolved) ? resolved : Compiler.ResolveFunction(target)) is MethodInfo callee &&
+            callee is not MethodBuilder && (callee.ReturnType != method.ReturnType ||
+                !callee.GetParameters().Select(parameter => parameter.ParameterType).SequenceEqual(Types.Parameters(signature))))
+            return false;
         nint[] types = [Llvm.LLVMGetReturnType(signature), .. Enumerable.Range(0, checked((int)Llvm.LLVMCountParamTypes(signature)))
             .Select(index => Llvm.LLVMTypeOf(Llvm.LLVMGetOperand(instruction, (uint)index)))];
         if (Types.Return(types[0]) != method.ReturnType || types.Any(type => !CilCompiler.NativeScalar(Types.Map(type)) && Types.Size(type) > 16))

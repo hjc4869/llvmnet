@@ -140,13 +140,30 @@ internal sealed class CilCompiler(CompilerOptions options)
     {
         string name = Llvm.Name(function);
         if (IsSetJump(function)) return $"{name} with its jump buffer";
-        MethodInfo? method = Host is not null && Host.IsSystem(function) ? null
-            : Host is not null && HostInterop.Adapter(name) is MethodInfo adapter ? adapter
-            : runtimeExports.TryGetValue(name, out MethodInfo? export) && (options.Runtime != "portable" || MuslVisible(name, export)) ? export : null;
-        if (method is null) return null;
+        if (Host is not null && Host.IsSystem(function)) return null;
+        MethodInfo? adapter = Host is not null ? HostInterop.Adapter(name) : null;
+        MethodInfo? method = adapter
+            ?? (runtimeExports.TryGetValue(name, out MethodInfo? export) && (options.Runtime != "portable" || MuslVisible(name, export)) ? export : null);
+        if (method is null || (adapter is not null ? AdapterSignature(method, signature) : RuntimeSignature(method, signature))) return null;
         Type[] parameters = method.GetParameters().Select(parameter => parameter.ParameterType).ToArray();
-        return Types.Return(Llvm.LLVMGetReturnType(signature)) == method.ReturnType && Types.Parameters(signature).SequenceEqual(parameters)
-            ? null : $"{method.DeclaringType!.Name}.{method.Name} {CilSignature(method.ReturnType, parameters)}";
+        return $"{method.DeclaringType!.Name}.{method.Name} {CilSignature(method.ReturnType, parameters)}";
+    }
+
+    /// <summary>Whether a system-mode adapter takes and returns the CIL types of the LLVM function type, exactly.</summary>
+    private bool AdapterSignature(MethodInfo adapter, nint signature) => Types.Return(Llvm.LLVMGetReturnType(signature)) == adapter.ReturnType &&
+        Types.Parameters(signature).SequenceEqual(adapter.GetParameters().Select(parameter => parameter.ParameterType));
+
+    /// <summary>
+    /// Whether a runtime export, or an export of a library the program references, takes and returns the CIL types of the
+    /// LLVM function type, or vectors that a call reinterprets (<see cref="Reinterpretable"/>). Such a method returns a
+    /// vector as its CIL vector type, not as the bytes translated functions return one as (TypeSystem.Return).
+    /// </summary>
+    private bool RuntimeSignature(MethodInfo method, nint signature)
+    {
+        Type[] parameters = Types.Parameters(signature);
+        ParameterInfo[] actual = method.GetParameters();
+        return Reinterpretable(Types.Map(Llvm.LLVMGetReturnType(signature)), method.ReturnType) && parameters.Length == actual.Length &&
+            parameters.Zip(actual, (value, parameter) => Reinterpretable(value, parameter.ParameterType)).All(match => match);
     }
 
     internal static bool IsSetJump(nint function) => Llvm.LLVMIsAFunction(function) != 0 && Llvm.LLVMIsDeclaration(function) != 0 &&
@@ -306,8 +323,7 @@ internal sealed class CilCompiler(CompilerOptions options)
             return Host.Resolve(function);
         if (Host is not null && HostInterop.Adapter(name) is MethodInfo adapter)
         {
-            if (Types.Return(Llvm.LLVMGetReturnType(signature)) != adapter.ReturnType ||
-                !Types.Parameters(signature).SequenceEqual(adapter.GetParameters().Select(parameter => parameter.ParameterType)))
+            if (!AdapterSignature(adapter, signature))
                 throw new NotSupportedException($"System runtime adapter ABI mismatch for {name}");
             Methods[function] = adapter;
             return adapter;
@@ -318,9 +334,7 @@ internal sealed class CilCompiler(CompilerOptions options)
             return Methods[function] = kernel;
         if (!runtimeExports.TryGetValue(name, out method) || options.Runtime == "portable" && !MuslVisible(name, method))
             throw new NotSupportedException($"Unresolved function: {name}");
-        if (!Reinterpretable(Types.Map(Llvm.LLVMGetReturnType(signature)), method.ReturnType) ||
-            !Types.Parameters(signature).Zip(method.GetParameters().Select(parameter => parameter.ParameterType), Reinterpretable).All(match => match) ||
-            Types.Parameters(signature).Length != method.GetParameters().Length)
+        if (!RuntimeSignature(method, signature))
             throw new NotSupportedException($"Runtime ABI mismatch for {name}: {Llvm.PrintType(signature)}");
         Methods[function] = method;
         return method;
@@ -427,15 +441,15 @@ internal sealed class CilCompiler(CompilerOptions options)
             // A library exports its external, default-visibility definitions as public CExport methods (-fvisibility and
             // visibility attributes decide, as for a native library); the rest, and everything in an executable, is private.
             bool exported = options.Library && Llvm.IsExported(function) && (options.EmbeddedExports is null || options.EmbeddedExports.Contains(Llvm.Name(function)));
-            // A library that embeds the C library exports a wrapper that gives the calling .NET thread musl's thread state
-            // on its first call (NativeCallbacks.Enter) and calls the function, which the library's own code calls directly.
-            bool wrapped = exported && options.EmbedLibc;
+            // A library that embeds the C library, or whose function returns a vector of at most 16 bytes, exports a
+            // wrapper (ExportWrapper) of the function, which the library's own code calls directly.
+            bool wrapped = exported && (options.EmbedLibc || Types.ReturnsBytes(Llvm.LLVMGetReturnType(signature)));
             MethodBuilder method;
             try
             {
                 method = (exported && !wrapped ? Program : MethodHolder()).DefineMethod(Llvm.Name(function), (exported && !wrapped ? MethodAttributes.Public : MethodAttributes.Assembly) | MethodAttributes.Static,
                     Types.Return(Llvm.LLVMGetReturnType(signature)), Types.Parameters(signature));
-                if (wrapped) exportWrappers[function] = ExportWrapper(Llvm.Name(function), method, Types.Return(Llvm.LLVMGetReturnType(signature)), Types.Parameters(signature));
+                if (wrapped) exportWrappers[function] = ExportWrapper(function, method);
             }
             catch (Exception error) { throw CompilationError.InFunction(error, function); }
             if (exported) (wrapped ? exportWrappers[function] : method).SetCustomAttribute(new CustomAttributeBuilder(typeof(CExportAttribute).GetConstructor([typeof(string)])!, [Llvm.Name(function)]));
@@ -731,18 +745,24 @@ internal sealed class CilCompiler(CompilerOptions options)
     }
 
     /// <summary>
-    /// The public CExport method of a function that a library embedding the C library exports: it gives a .NET thread
-    /// that has no musl thread state yet one (NativeCallbacks.Enter, a thread-local test on later calls) and calls the
-    /// translated function.
+    /// The public CExport method of a library's function that calls the translated function. In a library that embeds
+    /// the C library it first gives a .NET thread that has no musl thread state yet one (NativeCallbacks.Enter, a
+    /// thread-local test on later calls). A vector of at most 16 bytes, which translated code returns as its bytes
+    /// (TypeSystem.Return), a type of the library's own, it returns as its CIL vector type, as the runtime's exports
+    /// return vectors, so that a program referencing the library (--cil-reference) resolves and calls it (BE-49).
     /// </summary>
-    private MethodBuilder ExportWrapper(string name, MethodBuilder implementation, Type returnType, Type[] parameters)
+    private MethodBuilder ExportWrapper(nint function, MethodBuilder implementation)
     {
-        MethodBuilder wrapper = Program.DefineMethod(name, MethodAttributes.Public | MethodAttributes.Static, returnType, parameters);
+        nint signature = Llvm.LLVMGlobalGetValueType(function);
+        nint returnType = Llvm.LLVMGetReturnType(signature);
+        Type[] parameters = Types.Parameters(signature);
+        MethodBuilder wrapper = Program.DefineMethod(Llvm.Name(function), MethodAttributes.Public | MethodAttributes.Static, Types.Map(returnType), parameters);
         ILGenerator il = wrapper.GetILGenerator();
-        il.Emit(OpCodes.Call, typeof(NativeCallbacks).GetMethod(nameof(NativeCallbacks.Enter))!);
+        if (options.EmbedLibc) il.Emit(OpCodes.Call, typeof(NativeCallbacks).GetMethod(nameof(NativeCallbacks.Enter))!);
         for (int index = 0; index < parameters.Length; index++)
             il.Emit(OpCodes.Ldarg, (short)index);
         il.Emit(OpCodes.Call, implementation);
+        if (Types.ReturnsBytes(returnType)) new ValueEmitter(this, il).Vectors.FromBoundary(returnType);
         il.Emit(OpCodes.Ret);
         return wrapper;
     }
