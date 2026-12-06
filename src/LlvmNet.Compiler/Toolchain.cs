@@ -39,7 +39,12 @@ internal static class Toolchain
         List<string> expanded = [];
         foreach (string argument in arguments)
         {
-            if (!argument.StartsWith('@')) { expanded.Add(argument); continue; }
+            // As Clang and GCC do, an @ argument that names no file stays as it is: -o @out.o, or a bare @ (review 4.13).
+            if (!argument.StartsWith('@') || argument.Length == 1 || !File.Exists(Path.GetFullPath(argument[1..], directory)))
+            {
+                expanded.Add(argument);
+                continue;
+            }
             string path = Path.GetFullPath(argument[1..], directory);
             if (!active.Add(path)) throw new ArgumentException($"Recursive response file: {path}");
             if (active.Count > 32) throw new ArgumentException("Response file nesting exceeds 32 levels.");

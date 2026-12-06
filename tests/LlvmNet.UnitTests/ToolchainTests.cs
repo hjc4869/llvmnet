@@ -23,6 +23,8 @@ public sealed class ToolchainTests
             Assert.Equal(["-O2", "-DX=1", "-c", "main.c"], Toolchain.ExpandResponseFiles(["@outer.rsp", "main.c"], directory));
             File.WriteAllText(Path.Combine(directory, "inner.rsp"), "@outer.rsp");
             Assert.Throws<ArgumentException>(() => Toolchain.ExpandResponseFiles(["@outer.rsp"], directory));
+            // An @ argument that names no file stays as it is, as Clang and GCC leave it (review 4.13, TC-26).
+            Assert.Equal(["-o", "@out.o", "@", "@missing.rsp", "@."], Toolchain.ExpandResponseFiles(["-o", "@out.o", "@", "@missing.rsp", "@."], directory));
         }
         finally { Directory.Delete(directory, true); }
     }

@@ -63,6 +63,10 @@ grep -qF "  problem:   its header stdio.h clashes with the sysroot's stdio.h" "$
 result=0
 "$output/response executable" || result=$?
 test "$result" -eq 42
+# An @ argument that names no file stays as it is, as for Clang and GCC (TC-26, review 4.13).
+rm -f "$output/@out.o"
+"$root/bin/llvmnet" -c "$root/tests/c/link-library.c" -o "$output/@out.o"
+test -f "$output/@out.o"
 # Include options that take their directory or file as the next argument.
 mkdir -p "$output/after"
 printf '#define RESPONSE_VALUE 42\n' >"$output/after/response-value.h"
