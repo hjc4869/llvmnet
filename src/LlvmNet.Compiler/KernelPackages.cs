@@ -39,6 +39,15 @@ internal sealed partial record KernelPackage(string Name, string Version, string
     [GeneratedRegex("^(linux|linux-musl|win|osx|freebsd)-(x64|arm64)$")]
     private static partial Regex RuntimePattern();
 
+    /// <summary>
+    /// Whether a shared datum's name is a C identifier, as the C that <c>--print-kernel-data</c> writes for the libraries
+    /// names it and its accessor (review 2.1, TC-26): anything else would be compiled as code.
+    /// </summary>
+    internal static bool IsDataName(string name) => DataPattern().IsMatch(name);
+
+    [GeneratedRegex("^[A-Za-z_][A-Za-z0-9_]*$")]
+    private static partial Regex DataPattern();
+
     internal static KernelPackage Read(string directory)
     {
         directory = Path.GetFullPath(directory);
@@ -70,6 +79,7 @@ internal sealed partial record KernelPackage(string Name, string Version, string
                 symbols[symbol.Name] = new KernelSymbol(!(symbol.Value.TryGetProperty("leaf", out JsonElement leaf) && leaf.ValueKind == JsonValueKind.False),
                     symbol.Value.TryGetProperty("optional", out JsonElement optional) && optional.ValueKind == JsonValueKind.True);
             List<string> data = root.TryGetProperty("data", out JsonElement shared) ? [.. shared.EnumerateArray().Select(item => item.GetString()!)] : [];
+            if (data.FirstOrDefault(item => !IsDataName(item)) is string invalid) throw new InvalidDataException($"data \"{invalid}\" must be a C identifier");
             if (runtimes.Count == 0 || symbols.Count + data.Count == 0) throw new InvalidDataException("a package needs runtimes and symbols");
             return new KernelPackage(name, version, library, directory, runtimes, symbols, data);
         }

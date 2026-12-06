@@ -88,4 +88,16 @@ mkdir -p broken
 printf '{"name": "broken", "version": "1", "library": "broken", "runtimes": {"linux-x64": {"shared": "missing.so"}}, "symbols": {"f": {}}}\n' >broken/manifest.json
 "$llvmnet" -O1 --native-kernels broken available.c -o broken.dll 2>broken.err || true
 grep -q 'broken/manifest.json: the linux-x64 shared library .*missing.so does not exist' broken.err
-printf 'PASS: system mode, structure parameters and missing libraries are rejected with their reasons\n'
+# Shared data are named as C names them: the libraries' C declares them by name (TC-26, review 2.1).
+mkdir -p data-name
+: >data-name/libdata-name.so
+printf '{"name": "data-name", "version": "1", "library": "data-name", "runtimes": {"linux-x64": {"shared": "libdata-name.so"}}, "symbols": {"f": {}}, "data": ["t[1]; int f(void) { return 0; } char u"]}\n' >data-name/manifest.json
+"$llvmnet" -O1 --native-kernels data-name available.c -o data-name.dll 2>data-name.err || true
+grep -q 'data-name/manifest.json: data "t\[1\]; int f(void) { return 0; } char u" must be a C identifier' data-name.err
+printf 'sk_scale\nt[1]; int f(void) { return 0; } char u\n' >injected.data
+code=0
+"$llvmnet" --print-kernel-data=injected.data "$kernels/program.c" -o injected.c 2>injected.err || code=$?
+test "$code" -eq 1
+test ! -e injected.c
+grep -q "shared data 't\[1\]; int f(void) { return 0; } char u' is not a C identifier" injected.err
+printf 'PASS: system mode, structure parameters, missing libraries and data not named as in C are rejected with their reasons\n'

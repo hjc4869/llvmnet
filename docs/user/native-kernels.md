@@ -49,7 +49,7 @@ An archive in place of the objects contributes its native members. Projects whos
 
 Assembly reads tables the C defines (ffmpeg's `ff_pw_*` constants, its run-time-initialized transform tables), and C reads tables the assembly defines. Both must see one copy, so a package's library holds the storage of every shared variable, and the program uses it there:
 
-- `data` in the manifest names the variables. For each, the library exports an accessor, `void *llvmnet_kernel_data_<name>(void)`, which returns its address.
+- `data` in the manifest names the variables, as C names them (identifiers; anything else is an error, as is such a name given to `--print-kernel-data`). For each, the library exports an accessor, `void *llvmnet_kernel_data_<name>(void)`, which returns its address.
 - A variable the program defines lives in the library's storage where the running host has the library: the image's initializer copies the C initializer there, and the program's code and the kernels then read and write the same bytes. Where the host has no library, the program allocates it itself, as without a package.
 - A variable only the kernels define is the library's. Where the host has no library, the program gets zeroed storage of its declared size, which its C paths should not read.
 
