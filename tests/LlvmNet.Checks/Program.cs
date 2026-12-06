@@ -219,9 +219,10 @@ try
         return 0;
     }
 #if !LLVMNET_AOT_PROBE
+    // jit-all and call-exports load assemblies at run time, which needs the JIT, so they are compiled only into the
+    // JIT-hosted build; the NativeAOT build (LLVMNET_AOT_PROBE) is for simd128-probe and fails trim analysis with them.
     if (args is ["jit-all", .. string[] roots] && roots.Length > 0)
         return JitValidation.Run(roots);
-#endif
     // Calls int f(void) exports of a managed library in order and prints name=value for each; thread:<name> calls it on a
     // new .NET thread, for libraries that give each calling thread its own C library state (--embed-libc).
     if (args is ["call-exports", string libraryPath, .. string[] calls] && calls.Length > 0)
@@ -247,6 +248,7 @@ try
         }
         return 0;
     }
+#endif
     if (args is ["inspect", string assemblyPath])
     {
         using FileStream stream = File.OpenRead(assemblyPath);
@@ -301,7 +303,7 @@ try
         }
         return 0;
     }
-    Console.Error.WriteLine("Usage: LlvmNet.Checks compare-numeric expected actual absolute-tolerance | inspect assembly.dll | jit-all path... | inspect-methods assembly.dll name-filter | il-opcodes assembly.dll method [--locals] | inspect-signatures assembly.dll | vector-calls assembly.dll | simd128-probe inputs.bin");
+    Console.Error.WriteLine("Usage: LlvmNet.Checks compare-numeric expected actual absolute-tolerance | inspect assembly.dll | jit-all path... | call-exports library.dll [thread:]name... | inspect-methods assembly.dll name-filter | il-opcodes assembly.dll method [--locals] | inspect-signatures assembly.dll | vector-calls assembly.dll | simd128-probe inputs.bin");
     return 2;
 }
 catch (Exception error)
