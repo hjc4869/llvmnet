@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # tags: core libc
-# The portable host layer's threads, signals, processes and memory against native (LC-34): tests/c/host-threads.c runs
-# one check per process, with a time limit because several of them hung before their fix, and each check's output and
-# exit status must match the native build's. thread-limit runs under a task limit in a systemd scope of its own.
+# The portable host layer's threads, signals, processes and memory against native (LC-34, LC-36): tests/c/host-threads.c
+# runs one check per process, with a time limit because several of them hung before their fix, and each check's output
+# and exit status must match the native build's. thread-limit runs under a task limit in a systemd scope of its own.
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 rm -rf "$test_output"
 mkdir -p "$test_output/native" "$test_output/portable"
 source_file="$root/tests/c/host-threads.c"
 clang-22 -O1 -w -pthread "$source_file" -o "$test_output/native/host-threads"
 "$llvmnet" --runtime=portable -O1 -w -pthread "$source_file" -o "$test_output/portable/host-threads.dll"
-checks=(main-exit explicit-sched pi-mutex fast-formats external-mask external-default tls-release longjmp-mask spawn-stdin-pipe spawn-wait spawn-actions cancel-disabled
+checks=(main-exit explicit-sched pi-mutex fast-formats external-mask external-default external-thread-state tls-release longjmp-mask spawn-stdin-pipe spawn-wait spawn-actions cancel-disabled
     thread-atexit-keys sleep-remaining sleep-clocks tkill-targets sigaction-mask thread-limit spawnp-path)
 # Sends SIGTERM once the program reports that it is ready.
 signal_when_ready() {

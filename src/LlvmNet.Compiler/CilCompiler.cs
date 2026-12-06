@@ -881,8 +881,9 @@ internal sealed class CilCompiler(CompilerOptions options)
             il.Emit(OpCodes.Call, typeof(NativeExtensions).GetMethod(nameof(NativeExtensions.RegisterSystem))!);
         }
         // When linked, libc++abi's catch matcher (ports/libcxxabi/llvmnet-catch.cpp) decides which handlers catch an exception.
-        // Callbacks from threads a host library started get musl thread state from the musl port (NX-08); the driver
-        // links these two only into images that use a native extension.
+        // Callbacks from threads a host library started (NX-08) and the program's signal thread (LC-36) get musl thread
+        // state from the musl port; images that use a native extension or embed the C library link these two, and so
+        // does sigaction.
         nint attachThread = Llvm.LLVMGetNamedFunction(module, "__llvmnet_attach_thread");
         nint detachThread = Llvm.LLVMGetNamedFunction(module, "__llvmnet_detach_thread");
         if (attachThread != 0 && Llvm.LLVMIsDeclaration(attachThread) == 0 && detachThread != 0 && Llvm.LLVMIsDeclaration(detachThread) == 0)

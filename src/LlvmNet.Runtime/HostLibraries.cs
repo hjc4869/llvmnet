@@ -200,14 +200,20 @@ public static unsafe class NativeCallbacks
 
     /// <summary>
     /// Registers the musl port's __llvmnet_attach_thread and __llvmnet_detach_thread
-    /// (ports/musl/src/thread/llvmnet/__llvmnet_attach_thread.c); the initializer of an image that links a native
-    /// extension calls this.
+    /// (ports/musl/src/thread/llvmnet/__llvmnet_attach_thread.c); the initializer of an image that links them calls this:
+    /// one that links a native extension or embeds the C library, or one whose program installs a signal handler.
     /// </summary>
     public static void RegisterThreads(nint attach, nint detach)
     {
         attachThread = (delegate*<nint>)attach;
         detachThread = (delegate*<nint, void>)detach;
     }
+
+    /// <summary>
+    /// Gives the calling thread a musl thread descriptor through the registered __llvmnet_attach_thread: the descriptor,
+    /// or 0 when the image registered none or none could be made. For the program's signal thread (LC-36).
+    /// </summary>
+    internal static nint AttachThread() => attachThread == null ? 0 : attachThread();
 
     /// <summary>
     /// Called first by every reverse thunk: on a thread the host library started, which has no musl thread state yet,
