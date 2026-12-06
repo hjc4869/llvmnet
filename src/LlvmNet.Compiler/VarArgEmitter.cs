@@ -7,15 +7,21 @@ namespace LlvmNet;
 /// Builds the software va_list area of a variadic call: x86-64's register save area (six 8-byte general slots, then
 /// eight 16-byte floating-point slots) and overflow area, preceded by the __va_list_tag the callee's va_start copies.
 /// Clang lowers the callee's va_arg to the x86-64 rules, so arguments are placed as the System V ABI classifies them:
-/// integers and pointers in general slots, float and double in floating-point slots, long double and aggregates passed
-/// by value in memory in the overflow area, and a small aggregate, which Clang passes as its eightbytes
-/// (`{ i64, double }`), in one slot per eightbyte when all of them fit, otherwise in the overflow area.
+/// integers and pointers in general slots, float, double and vectors of up to 16 bytes in floating-point slots (one
+/// slot each, a 16-byte vector's whole XMM register), long double, larger vectors and aggregates passed by value in
+/// memory in the overflow area, and a small aggregate, which Clang passes as its eightbytes (`{ i64, double }`), in one
+/// slot per eightbyte when all of them fit, otherwise in the overflow area. va_arg rounds the overflow area's pointer up
+/// to an argument's alignment when that is over 8 bytes, so the area starts at an address aligned to the largest
+/// alignment of the function's overflow arguments.
 /// </summary>
 internal sealed class VarArgEmitter(CilCompiler compiler, ILGenerator il, FunctionEmitter emitter)
 {
     private LocalBuilder? storage;
     private LocalBuilder? slot;
+    /// <summary>The alignment of the area's start, at least 16: the largest one of an argument in its overflow area.</summary>
+    private int alignment = 16;
     private static readonly uint byvalKind = Llvm.LLVMGetEnumAttributeKindForName("byval", 5);
+    private static readonly uint alignKind = Llvm.LLVMGetEnumAttributeKindForName("align", 5);
 
     /// <summary>The aggregate type a byval argument points to, or 0 for any other argument.</summary>
     private static nint ByValueType(nint instruction, uint index)
@@ -23,6 +29,23 @@ internal sealed class VarArgEmitter(CilCompiler compiler, ILGenerator il, Functi
         nint attribute = Llvm.LLVMGetCallSiteEnumAttribute(instruction, index + 1, byvalKind);
         return attribute == 0 ? 0 : Llvm.LLVMGetTypeAttributeValue(attribute);
     }
+
+    /// <summary>
+    /// The alignment of an argument in the overflow area, at least 8: the IR type's, and for a byval argument also its
+    /// call-site alignment, which is its C type's (an over-aligned struct's `align 64`, where the IR type's is 1). On
+    /// another pointer, `align` is the alignment of what it points to.
+    /// </summary>
+    private int OverflowAlignment(nint instruction, uint index, nint type)
+    {
+        int result = Math.Max(8, compiler.Types.Alignment(type));
+        nint attribute = ByValueType(instruction, index) == 0 ? 0 : Llvm.LLVMGetCallSiteEnumAttribute(instruction, index + 1, alignKind);
+        if (attribute != 0) result = Math.Max(result, checked((int)Llvm.LLVMGetEnumAttributeValue(attribute)));
+        return result;
+    }
+
+    /// <summary>Where the overflow area starts: after the __va_list_tag (32 bytes) and the register save area (176), at
+    /// the area's alignment.</summary>
+    private int OverflowStart => (208 + alignment - 1) & -alignment;
 
     /// <summary>Whether the method holds a variadic call area (a frame slot, localloc or arena block).</summary>
     internal bool Allocated => storage is not null;
@@ -39,50 +62,62 @@ internal sealed class VarArgEmitter(CilCompiler compiler, ILGenerator il, Functi
     /// </summary>
     internal void Allocate(nint function, bool arena, bool slot)
     {
-        int size = 0;
+        int arguments = -1;
         foreach (nint instruction in Llvm.Blocks(function).SelectMany(Llvm.Instructions))
         {
             if (Llvm.LLVMGetInstructionOpcode(instruction) is not (5 or 45) || Llvm.LLVMIsFunctionVarArg(Llvm.LLVMGetCalledFunctionType(instruction)) == 0)
                 continue;
-            int callSize = 256;
+            // Each argument, in a slot or the overflow area, with the padding its alignment may need there.
+            int callSize = 0;
             for (uint index = 0; index < Llvm.LLVMGetNumArgOperands(instruction); index++)
             {
                 nint type = ByValueType(instruction, index);
                 if (type == 0) type = Llvm.LLVMTypeOf(Llvm.LLVMGetOperand(instruction, index));
-                callSize = checked(callSize + (int)Math.Max(16, compiler.Types.Size(type)) + 16);
+                int argumentAlignment = OverflowAlignment(instruction, index, type);
+                alignment = Math.Max(alignment, argumentAlignment);
+                callSize = checked(callSize + (int)Math.Max(16, compiler.Types.Size(type)) + Math.Max(16, argumentAlignment));
             }
-            size = Math.Max(size, callSize);
+            arguments = Math.Max(arguments, callSize);
         }
-        if (size == 0)
+        if (arguments < 0)
             return;
+        int size = checked(OverflowStart + 48 + arguments);
         storage = il.DeclareLocal(typeof(nint));
-        if (slot && !arena && size <= SlotLimit)
+        if (slot && !arena && checked(size + alignment - 1) <= SlotLimit)
         {
-            // 15 bytes more, for the 16-byte alignment of localloc's block: va_arg aligns the overflow area's pointer
-            // itself, so the area's offsets hold only from an aligned start. Each call computes the address (Pack).
-            this.slot = il.DeclareLocal(compiler.Types.Block(size + 15));
+            // alignment - 1 bytes more, to round the start up: va_arg aligns the overflow area's pointer itself, so the
+            // area's offsets hold only from an aligned start. Each call computes the address (Pack).
+            this.slot = il.DeclareLocal(compiler.Types.Block(size + alignment - 1));
             return;
         }
         if (arena)
         {
-            // Arena blocks are not aligned; the floating-point slots are 16-byte ones, as in localloc's block.
-            il.Emit(OpCodes.Ldc_I4, size + 15);
+            // Arena blocks are not aligned.
+            il.Emit(OpCodes.Ldc_I4, size + alignment - 1);
             il.Emit(OpCodes.Conv_U);
             il.Emit(OpCodes.Call, typeof(StackMemory).GetMethod(nameof(StackMemory.Allocate))!);
-            il.Emit(OpCodes.Ldc_I4, 15);
-            il.Emit(OpCodes.Conv_I);
-            il.Emit(OpCodes.Add);
-            il.Emit(OpCodes.Ldc_I4, -16);
-            il.Emit(OpCodes.Conv_I);
-            il.Emit(OpCodes.And);
+            AlignUp();
         }
         else
         {
-            il.Emit(OpCodes.Ldc_I4, size);
+            // localloc's block is 16-byte aligned.
+            il.Emit(OpCodes.Ldc_I4, alignment > 16 ? size + alignment - 1 : size);
             il.Emit(OpCodes.Conv_U);
             il.Emit(OpCodes.Localloc);
+            if (alignment > 16) AlignUp();
         }
         il.Emit(OpCodes.Stloc, storage);
+    }
+
+    /// <summary>Rounds the address on the stack up to the area's alignment.</summary>
+    private void AlignUp()
+    {
+        il.Emit(OpCodes.Ldc_I4, alignment - 1);
+        il.Emit(OpCodes.Conv_I);
+        il.Emit(OpCodes.Add);
+        il.Emit(OpCodes.Ldc_I4, -alignment);
+        il.Emit(OpCodes.Conv_I);
+        il.Emit(OpCodes.And);
     }
 
     internal void Pack(nint instruction)
@@ -91,16 +126,11 @@ internal sealed class VarArgEmitter(CilCompiler compiler, ILGenerator il, Functi
             throw new InvalidOperationException("Variadic frame was not allocated.");
         if (slot is not null)
         {
-            // The slot's address, rounded up to 16 bytes, at the call: entry stays free of it, and the pointer is not
-            // kept in a register across the whole method.
+            // The slot's address, rounded up to the area's alignment, at the call: entry stays free of it, and the
+            // pointer is not kept in a register across the whole method.
             il.Emit(OpCodes.Ldloca, slot);
             il.Emit(OpCodes.Conv_U);
-            il.Emit(OpCodes.Ldc_I4, 15);
-            il.Emit(OpCodes.Conv_I);
-            il.Emit(OpCodes.Add);
-            il.Emit(OpCodes.Ldc_I4, -16);
-            il.Emit(OpCodes.Conv_I);
-            il.Emit(OpCodes.And);
+            AlignUp();
             il.Emit(OpCodes.Stloc, storage);
         }
         uint fixedCount = Llvm.LLVMCountParamTypes(Llvm.LLVMGetCalledFunctionType(instruction));
@@ -127,10 +157,10 @@ internal sealed class VarArgEmitter(CilCompiler compiler, ILGenerator il, Functi
                 // reaches the callee as its pointer parameter; a variadic one is copied into the overflow area, where
                 // the callee's va_arg reads it.
                 if (index < fixedCount) continue;
-                int alignment = Math.Max(8, compiler.Types.Alignment(byValue));
-                overflow = (overflow + alignment - 1) & -(long)alignment;
+                int argumentAlignment = OverflowAlignment(instruction, index, byValue);
+                overflow = (overflow + argumentAlignment - 1) & -(long)argumentAlignment;
                 il.Emit(OpCodes.Ldloc, storage);
-                emitter.Offset(208 + overflow);
+                emitter.Offset(OverflowStart + overflow);
                 emitter.Load(operand);
                 il.Emit(OpCodes.Ldc_I8, compiler.Types.Size(byValue));
                 il.Emit(OpCodes.Call, typeof(Memory).GetMethod(nameof(Memory.Copy))!);
@@ -163,10 +193,10 @@ internal sealed class VarArgEmitter(CilCompiler compiler, ILGenerator il, Functi
                     continue;
                 }
                 if (index < fixedCount) continue;
-                int alignment = Math.Max(8, compiler.Types.Alignment(type));
-                overflow = (overflow + alignment - 1) & -(long)alignment;
+                int argumentAlignment = OverflowAlignment(instruction, index, type);
+                overflow = (overflow + argumentAlignment - 1) & -(long)argumentAlignment;
                 il.Emit(OpCodes.Ldloc, storage);
-                emitter.Offset(208 + overflow);
+                emitter.Offset(OverflowStart + overflow);
                 emitter.Load(operand);
                 emitter.StoreMemory(type);
                 overflow += (compiler.Types.Size(type) + 7) & -8L;
@@ -182,11 +212,16 @@ internal sealed class VarArgEmitter(CilCompiler compiler, ILGenerator il, Functi
             }
             else
             {
-                int alignment = Math.Max(8, compiler.Types.Alignment(type));
-                overflow = (overflow + alignment - 1) & -(long)alignment;
-                offset = 208 + overflow;
+                // A fixed argument in memory reaches the callee as its parameter, so it takes no room here.
+                if (index < fixedCount) continue;
+                int argumentAlignment = OverflowAlignment(instruction, index, type);
+                overflow = (overflow + argumentAlignment - 1) & -(long)argumentAlignment;
+                offset = OverflowStart + overflow;
                 overflow += (compiler.Types.Size(type) + 7) & -8L;
             }
+            // A fixed argument takes its register slot, as native code passes it, so the variadic ones follow it; the
+            // callee reads it from its parameter, never from the slot.
+            if (index < fixedCount) continue;
             il.Emit(OpCodes.Ldloc, storage);
             emitter.Offset(offset);
             emitter.Load(operand);
@@ -214,7 +249,7 @@ internal sealed class VarArgEmitter(CilCompiler compiler, ILGenerator il, Functi
         il.Emit(OpCodes.Ldloc, storage);
         emitter.Offset(8);
         il.Emit(OpCodes.Ldloc, storage);
-        emitter.Offset(208 + firstOverflow);
+        emitter.Offset(OverflowStart + firstOverflow);
         il.Emit(OpCodes.Stind_I);
         il.Emit(OpCodes.Ldloc, storage);
         emitter.Offset(16);
@@ -224,8 +259,10 @@ internal sealed class VarArgEmitter(CilCompiler compiler, ILGenerator il, Functi
     }
 
     /// <summary>
-    /// The eightbytes of an aggregate Clang coerced for register passing: each element is an integer, pointer, float,
-    /// double or small vector that fills at most one eightbyte. Null when the aggregate is of another shape, which
+    /// The register slots of an aggregate Clang coerced for register passing: each element is an integer, pointer,
+    /// float, double or small vector that fills at most one eightbyte, each in a slot of its own. A vector of up to 16
+    /// bytes, of any lane type, is one floating-point slot: x86-64 classifies a 16-byte vector as SSE and SSEUP, one XMM
+    /// register, which va_arg reads whole from one 16-byte slot. Null when the aggregate is of another shape, which
     /// x86-64 passes in memory.
     /// </summary>
     private List<(long Offset, long Size, bool Floating)>? Eightbytes(nint type)
@@ -234,14 +271,7 @@ internal sealed class VarArgEmitter(CilCompiler compiler, ILGenerator il, Functi
         List<(long, long, bool)> result = [];
         int kind = TypeSystem.Kind(type);
         if (kind == 13)
-        {
-            nint element = Llvm.LLVMGetElementType(type);
-            if (TypeSystem.Kind(element) is not (2 or 3 or 8)) return null;
-            // A vector up to 8 bytes is one eightbyte; a 16-byte vector is two.
-            for (long offset = 0; offset < compiler.Types.Size(type); offset += 8)
-                result.Add((offset, Math.Min(8, compiler.Types.Size(type) - offset), TypeSystem.Kind(element) is 2 or 3));
-            return result;
-        }
+            return TypeSystem.Kind(Llvm.LLVMGetElementType(type)) is 2 or 3 or 8 ? [(0, compiler.Types.Size(type), true)] : null;
         uint count = kind == 10 ? Llvm.LLVMCountStructElementTypes(type) : checked((uint)Llvm.LLVMGetArrayLength2(type));
         for (uint index = 0; index < count; index++)
         {
