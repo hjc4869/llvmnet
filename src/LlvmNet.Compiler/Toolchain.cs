@@ -263,22 +263,34 @@ internal static class Toolchain
                     throw new InvalidOperationException($"NativeAOT prerequisite missing: the offline feed {feed} has no {package} package; fill it with \"scripts/nativeaot-feed.sh {feed} {rid}\" on a host with access to NuGet.");
         }
         if (!OperatingSystem.IsLinux()) return;
-        string? compiler = Environment.GetEnvironmentVariable("CppCompilerAndLinker") is { Length: > 0 } configured ? configured : new[] { "clang", "gcc" }.FirstOrDefault(name => OnPath(name));
+        bool cross = rid != host;
+        if (cross && rid != "linux-arm64") throw new InvalidOperationException($"NativeAOT prerequisite missing: cross-publishing to {rid} from {host} is not supported; linux-arm64 is the only cross target (docs/user/deployment.md).");
+        // A cross build links with --target=, which gcc does not accept: the SDK's gcc fallback cannot cross-link (review
+        // 1.35, TC-26).
+        string? configured = Environment.GetEnvironmentVariable("CppCompilerAndLinker") is { Length: > 0 } name ? name : null;
+        string? compiler = configured ?? (cross ? new[] { "clang" } : ["clang", "gcc"]).FirstOrDefault(OnPath);
+        if (compiler is null && cross)
+            throw new InvalidOperationException($"NativeAOT prerequisite missing: clang, which links {rid} executables on this host (the SDK passes it --target=aarch64-linux-gnu, which gcc does not accept). Install clang (Debian and Ubuntu: apt-get install clang zlib1g-dev), or name it with CppCompilerAndLinker.");
         if (compiler is null)
             throw new InvalidOperationException($"NativeAOT prerequisite missing: a C compiler and linker for {rid}. Install clang (Debian and Ubuntu: apt-get install clang zlib1g-dev); the SDK runs 'clang' or 'gcc' from PATH, or the one named by CppCompilerAndLinker.");
-        bool cross = rid != host;
         List<string> probe = ["-x", "c", "-", "-o", "/dev/null", "-lz"];
         if (cross)
         {
-            if (rid != "linux-arm64") throw new InvalidOperationException($"NativeAOT prerequisite missing: cross-publishing to {rid} from {host} is not supported; linux-arm64 is the only cross target (docs/user/deployment.md).");
             probe.InsertRange(0, ["--target=aarch64-linux-gnu"]);
             if (!OnPath("aarch64-linux-gnu-objcopy"))
                 throw new InvalidOperationException("NativeAOT prerequisite missing: aarch64-linux-gnu-objcopy, which strips the cross-published executable (Debian: apt-get install binutils-aarch64-linux-gnu).");
         }
-        string linkerOutput = Capture(compiler, probe, verbose, "int main(void) { return 0; }\n", out int linkerStatus);
+        string linkerOutput;
+        int linkerStatus;
+        try { linkerOutput = Capture(compiler, probe, verbose, "int main(void) { return 0; }\n", out linkerStatus); }
+        catch (Exception error) when (error is System.ComponentModel.Win32Exception or FileNotFoundException)
+        {
+            throw new InvalidOperationException($"NativeAOT prerequisite missing: a C compiler and linker for {rid}. '{compiler}'{(configured is null ? "" : ", which CppCompilerAndLinker names,")} cannot be run ({error.Message}).");
+        }
         if (linkerStatus != 0)
         {
             string hint = linkerOutput.Contains("-lz", StringComparison.Ordinal) ? "zlib's development files are missing (Debian: apt-get install zlib1g-dev)"
+                : cross && linkerOutput.Contains("--target", StringComparison.Ordinal) ? $"'{compiler}' does not accept --target=aarch64-linux-gnu, which the SDK passes it for a cross build; name clang with CppCompilerAndLinker"
                 : cross ? "the aarch64 cross sysroot is missing (Debian: apt-get install libc6-dev-arm64-cross libgcc-<version>-dev-arm64-cross)" : $"'{compiler}' cannot link a program";
             throw new InvalidOperationException($"NativeAOT prerequisite missing: {hint}. The linker probe said: {linkerOutput.Trim().Split('\n').LastOrDefault(line => line.Contains("error", StringComparison.OrdinalIgnoreCase)) ?? linkerOutput.Trim()}");
         }
