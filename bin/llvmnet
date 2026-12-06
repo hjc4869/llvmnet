@@ -71,6 +71,8 @@ case "$name" in
         fi
         exec "$tool" "$@"
         ;;
+    # The aliases are their frontend whatever LLVMNET_DRIVER says; llvmnet itself takes it from there or uses clang.
+    llvmnet-clang) export LLVMNET_DRIVER=clang ;;
     llvmnet-clang++) export LLVMNET_DRIVER=clang++ ;;
     llvmnet-flang) export LLVMNET_DRIVER=flang ;;
     *) export LLVMNET_DRIVER="${LLVMNET_DRIVER:-clang}" ;;

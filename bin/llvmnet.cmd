@@ -31,7 +31,7 @@ if exist "%llvmnet_frameworks%\" if not exist "%llvmnet_frameworks%\10.*" (
 )
 :found
 if defined llvmnet_tool goto tool
-if /i "%llvmnet_name%"=="llvmnet-clang++" (set "LLVMNET_DRIVER=clang++") else if /i "%llvmnet_name%"=="llvmnet-flang" (set "LLVMNET_DRIVER=flang") else if not defined LLVMNET_DRIVER set "LLVMNET_DRIVER=clang"
+if /i "%llvmnet_name%"=="llvmnet-clang" (set "LLVMNET_DRIVER=clang") else if /i "%llvmnet_name%"=="llvmnet-clang++" (set "LLVMNET_DRIVER=clang++") else if /i "%llvmnet_name%"=="llvmnet-flang" (set "LLVMNET_DRIVER=flang") else if not defined LLVMNET_DRIVER set "LLVMNET_DRIVER=clang"
 set "llvmnet_compiler=%llvmnet_root%\lib\llvmnet\llvmnet.dll"
 if not exist "%llvmnet_compiler%" set "llvmnet_compiler=%llvmnet_root%\src\LlvmNet.Compiler\bin\Release\net10.0\llvmnet.dll"
 if not exist "%llvmnet_compiler%" (

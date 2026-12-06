@@ -86,4 +86,7 @@ cp "$output/system-aot-threads" "$output/single-file/threads"
 "$output/single-file/threads"
 "$root/bin/llvmnet" --runtime=system "$root/tests/cpp/core.cpp" -o "$output/system-cpp"
 "$output/system-cpp"
+# The aliases select their frontend whatever LLVMNET_DRIVER says (TC-26, review 1.17).
+LLVMNET_DRIVER=flang "$root/bin/llvmnet-clang" -### -x c -c /dev/null -o "$output/alias.o" 2>"$output/alias.log"
+grep -Eq '(^|/)clang-22 ' "$output/alias.log" || { printf 'FAIL: llvmnet-clang did not run clang\n' >&2; cat "$output/alias.log" >&2; exit 1; }
 printf 'PASS: response files, dependency output, joined -o, relocatable bitcode, real NativeAOT entry and native callbacks\n'
