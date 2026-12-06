@@ -606,7 +606,9 @@ internal static class Driver
                 if (bitcode.All(input => LinkerInputKind(input.Path) == ".a" && !input.WholeArchive))
                     throw new ArgumentException("Provide at least one explicit object or source as the link root, or -Wl,--whole-archive before an archive.");
                 string inputsModule = Path.Combine(temporary, "library-inputs.bc");
-                Llvm.Link([.. bitcode.Select(input => input.Path)], [.. bitcode.Select(input => input.WholeArchive)], inputsModule, options.AbiTag);
+                // Native members of the inputs' archives belong to a kernel package here as in the link below (review 1.37).
+                Llvm.Link([.. bitcode.Select(input => input.Path)], [.. bitcode.Select(input => input.WholeArchive)], inputsModule, options.AbiTag,
+                    nativeMembers: options.KernelPackages.Count != 0 || invocation.KernelData is not null || options.Runtime == "system");
                 using (var inputsLinked = new LlvmModule(inputsModule))
                     options.EmbeddedExports = Llvm.ExportedDefinitions(inputsLinked.Handle);
                 bitcode.Clear();
@@ -708,7 +710,9 @@ internal static class Driver
             {
                 // A file rather than a list on the command line: a library may export thousands of names.
                 string publicApi = Path.Combine(temporary, "exports.txt");
-                File.WriteAllLines(publicApi, [.. exports.Order(StringComparer.Ordinal), .. EmbeddedLibcRoots]);
+                // The data a kernel package or a native object shares with the library stays too, hidden or not (review 1.37).
+                File.WriteAllLines(publicApi, [.. exports.Order(StringComparer.Ordinal), .. EmbeddedLibcRoots,
+                    .. options.KernelPackages.SelectMany(package => package.Data), .. nativeReferences]);
                 optimization.Add("--internalize-public-api-file=" + publicApi);
             }
             if (!options.Library) optimization.Add("--internalize-public-api-list=main,_QQmain" + (options.Runtime == "portable" ? ",__llvmnet_libc_main,__llvmnet_register_finalizer,__llvmnet_cxx_can_catch" : "") +

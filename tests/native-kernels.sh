@@ -66,6 +66,29 @@ python3 "$root/scripts/kernels.py" --llvmnet "$llvmnet" --name synthetic --versi
 dotnet mixed-image/program.dll | diff -u native.txt -
 "$llvmnet" -O1 mixed.a -o unmixed.dll 2>unmixed.err || true
 grep -q 'mixed.a(x86_64.o) is a native object file, such as assembled code; llvmnet links bitcode, and calls native code through a native kernel package' unmixed.err
+# A library that embeds the C library (--embed-libc) keeps the data it shares with the kernels although it is hidden, and
+# takes an archive's native member from the package as an image does (review 1.37).
+cat >embedded.c <<'SOURCE'
+#include <stdint.h>
+const int16_t sk_weights[8] = {3, -1, 4, -1, 5, -9, 2, 6};
+int32_t sk_scale = 2;
+extern int32_t sk_counts[4];
+int64_t sk_weighted(const int16_t *x);
+void sk_count(int32_t index);
+__attribute__((visibility("default"))) int weighted(void)
+{
+    static const int16_t x[8] = {1, 1, 1, 1, 1, 1, 1, 1};
+    return (int)sk_weighted(x);
+}
+__attribute__((visibility("default"))) int counted(void)
+{
+    sk_count(1);
+    return sk_counts[1];
+}
+SOURCE
+"$llvmnet" -O1 -shared --embed-libc -fvisibility=hidden --native-kernels package embedded.c -o embedded/kernels.dll
+[[ "$(dotnet "$checks" call-exports embedded/kernels.dll weighted counted | tr '\n' ' ')" == "weighted=18 counted=21 " ]]
+"$llvmnet" -O1 -shared --embed-libc --native-kernels mixed -Wl,--whole-archive mixed.a -o embedded-mixed/mixed.dll
 # An optional kernel, which the program calls whatever the CPU (ffmpeg's ff_emms_asm), does nothing without the library.
 python3 "$root/scripts/kernels.py" --llvmnet "$llvmnet" --name synthetic --version 1.0 --library synthetic-kernels --output optional \
     --runtime linux-x64 x86_64.o --bitcode program.o --optional sk_count sk_mix >optional.log
