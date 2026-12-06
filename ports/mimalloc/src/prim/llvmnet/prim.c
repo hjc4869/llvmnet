@@ -167,21 +167,22 @@ void _mi_prim_out_stderr( const char* msg ) {
   }
 }
 
+extern char** environ;
+
 int _mi_prim_getenv(const char* name, char* result, size_t result_size) {
-  const char* s = getenv(name);
-  if (s == NULL) {
-    // the options are spelled in lower case; try the upper-case name as well
-    char buf[64+1];
-    size_t len = _mi_strnlen(name, sizeof(buf)-1);
-    for (size_t i = 0; i < len; i++) {
-      buf[i] = _mi_toupper(name[i]);
+  // One scan of the environment, ignoring case: the options are spelled in lower case and set in upper case.
+  const size_t len = _mi_strlen(name);
+  if (len == 0 || environ == NULL) return 0;
+  for (char** env = environ; *env != NULL; env++) {
+    const char* s = *env;
+    if (_mi_strnicmp(name, s, len) == 0 && s[len] == '=') {
+      s += len + 1;
+      if (_mi_strnlen(s, result_size) >= result_size) return 0;
+      _mi_strlcpy(result, s, result_size);
+      return 1;
     }
-    buf[len] = 0;
-    s = getenv(buf);
   }
-  if (s == NULL || _mi_strnlen(s, result_size) >= result_size) return 0;
-  _mi_strlcpy(result, s, result_size);
-  return 1;
+  return 0;
 }
 
 bool _mi_prim_random_buf(void* buf, size_t buf_len) {
