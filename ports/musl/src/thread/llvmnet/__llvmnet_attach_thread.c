@@ -2,8 +2,10 @@
  * through a native extension's reverse thunk. Such a thread has no thread descriptor, so errno, locks, pthread_self and
  * thread-local storage would fault there. LlvmNet.Runtime calls __llvmnet_attach_thread on the thread before the first
  * callback runs on it: it builds a descriptor with the program's TLS and a TSD area as pthread_create does for a new
- * thread, makes it the thread pointer, and turns on locking as the first pthread_create does. The thread is detached
- * and not on musl's thread list: pthread_join and pthread_exit do not apply to it. Once the thread has ended, the
+ * thread and makes it the thread pointer. Locking is turned on at start, as the first pthread_create does, and counts
+ * one thread more for good: a host thread may call in at any time, and turning it on from that thread would race with
+ * the program's own use of stdio and the thread count. The thread is detached and not on musl's thread list:
+ * pthread_join and pthread_exit do not apply to it. Once the thread has ended, the
  * runtime calls __llvmnet_detach_thread from a finalizer, which only unmaps the memory and so needs no thread pointer.
  * Thread-local and pthread key destructors do not run for such a thread. The driver links these functions only into
  * images that use a native extension. */
@@ -32,15 +34,31 @@ weak_alias(dummy_file, __stderr_used);
 
 static struct pthread *main_thread;
 
-/* Runs on the main thread at start, before any other thread exists. */
-__attribute__((constructor)) static void remember_main_thread(void)
-{
-	main_thread = __pthread_self();
-}
-
 static void init_file_lock(FILE *f)
 {
 	if (f && f->lock < 0) f->lock = 0;
+}
+
+/* Runs on the main thread at start. Turns on locking as the first pthread_create does, unless a constructor that ran
+ * earlier created a thread, and counts the host's threads as one more thread that never exits, so locking stays on. */
+__attribute__((constructor)) static void prepare_for_host_threads(void)
+{
+	main_thread = __pthread_self();
+	if (!libc.threaded) {
+		for (FILE *f = *__ofl_lock(); f; f = f->next) init_file_lock(f);
+		__ofl_unlock();
+		init_file_lock(__stdin_used);
+		init_file_lock(__stdout_used);
+		init_file_lock(__stderr_used);
+		__syscall(SYS_rt_sigprocmask, SIG_UNBLOCK, SIGPT_SET, 0, _NSIG/8);
+		main_thread->tsd = (void **)__pthread_tsd_main;
+		__membarrier_init();
+		libc.threaded = 1;
+	}
+	__tl_lock();
+	libc.threads_minus_1++;
+	libc.need_locks = 1;
+	__tl_unlock();
 }
 
 /* The descriptor, now the calling thread's, or null when it cannot be made. */
@@ -69,22 +87,7 @@ void *__llvmnet_attach_thread(void)
 		return 0;
 	}
 	td->tid = __syscall(SYS_gettid);
-	/* From here on the thread is an ordinary musl thread. Another thread needs locking, which the first
-	 * pthread_create turns on in a program that had only one. */
-	__tl_lock();
-	if (!libc.threaded) {
-		for (FILE *f = *__ofl_lock(); f; f = f->next) init_file_lock(f);
-		__ofl_unlock();
-		init_file_lock(__stdin_used);
-		init_file_lock(__stdout_used);
-		init_file_lock(__stderr_used);
-		if (main_thread) main_thread->tsd = (void **)__pthread_tsd_main;
-		__membarrier_init();
-		libc.threaded = 1;
-	}
-	libc.threads_minus_1++;
-	libc.need_locks = 1;
-	__tl_unlock();
+	/* From here on the thread is an ordinary musl thread; locking has been on since start. */
 	return td;
 }
 
