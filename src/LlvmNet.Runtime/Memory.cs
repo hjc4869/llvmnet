@@ -6,12 +6,22 @@ public static unsafe class Memory
 {
     public static nint Allocate(long size, int alignment)
     {
+        nint pointer = TryAllocate(size, alignment);
+        return pointer != 0 ? pointer : throw new OutOfMemoryException();
+    }
+
+    /// <summary>
+    /// Zeroed memory of <paramref name="size"/> bytes (at least one) aligned to <paramref name="alignment"/>, or 0 when
+    /// the heap is exhausted or the size is negative: a C size_t above LONG_MAX, which no allocation can satisfy.
+    /// </summary>
+    public static nint TryAllocate(long size, int alignment)
+    {
+        if (size < 0) return 0;
         nuint actualAlignment = (nuint)Math.Max(alignment, IntPtr.Size);
-        nuint actualSize = checked((nuint)Math.Max(size, 1));
-        actualSize = checked(actualSize + actualAlignment - 1) & ~(actualAlignment - 1);
-        void* pointer = NativeMemory.AlignedAlloc(actualSize, actualAlignment);
-        if (pointer is null)
-            throw new OutOfMemoryException();
+        nuint actualSize = ((nuint)Math.Max(size, 1) + actualAlignment - 1) & ~(actualAlignment - 1);
+        void* pointer;
+        try { pointer = NativeMemory.AlignedAlloc(actualSize, actualAlignment); }
+        catch (OutOfMemoryException) { return 0; }
         NativeMemory.Clear(pointer, actualSize);
         return (nint)pointer;
     }

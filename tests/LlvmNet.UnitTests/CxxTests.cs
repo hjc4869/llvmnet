@@ -41,6 +41,19 @@ public sealed unsafe class CxxTests
     }
 
     [Fact]
+    public void SizesAboveLongMaxFailInsteadOfAllocatingOneByte()
+    {
+        // Review 1.62: operator new(SIZE_MAX / 2 + 1, align_val_t{64}) arrives as a negative long.
+        Assert.Equal(0, Memory.TryAllocate(long.MinValue, 64));
+        Assert.Throws<OutOfMemoryException>(() => Memory.Allocate(-1, 8));
+        CxxException error = Assert.Throws<CxxException>(() => Cxx.AlignedNew(long.MinValue, 64));
+        Assert.Equal("St9bad_alloc", Cxx.TypeName(error.TypeInfo));
+        Cxx.BeginCatch(error.Handle);
+        Cxx.EndCatch();
+        Assert.Equal(0, Cxx.NothrowNew(-1, 0));
+    }
+
+    [Fact]
     public void AbortedGuardLetsTheNextCallerInitialize()
     {
         nint guard = (nint)NativeMemory.AllocZeroed(8);

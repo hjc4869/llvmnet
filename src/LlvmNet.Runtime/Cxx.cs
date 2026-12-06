@@ -68,8 +68,63 @@ public static unsafe class Cxx
     {
         nint address = Memory.Allocate(128, 8);
         if (name.StartsWith("_ZTI", StringComparison.Ordinal))
+        {
             *(nint*)(address + 8) = Marshal.StringToCoTaskMemUTF8(name[4..]);
+            if (StandardExceptions.Classes.TryGetValue(name[4..], out var standard))
+            {
+                *(nint*)address = Global(standard.Base is null ? "_ZTVN10__cxxabiv117__class_type_infoE" : "_ZTVN10__cxxabiv120__si_class_type_infoE") + 16;
+                if (standard.Base is not null) *(nint*)(address + 16) = Global("_ZTI" + standard.Base);
+            }
+        }
         return address;
+    }
+
+    /// <summary>
+    /// The standard exceptions the bridge throws in system mode, where no C++ runtime defines them unless the libstdc++
+    /// archive is linked: the placeholders of their type_info link their bases, so a handler of std::exception or
+    /// std::logic_error catches them, and an object has a vtable whose what() returns libstdc++'s text (the message,
+    /// for std::length_error) at offset 8.
+    /// </summary>
+    private static class StandardExceptions
+    {
+        internal static readonly Dictionary<string, (string? Base, string What)> Classes = new(StringComparer.Ordinal)
+        {
+            ["St9exception"] = (null, "std::exception"),
+            ["St9bad_alloc"] = ("St9exception", "std::bad_alloc"),
+            ["St20bad_array_new_length"] = ("St9bad_alloc", "std::bad_array_new_length"),
+            ["St8bad_cast"] = ("St9exception", "std::bad_cast"),
+            ["St10bad_typeid"] = ("St9exception", "std::bad_typeid"),
+            ["St11logic_error"] = ("St9exception", "std::logic_error"),
+            ["St12length_error"] = ("St11logic_error", "std::length_error"),
+        };
+        private static readonly ConcurrentDictionary<string, (nint Vtable, nint What)> types = new(StringComparer.Ordinal);
+        private static readonly nint destructor = SystemAbi.RegisterCallback((nint)(delegate* unmanaged[Cdecl]<nint, void>)&NativeDestroy, (nint)(delegate* managed<nint, void>)&Destroy);
+        private static readonly nint what = SystemAbi.RegisterCallback((nint)(delegate* unmanaged[Cdecl]<nint, nint>)&NativeText, (nint)(delegate* managed<nint, nint>)&Text);
+
+        internal static void Throw(string type, nint message = 0)
+        {
+            (nint vtable, nint text) = types.GetOrAdd(type, static type =>
+            {
+                // offset to top, type_info, the complete and deleting destructors, what().
+                nint slots = Memory.AllocateGlobal(5 * sizeof(nint), 16);
+                ((nint*)slots)[1] = Global("_ZTI" + type);
+                ((nint*)slots)[2] = destructor;
+                ((nint*)slots)[3] = destructor;
+                ((nint*)slots)[4] = what;
+                return (slots + 2 * sizeof(nint), Marshal.StringToCoTaskMemUTF8(Classes[type].What));
+            });
+            nint value = AllocateException(2 * sizeof(nint));
+            *(nint*)value = vtable;
+            *(nint*)(value + sizeof(nint)) = message != 0 ? message : text;
+            Cxx.Throw(value, Global("_ZTI" + type), 0);
+        }
+
+        private static void Destroy(nint value) { }
+        private static nint Text(nint value) => *(nint*)(value + sizeof(nint));
+        [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+        private static void NativeDestroy(nint value) => Destroy(value);
+        [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+        private static nint NativeText(nint value) => Text(value);
     }
     public static string TypeName(nint typeInfo) => typeInfo == 0 ? "unknown" : CString.Text(*(nint*)(typeInfo + 8));
     public static int TypeId(nint typeInfo)
@@ -254,24 +309,49 @@ public static unsafe class Cxx
         return 0;
     }
 
+    /// <summary>
+    /// System mode's operator new (libc++abi's in portable mode), as libstdc++'s: while the allocation fails, call the
+    /// new_handler, and throw std::bad_alloc when there is none. A size_t above LONG_MAX arrives negative and fails.
+    /// </summary>
     [CExport("_Znwm"), CExport("_Znam")]
     public static nint New(long size)
     {
-        nint pointer = CString.Malloc(size);
-        if (pointer == 0)
-            throw new CxxException(AllocateException(8), Global("_ZTISt9bad_alloc"), 0);
+        nint pointer;
+        while ((pointer = CString.Malloc(size)) == 0) CallNewHandler();
         return pointer;
     }
     [CExport("_ZdlPv"), CExport("_ZdaPv")]
     public static void Delete(nint pointer) => CString.Free(pointer);
+    /// <summary>The nothrow forms call the throwing one and return null for any exception, as libstdc++'s do.</summary>
     [CExport("_ZnwmRKSt9nothrow_t"), CExport("_ZnamRKSt9nothrow_t")]
-    public static nint NothrowNew(long size, nint tag) => CString.Malloc(size);
+    public static nint NothrowNew(long size, nint tag)
+    {
+        try { return New(size); }
+        catch (CxxException exception)
+        {
+            BeginCatch(exception.Handle);
+            EndCatch();
+            return 0;
+        }
+    }
     [CExport("_ZdlPvRKSt9nothrow_t"), CExport("_ZdaPvRKSt9nothrow_t")]
     public static void NothrowDelete(nint pointer, nint tag) => Delete(pointer);
     [CExport("_ZdlPvm"), CExport("_ZdaPvm")]
     public static void SizedDelete(nint pointer, long size) => Delete(pointer);
     [CExport("_ZnwmSt11align_val_t"), CExport("_ZnamSt11align_val_t")]
-    public static nint AlignedNew(long size, long alignment) => Memory.Allocate(size, checked((int)alignment));
+    public static nint AlignedNew(long size, long alignment)
+    {
+        if (alignment <= 0 || alignment > int.MaxValue || (alignment & (alignment - 1)) != 0) BadAlloc();
+        nint pointer;
+        while ((pointer = Memory.TryAllocate(size, (int)alignment)) == 0) CallNewHandler();
+        return pointer;
+    }
+    private static void CallNewHandler()
+    {
+        nint handler = GetNewHandler();
+        if (handler == 0) BadAlloc();
+        InvokeCallback(handler);
+    }
     [CExport("_ZdlPvSt11align_val_t"), CExport("_ZdaPvSt11align_val_t")]
     public static void AlignedDelete(nint pointer, long alignment) => NativeMemory.AlignedFree((void*)pointer);
     [CExport("_ZdlPvmSt11align_val_t"), CExport("_ZdaPvmSt11align_val_t")]
@@ -464,14 +544,7 @@ public static unsafe class Cxx
     [DoesNotReturn]
     public static void Terminate()
     {
-        nint callback = GetTerminate();
-        try
-        {
-            nint managed = SystemAbi.ResolveCallback(callback);
-            if (managed != 0) ((delegate* managed<void>)managed)();
-            else if (AbiContract.SystemCallbacks) ((delegate* unmanaged[Cdecl]<void>)callback)();
-            else ((delegate* managed<void>)callback)();
-        }
+        try { InvokeCallback(GetTerminate()); }
         catch (Exception exception) { Environment.FailFast("C++ terminate handler threw an exception.", exception); }
         Environment.FailFast("C++ terminate handler returned.");
     }
@@ -522,6 +595,15 @@ public static unsafe class Cxx
     [CExport("__cxa_finalize")]
     public static void FinalizeModule(nint module) => ExitHandlers.Run(module);
 
+    /// <summary>Calls a <c>void (*)()</c> that translated code installed (a terminate or new handler).</summary>
+    private static void InvokeCallback(nint callback)
+    {
+        nint managed = SystemAbi.ResolveCallback(callback);
+        if (managed != 0) ((delegate* managed<void>)managed)();
+        else if (AbiContract.SystemCallbacks) ((delegate* unmanaged[Cdecl]<void>)callback)();
+        else ((delegate* managed<void>)callback)();
+    }
+
     private static void InvokeDestructor(nint callback, nint argument)
     {
         nint managed = SystemAbi.ResolveCallback(callback);
@@ -530,16 +612,17 @@ public static unsafe class Cxx
         else ((delegate* managed<nint, void>)callback)(argument);
     }
 
+    /// <summary>libstdc++'s helper, which its headers call with a string literal; what() returns it.</summary>
     [CExport("_ZSt20__throw_length_errorPKc")]
-    public static void LengthError(nint message) => Throw(New(16), Global("_ZTISt12length_error"), 0);
+    public static void LengthError(nint message) => StandardExceptions.Throw("St12length_error", message);
     [CExport("_ZSt17__throw_bad_allocv")]
-    public static void BadAlloc() => Throw(New(8), Global("_ZTISt9bad_alloc"), 0);
+    public static void BadAlloc() => StandardExceptions.Throw("St9bad_alloc");
     [CExport("_ZSt28__throw_bad_array_new_lengthv")]
-    public static void BadArrayLength() => Throw(New(8), Global("_ZTISt20bad_array_new_length"), 0);
+    public static void BadArrayLength() => StandardExceptions.Throw("St20bad_array_new_length");
     [CExport("_ZSt21__glibcxx_assert_failPKciS0_S0_")]
     public static void AssertFail(nint file, int line, nint function, nint assertion) => ProcessRuntime.AssertFail(assertion, file, line, function);
     [CExport("_ZSt16__throw_bad_castv"), CExport("__cxa_bad_cast")]
-    public static void BadCast() => Throw(New(8), Global("_ZTISt8bad_cast"), 0);
+    public static void BadCast() => StandardExceptions.Throw("St8bad_cast");
     [CExport("_ZSt17__throw_bad_typeidv"), CExport("__cxa_bad_typeid")]
-    public static void BadTypeid() => Throw(New(8), Global("_ZTISt10bad_typeid"), 0);
+    public static void BadTypeid() => StandardExceptions.Throw("St10bad_typeid");
 }
