@@ -205,15 +205,23 @@ internal sealed class KernelStubs(CilCompiler compiler, IReadOnlyList<KernelPack
         // binds its import statically, so a leaf kernel goes without the transition there.
         MethodBuilder jit = Import($"llvmnet-kernel:{package.Name}:{name}", "_jit", withoutTransition: false);
         MethodBuilder aot = Import(package.Library, "_aot", withoutTransition: symbol.Leaf);
-        // The NativeAOT import is called from a method of its own, which the JIT never compiles, as it never calls it: a
-        // wrapper compiled without optimization (DOTNET_JITMinOpts=1, a debugger) keeps the NativeAOT branch, and would
-        // bind the import there (review 1.27, TC-26). NativeAOT inlines it.
+        // The NativeAOT import is called from a method of its own, which a program under the JIT never calls: a wrapper
+        // compiled without optimization (DOTNET_JITMinOpts=1, a debugger) keeps the NativeAOT branch, and would bind the
+        // import there (review 1.27, TC-26). NativeAOT inlines it. The method tests IsDynamicCodeCompiled too, optimized
+        // from the start, so that the JIT drops the call when it compiles the method uncalled (RuntimeHelpers.PrepareMethod,
+        // tests/jit-validation.sh).
         MethodBuilder aotCall = holder.DefineMethod("__kernel_" + name + "_aot_call", MethodAttributes.Private | MethodAttributes.Static, nativeResult, nativeParameters);
-        aotCall.SetImplementationFlags(MethodImplAttributes.AggressiveInlining);
+        aotCall.SetImplementationFlags(MethodImplAttributes.AggressiveInlining | MethodImplAttributes.AggressiveOptimization);
         ILGenerator forward = aotCall.GetILGenerator();
+        Label unused = forward.DefineLabel();
+        forward.Emit(OpCodes.Call, typeof(RuntimeFeature).GetProperty(nameof(RuntimeFeature.IsDynamicCodeCompiled))!.GetMethod!);
+        forward.Emit(OpCodes.Brtrue, unused);
         for (int index = 0; index < nativeParameters.Length; index++)
             forward.Emit(OpCodes.Ldarg, checked((short)index));
         forward.Emit(OpCodes.Call, aot);
+        forward.Emit(OpCodes.Ret);
+        forward.MarkLabel(unused);
+        if (nativeResult != typeof(void)) forward.Emit(OpCodes.Ldloc, forward.DeclareLocal(nativeResult));
         forward.Emit(OpCodes.Ret);
         Type managedResult = result == 0 ? nativeResult : compiler.Types.Map(result);
         MethodBuilder wrapper = holder.DefineMethod(name, MethodAttributes.Assembly | MethodAttributes.Static, managedResult == typeof(void) ? typeof(void) : managedResult,
