@@ -63,6 +63,11 @@ grep -qF "  problem:   its header stdio.h clashes with the sysroot's stdio.h" "$
 result=0
 "$output/response executable" || result=$?
 test "$result" -eq 42
+# -v reaches the frontend, which shows its include search: Meson reads it from -E -v (TC-26, review 4.14).
+for runtime in system portable; do
+    printf 'int x;\n' | "$root/bin/llvmnet" --runtime="$runtime" -xc -E -v - 2>"$output/include-search-$runtime.txt" >/dev/null
+    grep -q '^#include <...> search starts here:$' "$output/include-search-$runtime.txt"
+done
 # An @ argument that names no file stays as it is, as for Clang and GCC (TC-26, review 4.13).
 rm -f "$output/@out.o"
 "$root/bin/llvmnet" -c "$root/tests/c/link-library.c" -o "$output/@out.o"

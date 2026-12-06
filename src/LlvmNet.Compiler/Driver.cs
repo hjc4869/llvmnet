@@ -437,6 +437,9 @@ internal static class Driver
             return 0;
         }
         List<string> frontend = invocation.Frontend;
+        // -v also has the frontend show its own commands and include search, which build systems read from `-E -v`
+        // (Meson's include-directory probe; review 4.14, TC-26).
+        if (options.Verbose && !frontend.Contains("-v")) frontend.Add("-v");
         if (options.Simd128)
             frontend.InsertRange(0, ["-D__LLVMNET_SIMD128__=1", "-I", Path.Combine(Toolchain.Root, "sysroot", "simd128", "include")]);
         List<LinkInput> inputs = invocation.Inputs;
