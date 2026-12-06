@@ -389,10 +389,12 @@ public static unsafe partial class HostSyscalls
         if (length > LargestRange) return -ENOMEM;
         long size = PageRound(length);
         OpenFile? file = null;
+        // Held for the call, so a close on another thread cannot dispose the stream before the mapping retains it.
+        using FileHold hold = (flags & MAP_ANONYMOUS) == 0 ? Hold(descriptor) : default;
         if ((flags & MAP_ANONYMOUS) == 0)
         {
-            file = Lookup(descriptor);
-            if (file is null) return -EBADF;
+            file = hold.File;
+            if (file is null || file.PathOnly) return -EBADF;
             if (file.Stream is not (FileStream or MemoryStream)) return -ENODEV;
             if (!file.CanRead || type == MAP_SHARED && (protection & PROT_WRITE) != 0 && !file.CanWrite) return -EACCES;
         }

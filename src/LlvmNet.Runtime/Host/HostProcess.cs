@@ -317,18 +317,27 @@ public static unsafe partial class HostSyscalls
             }
             OpenFile?[] sources = new OpenFile?[3];
             bool[] redirected = new bool[3];
+            // The copying threads keep their descriptions open, as the child's own descriptors would. Each is retained with
+            // its lookup, so a close on another thread cannot dispose the stream in between.
             for (int stream = 0; stream < 3; stream++)
             {
                 int descriptor = ((int*)streams)[stream];
-                sources[stream] = descriptor < 0 ? null : Lookup(descriptor) ?? throw new HostException(EBADF);
-                redirected[stream] = sources[stream] is not { Kind: FileKind.Console } source || source.Console != stream;
+                if (descriptor < 0) { redirected[stream] = true; continue; }
+                if (RetainDescriptor(descriptor) is not OpenFile source)
+                {
+                    for (int earlier = 0; earlier < stream; earlier++)
+                        if (sources[earlier] is not null) Release(sources[earlier]!);
+                    throw new HostException(EBADF);
+                }
+                sources[stream] = source;
+                redirected[stream] = source is not { Kind: FileKind.Console } || source.Console != stream;
             }
+            // A console stream the child inherits as it is needs no reference.
+            for (int stream = 0; stream < 3; stream++)
+                if (!redirected[stream] && sources[stream] is not null) Release(sources[stream]!);
             start.RedirectStandardInput = redirected[0];
             start.RedirectStandardOutput = redirected[1];
             start.RedirectStandardError = redirected[2];
-            // The copying threads keep their descriptions open, as the child's own descriptors would.
-            for (int stream = 0; stream < 3; stream++)
-                if (redirected[stream] && sources[stream] is not null) Retain(sources[stream]!);
             Process process;
             try { process = Process.Start(start) ?? throw new HostException(ENOEXEC); }
             catch

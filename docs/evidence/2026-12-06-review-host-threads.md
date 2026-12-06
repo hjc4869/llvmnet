@@ -58,6 +58,7 @@ The toolchain code review of master `c965333` (`artifacts/toolchain-code-review.
 
 - **CX-14 (runtime review), review 1.63's `SystemThreads` half:** system mode's `StackMemory` per-thread release is theirs; their `b7d980a` gives `StackMemory` and `ThreadStorage` finalizable owners. `56635ed` calls `ThreadStorage.Release()` in `HostThreads.Clone`'s exit path, which their note asked for; the signature did not change.
 - **LC-35 (host files):** `src/LlvmNet.Runtime/Host/Linux.cs` gained small hunks next to related constants (`MS_*`, `SA_NODEFER`, `RUSAGE_*`, `GRND_*`, the `W*` wait options), which need a look when the branches merge. After LC-35 merges, `HostMemory.Map` and `HostProcess.Spawn` should take their descriptor with LC-35's `Hold(descriptor)` instead of `Lookup` and a later `Retain` (review 1.72's race, where a `close` on another thread between the two disposes the stream), and `mmap` of an `O_PATH` descriptor should fail with `EBADF` through `OpenFile.PathOnly`; both helpers exist only on the LC-35 branch.
+- **Done at the merge (2026-12-06):** `HostMemory.Map` now holds its descriptor with `Hold` for the call and `HostProcess.Spawn` takes its standard streams with `RetainDescriptor`, so neither can lose its stream to a `close` on another thread; `mmap` of an `O_PATH` descriptor fails with `EBADF` (`mmap on O_PATH` in `tests/c/host-errors.c`, `-1 other` before).
 
 ## Test runs
 

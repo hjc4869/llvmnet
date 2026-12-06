@@ -713,6 +713,7 @@ static void path_descriptors(void)
     CHECK("syncfs on O_PATH", syncfs(descriptor));
     CHECK("ioctl FIONREAD on O_PATH", ioctl(descriptor, FIONREAD, &count));
     CHECK("ftruncate on O_PATH", ftruncate(descriptor, 0));
+    CHECK("mmap on O_PATH", mmap(0, 4096, PROT_READ, MAP_PRIVATE, descriptor, 0) == MAP_FAILED ? -1 : 0);
     CHECK("fallocate on O_PATH", fallocate(descriptor, 0, 0, 10));
     CHECK("flock on O_PATH", flock(descriptor, LOCK_SH));
     CHECK("posix_fadvise on O_PATH", -posix_fadvise(descriptor, 0, 0, POSIX_FADV_NORMAL));
