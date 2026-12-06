@@ -36,13 +36,22 @@ internal sealed class HostInterop : IDisposable
         LibraryName = "lib" + Path.GetFileNameWithoutExtension(output) + ".llvmnet-host.so";
         this.module = module;
         shim = Llvm.CreateNativeShim(module);
-        foreach (string library in options.SystemLibraries.Concat(new[] { "libm.so.6", "libc.so.6", "libgcc_s.so.1" }).Distinct())
+        // What the constructor took is released when it fails, as no caller can dispose it then (review 1.32).
+        try
         {
-            if (!NativeLibrary.TryLoad(library, out nint handle))
-                throw new DllNotFoundException($"Cannot load system link library {library} on the compiler host.");
-            libraries.Add((library, handle));
+            foreach (string library in options.SystemLibraries.Concat(new[] { "libm.so.6", "libc.so.6", "libgcc_s.so.1" }).Distinct())
+            {
+                if (!NativeLibrary.TryLoad(library, out nint handle))
+                    throw new DllNotFoundException($"Cannot load system link library {library} on the compiler host.");
+                libraries.Add((library, handle));
+            }
+            if (options.NativeObjects.Count != 0) ClassifyObjects();
         }
-        if (options.NativeObjects.Count != 0) ClassifyObjects();
+        catch
+        {
+            Dispose();
+            throw;
+        }
     }
 
     /// <summary>
@@ -307,6 +316,7 @@ internal sealed class HostInterop : IDisposable
     {
         if (wrappers.Count == 0) return;
         string temporary = Path.Combine(Path.GetTempPath(), "llvmnet-shim-" + Guid.NewGuid().ToString("N") + ".bc");
+        string intermediates = Path.ChangeExtension(temporary, null);
         // Native objects (SV-15) join the library with the storage and accessors of the data they share with the program;
         // -Bsymbolic binds their references to its own symbols, as assembly addresses them relative to the instruction.
         string? data = sharedData.Count == 0 ? null : Path.ChangeExtension(temporary, ".c");
@@ -318,8 +328,11 @@ internal sealed class HostInterop : IDisposable
             if (data is not null) File.WriteAllText(data, Driver.KernelDataSource(module, sharedData.Order(StringComparer.Ordinal)));
             if (options.NativeAot)
             {
-                string objectFile = Path.Combine(Path.GetDirectoryName(output)!, Path.ChangeExtension(LibraryName, ".o"));
-                string dataObject = Path.Combine(Path.GetDirectoryName(output)!, Path.ChangeExtension(LibraryName, ".data.o"));
+                // The objects the archive holds are built in a directory of their own, which goes when the build ends
+                // however it ends, not beside the output (review 1.32); their names are the archive's member names.
+                Directory.CreateDirectory(intermediates);
+                string objectFile = Path.Combine(intermediates, Path.ChangeExtension(LibraryName, ".o"));
+                string dataObject = Path.Combine(intermediates, Path.ChangeExtension(LibraryName, ".data.o"));
                 if (Toolchain.Run(clang, ["-c", "-fPIC", "-O1", temporary, "-o", objectFile], options.Verbose) != 0 ||
                     data is not null && Toolchain.Run(clang, ["-c", "-fPIC", "-O1", data, "-o", dataObject], options.Verbose) != 0)
                     throw new InvalidOperationException("Native ABI shim compilation failed.");
@@ -327,8 +340,6 @@ internal sealed class HostInterop : IDisposable
                 File.Delete(archive);
                 if (Toolchain.Run(Toolchain.Executable("llvm-ar-22"), ["rcs", archive, objectFile, .. data is null ? [] : new[] { dataObject }, .. objects], options.Verbose) != 0)
                     throw new InvalidOperationException("Native ABI shim archive creation failed.");
-                File.Delete(objectFile);
-                File.Delete(dataObject);
                 return;
             }
             List<string> command = ["-shared", "-fPIC", "-O1", temporary, .. data is null ? [] : new[] { data }, .. objects,
@@ -342,6 +353,7 @@ internal sealed class HostInterop : IDisposable
         {
             File.Delete(temporary);
             if (data is not null) File.Delete(data);
+            if (Directory.Exists(intermediates)) Directory.Delete(intermediates, recursive: true);
         }
     }
 
