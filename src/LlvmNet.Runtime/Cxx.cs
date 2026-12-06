@@ -89,20 +89,31 @@ public static unsafe class Cxx
             return false;
         return TypeName(actual) == TypeName(requested);
     }
-    private static List<nint> Bases(nint actual, nint value, nint requested)
+    /// <summary>
+    /// The subobjects of type <paramref name="requested"/> in an object of type <paramref name="actual"/> at
+    /// <paramref name="value"/>, each with whether a path of public bases reaches it. Private and protected bases count
+    /// towards ambiguity, as [class.member.lookup] counts them. Without an object (<paramref name="hasObject"/> false, a
+    /// thrown null pointer) a virtual base's offset cannot be read, so a subobject is known by the virtual base it lies in
+    /// and its offset there, and its address is 0.
+    /// </summary>
+    private static List<(nint Address, bool Public)> Bases(nint actual, nint value, nint requested, bool hasObject = true)
     {
-        HashSet<(nint Type, nint Object)> visited = [];
-        HashSet<nint> found = [];
-        Visit(actual, value);
-        return found.ToList();
+        Dictionary<(nint Type, nint Root, nint Offset), bool> visited = [];
+        Dictionary<(nint Root, nint Offset), (nint Address, bool Public)> found = [];
+        Visit(actual, value, 0, 0, true);
+        return [.. found.Values];
 
-        void Visit(nint type, nint instance)
+        void Visit(nint type, nint instance, nint root, nint offset, bool reachable)
         {
-            if (type == 0 || !visited.Add((type, instance))) return;
-            if (SameType(type, requested)) found.Add(instance);
+            if (type == 0) return;
+            (nint Root, nint Offset) key = hasObject ? (0, instance) : (root, offset);
+            if (visited.TryGetValue((type, key.Root, key.Offset), out bool wasPublic) && (wasPublic || !reachable)) return;
+            visited[(type, key.Root, key.Offset)] = reachable;
+            if (SameType(type, requested))
+                found[key] = (hasObject ? instance : 0, reachable || found.TryGetValue(key, out var earlier) && earlier.Public);
             nint vtable = *(nint*)type;
             if (vtable == Global("_ZTVN10__cxxabiv120__si_class_type_infoE") + 16)
-                Visit(*(nint*)(type + 16), instance);
+                Visit(*(nint*)(type + 16), instance, root, offset, reachable);
             else if (vtable == Global("_ZTVN10__cxxabiv121__vmi_class_type_infoE") + 16)
             {
                 int count = *(int*)(type + 20);
@@ -110,15 +121,25 @@ public static unsafe class Cxx
                 for (int index = 0; index < count; index++)
                 {
                     nint entry = type + 24 + index * 16;
+                    nint baseType = *(nint*)entry;
                     long flags = *(long*)(entry + 8);
-                    if ((flags & 2) == 0) continue;
-                    long offset = flags >> 8;
-                    if ((flags & 1) != 0)
-                        offset = *(long*)(*(nint*)instance + (nint)offset);
-                    Visit(*(nint*)entry, instance + (nint)offset);
+                    bool publicBase = reachable && (flags & 2) != 0;
+                    long baseOffset = flags >> 8;
+                    if ((flags & 1) == 0)
+                        Visit(baseType, instance + (nint)baseOffset, root, offset + (nint)baseOffset, publicBase);
+                    else
+                        Visit(baseType, hasObject ? instance + (nint)(*(long*)(*(nint*)instance + (nint)baseOffset)) : 0, baseType, 0, publicBase);
                 }
             }
         }
+    }
+
+    /// <summary>The unique subobject of type <paramref name="requested"/>, when it is unambiguous and public.</summary>
+    private static bool UniquePublicBase(List<(nint Address, bool Public)> matches, out nint address)
+    {
+        bool unique = matches.Count == 1 && matches[0].Public;
+        address = unique ? matches[0].Address : 0;
+        return unique;
     }
     /// <summary>libc++abi's __llvmnet_cxx_can_catch, registered by portable images; system mode walks the RTTI with Bases.</summary>
     private static nint catchMatcher;
@@ -135,16 +156,21 @@ public static unsafe class Cxx
             return caught;
         }
         string thrownName = TypeName(exception.TypeInfo), caughtName = TypeName(clause);
+        if (thrownName is "Dn" && caughtName.StartsWith('P'))
+        {
+            // std::nullptr_t converts to every pointer type; the handler receives a null pointer.
+            adjusted = 0;
+            return true;
+        }
         if (thrownName.StartsWith('P') && caughtName.StartsWith('P'))
             return CanCatchPointer(exception, clause, thrownName, caughtName, out adjusted);
-        List<nint> matches = Bases(exception.TypeInfo, exception.Object, clause);
-        adjusted = matches.Count == 1 ? matches[0] : 0;
-        return matches.Count == 1;
+        return UniquePublicBase(Bases(exception.TypeInfo, exception.Object, clause), out adjusted);
     }
 
     /// <summary>System mode's pointer handlers, decided from the mangled names because the bridge's placeholders for
-    /// fundamental pointer types carry nothing else: the handler receives the pointer value, may add but not drop const and
-    /// volatile, and accepts the same pointee, <c>void</c>, or a public base of a class pointee.</summary>
+    /// fundamental pointer types carry nothing else. The handler receives the pointer value and accepts the same pointee,
+    /// <c>void</c> for an object pointee, a pointee with const and volatile added as a qualification conversion allows
+    /// ([conv.qual], at every level), or an unambiguous public base of a class pointee, also for a null pointer.</summary>
     private static bool CanCatchPointer(CxxException exception, nint clause, string thrownName, string caughtName, out nint adjusted)
     {
         nint value = *(nint*)exception.Object;
@@ -152,12 +178,24 @@ public static unsafe class Cxx
         (string caughtPointee, string caughtQualifiers) = Pointee(caughtName);
         adjusted = value;
         if (thrownQualifiers.Any(qualifier => !caughtQualifiers.Contains(qualifier))) return false;
-        if (thrownPointee == caughtPointee || caughtPointee == "v" && !thrownPointee.StartsWith('F')) return true;
+        if (thrownPointee == caughtPointee) return true;
+        if (caughtPointee == "v") return !IsFunction(thrownPointee);
+        if (caughtPointee.StartsWith('P')) return caughtQualifiers.Contains('K') && CanCatchNested(thrownPointee, caughtPointee);
         nint pointerType = Global("_ZTVN10__cxxabiv119__pointer_type_infoE") + 16;
-        if (value == 0 || *(nint*)exception.TypeInfo != pointerType || *(nint*)clause != pointerType) return false;
-        List<nint> matches = Bases(*(nint*)(exception.TypeInfo + 24), value, *(nint*)(clause + 24));
-        adjusted = matches.Count == 1 ? matches[0] : 0;
-        return matches.Count == 1;
+        if (*(nint*)exception.TypeInfo != pointerType || *(nint*)clause != pointerType) return false;
+        return UniquePublicBase(Bases(*(nint*)(exception.TypeInfo + 24), value, *(nint*)(clause + 24), hasObject: value != 0), out adjusted);
+
+        // A pointer nested in the handler's pointee: qualifiers may be added at a level only when every level above it,
+        // which the caller checked, is const.
+        static bool CanCatchNested(string thrown, string caught)
+        {
+            if (!thrown.StartsWith('P')) return false;
+            (string thrownPointee, string thrownQualifiers) = Pointee(thrown);
+            (string caughtPointee, string caughtQualifiers) = Pointee(caught);
+            if (thrownQualifiers.Any(qualifier => !caughtQualifiers.Contains(qualifier))) return false;
+            if (thrownPointee == caughtPointee) return true;
+            return caughtQualifiers.Contains('K') && caughtPointee.StartsWith('P') && CanCatchNested(thrownPointee, caughtPointee);
+        }
 
         static (string Pointee, string Qualifiers) Pointee(string name)
         {
@@ -165,6 +203,9 @@ public static unsafe class Cxx
             while (start < name.Length && name[start] is 'r' or 'V' or 'K') start++;
             return (name[start..], name[1..start]);
         }
+
+        static bool IsFunction(string type) => type.StartsWith('F') || type.StartsWith("Do", StringComparison.Ordinal) ||
+            type.StartsWith("DO", StringComparison.Ordinal) || type.StartsWith("Dw", StringComparison.Ordinal);
     }
 
     public static int Selector(CxxException exception, nint[] clauses)
@@ -200,10 +241,16 @@ public static unsafe class Cxx
         nint vtable = *(nint*)value;
         nint complete = value + (nint)(*(long*)(vtable - 16));
         nint actualType = *(nint*)(vtable - 8);
-        List<nint> candidates = Bases(actualType, complete, destinationType);
-        List<nint> downcasts = candidates.Where(candidate => Bases(destinationType, candidate, sourceType).Contains(value)).ToList();
+        // [expr.dynamic.cast]: the one destination object of which the source is a public base subobject; otherwise,
+        // when the source is a public base subobject of the complete object, the destination's unambiguous public
+        // subobject of it. A base reached only through a private or protected base is not public.
+        List<(nint Address, bool Public)> candidates = Bases(actualType, complete, destinationType);
+        List<nint> downcasts = candidates.Where(candidate => Bases(destinationType, candidate.Address, sourceType)
+            .Any(source => source.Address == value && source.Public)).Select(candidate => candidate.Address).ToList();
         if (downcasts.Count == 1) return downcasts[0];
-        if (downcasts.Count == 0 && candidates.Count == 1 && Bases(actualType, complete, sourceType).Contains(value)) return candidates[0];
+        if (downcasts.Count == 0 && UniquePublicBase(candidates, out nint crossCast) &&
+            Bases(actualType, complete, sourceType).Any(source => source.Address == value && source.Public))
+            return crossCast;
         return 0;
     }
 

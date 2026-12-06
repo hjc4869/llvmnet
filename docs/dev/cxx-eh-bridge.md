@@ -41,7 +41,7 @@ In system mode no C++ runtime is linked by default, so the bridge also provides 
 
 ## Known limits
 
-- System-mode catch matching handles public single, multiple and virtual inheritance, ambiguous bases, and pointer handlers by mangled name (the pointer value, added `const` or `volatile` at one level, `void *`, base-class pointees). Pointer-to-member catch clauses, multi-level qualification conversions and `dynamic_cast` through private bases are not handled.
+- System-mode catch matching handles single, multiple and virtual inheritance, ambiguous bases (private and protected bases count towards the ambiguity, and a base reached only through them is not accessible, for `catch` and `dynamic_cast` alike), and pointer handlers by mangled name: the pointer value, `const` and `volatile` added as a qualification conversion allows at every level, `void *`, base-class pointees also for a null pointer, and `std::nullptr_t` as any pointer. Pointer-to-member catch clauses are not handled.
 - Type identifiers for `llvm.eh.typeid.for` live in a process-wide table (`Cxx.typeIds`).
 - Cleanups are CIL `catch` blocks that rethrow, so the CLR finds a handler in every frame with destructors to run: when no C++ handler matches, destructors run before `std::terminate`. C++ leaves this implementation-defined ([except.terminate]); the Itanium runtime terminates without unwinding (libc++abi's `test_vector3`).
 - libc++abi's exception globals (`__cxa_get_globals`, `__cxa_get_globals_fast`) and the unwinder interface (`_Unwind_Backtrace`, `_Unwind_ForcedUnwind`) are not provided: exceptions are managed objects and the CLR unwinds.
