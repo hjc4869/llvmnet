@@ -61,12 +61,13 @@ internal class ValueEmitter(CilCompiler compiler, ILGenerator il)
                 Il.Emit(OpCodes.Call, typeof(WideInteger).GetMethod(nameof(WideInteger.FromBits))!);
                 return;
             }
+            // Masked here as Normalize masks a computed value, so i1 true is one ldc.i4 1, not ldc.i4 -1 and an and (BE-49).
             long number = Llvm.LLVMConstIntGetSExtValue(value);
+            if (TypeSystem.Width(type) < 64) number &= (1L << TypeSystem.Width(type)) - 1;
             if (Types.Map(type) == typeof(long))
                 Il.Emit(OpCodes.Ldc_I8, number);
             else
                 Il.Emit(OpCodes.Ldc_I4, unchecked((int)number));
-            Normalize(type);
         }
         else if (Llvm.LLVMIsAConstantFP(value) != 0)
         {
