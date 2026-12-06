@@ -59,3 +59,13 @@ code=$(status "$llvmnet" unresolved.c -o unresolved.dll 2>unresolved.err)
 test "$code" -eq 1
 grep -q 'Unresolved function: missing_symbol' unresolved.err
 printf 'PASS: llvmnet errors use Clang'"'"'s form and colors, exit 1 or 2, and trace only with LLVMNET_TRACE=1\n'
+# A translation error under --nativeaot, which creates the output's directory last, is reported with the kept IR in a
+# directory that did not exist; --keep-ir and -emit-llvm create theirs too (review 1.31).
+rm -rf new-aot new-keep new-emit
+code=$(status "$llvmnet" -g --nativeaot "$root/tests/c/computed-goto.c" -o new-aot/goto 2>new-aot.err)
+test "$code" -eq 1
+grep -q -E '^[^ ]*computed-goto\.c:[0-9]+(:[0-9]+)?: error: ' new-aot.err || { cat new-aot.err >&2; exit 1; }
+grep -q 'linked LLVM IR kept at .*new-aot/goto.failed.bc' new-aot.err && test -f new-aot/goto.failed.bc
+"$llvmnet" --keep-ir new-keep/kept.bc -emit-llvm "$root/tests/c/link-main.c" -o new-emit/main.bc
+test -f new-keep/kept.bc && test -f new-emit/main.bc
+printf 'PASS: kept IR, --keep-ir and -emit-llvm outputs in directories that do not exist yet\n'

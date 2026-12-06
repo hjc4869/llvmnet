@@ -668,11 +668,16 @@ internal static class Driver
                 else File.WriteAllText(invocation.Output, source);
                 return 0;
             }
+            // Files written here get their directory as the image does (review 1.31).
             if (invocation.KeepIr is not null)
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(invocation.KeepIr))!);
                 File.Copy(linked, invocation.KeepIr, true);
+            }
             string output = Path.GetFullPath(invocation.Output ?? (options.Library ? "a.dll" : invocation.Relocatable ? "a.o" : invocation.EmitLlvm ? "a.bc" : "a.out"));
             if (invocation.EmitLlvm)
             {
+                Directory.CreateDirectory(Path.GetDirectoryName(output)!);
                 File.Copy(linked, output, true);
                 return 0;
             }
@@ -729,10 +734,18 @@ internal static class Driver
             }
             catch (CompilationError error)
             {
-                // Keep the linked IR so the failure can be reproduced with "llvmnet <file> -o ...".
+                // Keep the linked IR so the failure can be reproduced with "llvmnet <file> -o ...". NativeAOT creates the
+                // output's directory only at the end; when the IR cannot be kept, the error is reported without it (review 1.31).
                 string kept = output + ".failed.bc";
-                File.Copy(linkedInput, kept, true);
-                error.KeptIr = kept;
+                try
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(kept)!);
+                    File.Copy(linkedInput, kept, true);
+                    error.KeptIr = kept;
+                }
+                catch (Exception copy) when (copy is IOException or UnauthorizedAccessException)
+                {
+                }
                 throw;
             }
             string levels = Llvm.IsaLevels(module.Handle);
