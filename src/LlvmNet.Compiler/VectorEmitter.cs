@@ -2107,6 +2107,20 @@ internal sealed class VectorEmitter(ValueEmitter values, ILGenerator il, TypeSys
             FunnelShift(shape, Operand(0), Operand(1), Operand(2), operation == "fshr");
             return true;
         }
+        if (shape.Mask && operation is "abs" or "sadd" or "uadd" or "ssub" or "usub")
+        {
+            // A mask's lanes are all ones (true, -1 as a one-bit integer) or zero, which Abs, AddSaturate and
+            // SubtractSaturate of the wider lanes would break (review 1.45): one-bit abs is the identity, a saturating
+            // sum is or, a saturating difference and-not.
+            Build(shape, index =>
+            {
+                Fragment(Operand(0), index);
+                if (operation == "abs") return;
+                Fragment(Operand(1), index);
+                Call(operation.EndsWith("add", StringComparison.Ordinal) ? "BitwiseOr" : "AndNot", shape.Lane, 2, shape.Bits);
+            });
+            return true;
+        }
         if (operation is "smin" or "smax" or "umin" or "umax")
         {
             Type lane = operation[0] == 'u' ? Unsigned(shape.Lane) : shape.Lane;
