@@ -57,4 +57,5 @@ Proposed for the owner under [ADR-16](../plan/decisions.md#adr-16-simd-levels); 
 ## Tests run
 
 - Before and after each fix, the targeted suites named above.
-- `dotnet test tests/LlvmNet.UnitTests -c Release` and the PR gate (`tests/run.sh --tag core --tag toolchain --exclude-tag slow`): see the plan item for the result.
+- `dotnet test tests/LlvmNet.UnitTests -c Release`: 171 passed.
+- The PR gate (`tests/run.sh --tag core --tag toolchain --exclude-tag slow`) after a full `scripts/ensure-built.sh`, on `8be26a3`: 124 passed, 0 failed, 0 timed out, 0 skipped in 778 s.
