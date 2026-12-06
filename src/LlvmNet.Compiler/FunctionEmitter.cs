@@ -1027,9 +1027,13 @@ internal sealed class FunctionEmitter : ValueEmitter
     private void Atomic(nint instruction, int opcode)
     {
         nint type = opcode == 27 ? Llvm.LLVMTypeOf(instruction) : Llvm.LLVMTypeOf(Llvm.LLVMGetOperand(instruction, opcode == 28 ? 0u : 1u));
+        if (TypeSystem.Kind(type) is 2 or 3 && opcode is 27 or 28)
+        {
+            FloatingAtomic(instruction, opcode, type);
+            return;
+        }
         if (TypeSystem.Kind(type) is 2 or 3)
         {
-            if (opcode != 57) throw new NotSupportedException($"Floating atomic opcode {opcode}");
             int operation = Llvm.LLVMGetAtomicRMWBinOp(instruction);
             if (operation is not (0 or 11 or 12 or 13 or 14)) throw new NotSupportedException($"Floating atomic RMW operation {operation}");
             Load(Llvm.LLVMGetOperand(instruction, 0));
@@ -1112,6 +1116,28 @@ internal sealed class FunctionEmitter : ValueEmitter
         Normalize(type);
         if (opcode == 56)
             CompareExchangeResult(instruction, type);
+    }
+
+    /// <summary>
+    /// load atomic and store atomic of a float or double, which Clang writes as integer atomics but LangRef allows: they
+    /// go through the integer of the type's width, as LLVM's AtomicExpand lowers them (BE-49). (cmpxchg takes integers
+    /// and pointers only.)
+    /// </summary>
+    private void FloatingAtomic(nint instruction, int opcode, nint type)
+    {
+        bool single = TypeSystem.Kind(type) == 2;
+        Load(Llvm.LLVMGetOperand(instruction, opcode == 28 ? 1u : 0u));
+        if (opcode == 28)
+        {
+            Load(Llvm.LLVMGetOperand(instruction, 0));
+            Il.Emit(OpCodes.Call, typeof(BitConverter).GetMethod(single ? nameof(BitConverter.SingleToInt32Bits) : nameof(BitConverter.DoubleToInt64Bits))!);
+            if (single) Il.Emit(OpCodes.Conv_I8);
+        }
+        Il.Emit(OpCodes.Ldc_I4, single ? 32 : 64);
+        Il.Emit(OpCodes.Call, typeof(Atomics).GetMethod(opcode == 27 ? nameof(Atomics.Load) : nameof(Atomics.Store))!);
+        if (opcode == 28) return;
+        if (single) Il.Emit(OpCodes.Conv_I4);
+        Il.Emit(OpCodes.Call, typeof(BitConverter).GetMethod(single ? nameof(BitConverter.Int32BitsToSingle) : nameof(BitConverter.Int64BitsToDouble))!);
     }
 
     /// <summary>The { previous, success } pair of a cmpxchg from the previous value on the stack.</summary>
