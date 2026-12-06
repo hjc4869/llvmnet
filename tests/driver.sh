@@ -68,6 +68,14 @@ for runtime in system portable; do
     printf 'int x;\n' | "$root/bin/llvmnet" --runtime="$runtime" -xc -E -v - 2>"$output/include-search-$runtime.txt" >/dev/null
     grep -q '^#include <...> search starts here:$' "$output/include-search-$runtime.txt"
 done
+# A dotnet without a .NET 10 runtime beside it is reported with what it has, here nothing (TC-26, review 1.37).
+mkdir -p "$output/no-runtime/shared/Microsoft.NETCore.App"
+printf '#!/bin/sh\nexit 0\n' >"$output/no-runtime/dotnet"
+chmod +x "$output/no-runtime/dotnet"
+result=0
+env -u LLVMNET_DOTNET DOTNET_ROOT="$output/no-runtime" "$root/bin/llvmnet" --version >/dev/null 2>"$output/no-runtime.txt" || result=$?
+test "$result" -eq 150
+grep -q 'no-runtime/dotnet has no runtime$' "$output/no-runtime.txt"
 # An @ argument that names no file stays as it is, as for Clang and GCC (TC-26, review 4.13).
 rm -f "$output/@out.o"
 "$root/bin/llvmnet" -c "$root/tests/c/link-library.c" -o "$output/@out.o"
