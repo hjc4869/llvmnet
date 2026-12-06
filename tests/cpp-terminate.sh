@@ -16,23 +16,28 @@ check_exit() {
         return 1
     fi
 }
-for scenario in invoke noexcept default return throw uncaught pure recursive; do
+for scenario in invoke noexcept default return throw uncaught pure recursive rethrow; do
     expected=134
-    if [[ "$scenario" == invoke || "$scenario" == noexcept || "$scenario" == uncaught || "$scenario" == pure || "$scenario" == recursive ]]; then expected=73; fi
+    if [[ "$scenario" == invoke || "$scenario" == noexcept || "$scenario" == uncaught || "$scenario" == pure || "$scenario" == recursive || "$scenario" == rethrow ]]; then expected=73; fi
     check_exit "$expected" "$output/native-$scenario.log" "$output/native" "$scenario"
 done
+clang++-22 -std=c++14 -O1 "$root/tests/cpp/unexpected.cpp" -o "$output/native-unexpected"
+check_exit 73 "$output/native-unexpected.log" "$output/native-unexpected"
 for runtime in system portable; do
     target="$output/terminate-$runtime"
     "$root/bin/llvmnet" --runtime="$runtime" -std=c++17 -O1 "$root/tests/cpp/terminate.cpp" -o "$target.dll"
     "$root/bin/llvmnet" --runtime="$runtime" --nativeaot -std=c++17 -O1 "$root/tests/cpp/terminate.cpp" -o "$target-aot"
-    for scenario in invoke noexcept default return throw uncaught pure recursive; do
+    for scenario in invoke noexcept default return throw uncaught pure recursive rethrow; do
         expected=134
-        if [[ "$scenario" == invoke || "$scenario" == noexcept || "$scenario" == uncaught || "$scenario" == pure || "$scenario" == recursive ]]; then expected=73; fi
+        if [[ "$scenario" == invoke || "$scenario" == noexcept || "$scenario" == uncaught || "$scenario" == pure || "$scenario" == recursive || "$scenario" == rethrow ]]; then expected=73; fi
         # libc++abi's __cxa_pure_virtual and recursive __cxa_guard_acquire abort with a message instead of calling the
         # terminate handler, as libstdc++ does.
         if [[ "$runtime" == portable && ( "$scenario" == pure || "$scenario" == recursive ) ]]; then expected=134; fi
         check_exit "$expected" "$target-$scenario.log" dotnet "$target.dll" "$scenario"
         check_exit "$expected" "$target-aot-$scenario.log" "$target-aot" "$scenario"
     done
-    printf 'PASS: %s C++ terminate handlers, noexcept, uncaught exceptions, pure virtual calls, recursive static initialization and non-returning termination in JIT/NativeAOT\n' "$runtime"
+    # A violated dynamic exception specification (C++14) reaches std::unexpected and then the terminate handler.
+    "$root/bin/llvmnet" --runtime="$runtime" -std=c++14 -O1 "$root/tests/cpp/unexpected.cpp" -o "$target-unexpected.dll"
+    check_exit 73 "$target-unexpected.log" dotnet "$target-unexpected.dll"
+    printf 'PASS: %s C++ terminate handlers, noexcept, uncaught exceptions, pure virtual calls, recursive static initialization, rethrow without an exception, violated exception specifications and non-returning termination in JIT/NativeAOT\n' "$runtime"
 done

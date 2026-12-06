@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
@@ -382,7 +383,9 @@ public static unsafe class Cxx
     [CExport("__cxa_rethrow")]
     public static void Rethrow()
     {
-        CxxException exception = catches!.Peek();
+        // A throw; with no exception being handled calls std::terminate ([except.throw]).
+        CxxException? exception = null;
+        if (catches is null || !catches.TryPeek(out exception)) Terminate();
         uncaughtExceptions++;
         exception.Rethrown = true;
         throw exception;
@@ -393,8 +396,13 @@ public static unsafe class Cxx
         CxxException exception = (CxxException)GCHandle.FromIntPtr(handle).Target!;
         ExceptionDispatchInfo.Capture(exception).Throw();
     }
+    /// <summary>An exception that a dynamic exception specification does not allow: std::unexpected's default, std::terminate, with the exception current.</summary>
     [CExport("__cxa_call_unexpected")]
-    public static void Unexpected(nint handle) => throw new InvalidOperationException("C++ terminate: unexpected exception escaped a noexcept function.");
+    public static void Unexpected(nint handle)
+    {
+        BeginCatch(handle);
+        Terminate();
+    }
     [CExport("__clang_call_terminate")]
     public static void CallTerminate(nint handle)
     {
@@ -406,6 +414,7 @@ public static unsafe class Cxx
     [CExport("_ZSt13get_terminatev"), CExport("_ZNSt3__113get_terminateEv")]
     public static nint GetTerminate() => Volatile.Read(ref terminateHandler);
     [CExport("__cxa_pure_virtual"), CExport("_ZSt9terminatev"), CExport("_ZNSt3__19terminateEv")]
+    [DoesNotReturn]
     public static void Terminate()
     {
         nint callback = GetTerminate();

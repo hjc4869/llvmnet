@@ -74,5 +74,8 @@ int main(int count, char **arguments)
         Concrete concrete;
     if (std::strcmp(arguments[1], "recursive") == 0)
         return recursive_static(0);
+    // throw; with no exception being handled (review 1.58).
+    if (std::strcmp(arguments[1], "rethrow") == 0)
+        throw;
     std::terminate();
 }
