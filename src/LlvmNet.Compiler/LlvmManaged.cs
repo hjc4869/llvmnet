@@ -212,6 +212,8 @@ internal static unsafe partial class LlvmManaged
     internal static nint LLVMIsPoison;
     internal static nint LLVMIsAConstantFP;
     internal static nint LLVMIsAConstantExpr;
+    internal static nint LLVMIsAConstantDataSequential;
+    internal static nint LLVMGetRawDataValues;
     internal static nint LLVMIsAInlineAsm;
     internal static nint LLVMGetInlineAsmAsmString;
     internal static nint LLVMGetInlineAsmConstraintString;

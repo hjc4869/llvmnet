@@ -317,6 +317,14 @@ internal static unsafe class Llvm
     internal static int LLVMIsPoison(nint value) => LlvmManaged.Active ? ((delegate*<nint, int>)LlvmManaged.LLVMIsPoison)(value) : LlvmNative.LLVMIsPoison(value);
     internal static nint LLVMIsAConstantFP(nint value) => LlvmManaged.Active ? ((delegate*<nint, nint>)LlvmManaged.LLVMIsAConstantFP)(value) : LlvmNative.LLVMIsAConstantFP(value);
     internal static nint LLVMIsAConstantExpr(nint value) => LlvmManaged.Active ? ((delegate*<nint, nint>)LlvmManaged.LLVMIsAConstantExpr)(value) : LlvmNative.LLVMIsAConstantExpr(value);
+    internal static nint LLVMIsAConstantDataSequential(nint value) => LlvmManaged.Active ? ((delegate*<nint, nint>)LlvmManaged.LLVMIsAConstantDataSequential)(value) : LlvmNative.LLVMIsAConstantDataSequential(value);
+    internal static nint LLVMGetRawDataValues(nint value, out nuint size)
+    {
+        if (!LlvmManaged.Active) return LlvmNative.LLVMGetRawDataValues(value, out size);
+        size = default;
+        fixed (nuint* sizePointer = &size)
+            return ((delegate*<nint, nint, nint>)LlvmManaged.LLVMGetRawDataValues)(value, (nint)sizePointer);
+    }
     internal static nint LLVMIsAInlineAsm(nint value) => LlvmManaged.Active ? ((delegate*<nint, nint>)LlvmManaged.LLVMIsAInlineAsm)(value) : LlvmNative.LLVMIsAInlineAsm(value);
     internal static nint LLVMGetInlineAsmAsmString(nint value, out nuint length)
     {
