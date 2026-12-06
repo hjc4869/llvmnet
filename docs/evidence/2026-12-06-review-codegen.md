@@ -63,4 +63,4 @@ Two questions under [ADR-09](../plan/decisions.md#adr-09-portable-abi-evolution)
 
 ## Gate
 
-Pending: the PR gate runs on the finished branch.
+On `69edc0a`: `tests/run.sh --tag core --tag toolchain --exclude-tag slow` passed 123 of 123 tests in 899 s, and `dotnet test tests/LlvmNet.UnitTests -c Release` passed 161 of 161.
