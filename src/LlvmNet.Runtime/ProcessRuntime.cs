@@ -112,8 +112,8 @@ public static unsafe class ProcessRuntime
 
     /// <summary>
     /// Builds musl's Linux-style start vector: argv entries, NULL, environment entries, NULL, then an auxiliary
-    /// vector with AT_PAGESZ, AT_RANDOM, equal real/effective ids and the host's AT_HWCAP, which __init_libc and
-    /// getauxval read.
+    /// vector with AT_PAGESZ, AT_RANDOM, the real and effective user and group ids getuid() and getgid() report
+    /// (1000), AT_SECURE 0 and the host's AT_HWCAP, which __init_libc and getauxval read.
     /// </summary>
     public static int InitializeStartup(string[] arguments)
     {
@@ -132,7 +132,7 @@ public static unsafe class ProcessRuntime
         nint random = (nint)NativeMemory.Alloc(16);
         argumentAllocations.Add(random);
         HostRandom.Fill(new Span<byte>((void*)random, 16));
-        foreach ((nint key, nint value) in new (nint, nint)[] { (6, 4096), (25, random), (11, 0), (12, 0), (13, 0), (14, 0), (23, 0), (16, CpuFeatures.HardwareCapabilities()), (26, CpuFeatures.HardwareCapabilities2()) })
+        foreach ((nint key, nint value) in new (nint, nint)[] { (6, 4096), (25, random), (11, Linux.UserId), (12, Linux.UserId), (13, Linux.GroupId), (14, Linux.GroupId), (23, 0), (16, CpuFeatures.HardwareCapabilities()), (26, CpuFeatures.HardwareCapabilities2()) })
         {
             *slot++ = key;
             *slot++ = value;
