@@ -129,6 +129,8 @@ Each decision is recorded in the style of an architecture decision record: conte
 
 **Managed library surface (2026-10-31).** Accepted by the owner: the 1.0 public surface of `--emit-library` is scalar and pointer `CExport` methods only, strong-named and versioned, with a generated C header and a sample project (TC-09). Aggregate signatures stay unstable.
 
+**Proposed for the owner (2026-12-06, BE-49).** Two questions about the managed library surface that fixes from the toolchain code review raise ([evidence](../evidence/2026-12-06-review-codegen.md)). First, vectors: a library's exports now take and return GCC vector types as `Vector128<T>` or `Vector256<T>`, as the runtime's own exports do; before, a vector result of 16 bytes or less was a type private to the library, which no other assembly could call. Proposed: vector signatures stay outside the 1.0 stable surface, with aggregates. Second, size: a library's exports and its 8 entry methods must fit `Program`, one class of at most 65,535 methods, and more is now a compile-time error instead of a library that does not load. Proposed: keep the error for 1.0; spreading exports over several public classes would change how .NET code names them (`Program.f`).
+
 ## ADR-10: SIMD strategy
 
 **Context.** SIMD128 exists as an opt-in header path for the ffmpeg HEVC kernels; general vector IR is scalarized.
