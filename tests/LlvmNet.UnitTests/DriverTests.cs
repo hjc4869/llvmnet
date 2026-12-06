@@ -45,6 +45,20 @@ public sealed class DriverTests
         Assert.Throws<ArgumentException>(() => new Invocation(DriverOptions.Parse(["--runtime=portable", "--target=x86_64-pc-linux-gnu", "input.c"]), "clang"));
     }
 
+    /// <summary>-pthread, -stdlib= and -mtune= reach Clang in system mode and have no effect in portable mode, as their
+    /// help says (review 1.5, TC-26: the two columns were swapped).</summary>
+    [Theory]
+    [InlineData("system", true)]
+    [InlineData("portable", false)]
+    public void ModeSpecificFrontendOptionsFollowTheirHelp(string runtime, bool forwarded)
+    {
+        foreach (string option in new[] { "-pthread", "-stdlib=libc++", "-mtune=znver4" })
+        {
+            var invocation = new Invocation(DriverOptions.Parse(["--runtime=" + runtime, option, "input.c"]), "clang");
+            Assert.Equal(forwarded, invocation.Frontend.Contains(option));
+        }
+    }
+
     [Fact]
     public void FilesThatNameNoLanguageAreLinkedByTheirContent()
     {
