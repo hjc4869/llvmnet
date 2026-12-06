@@ -89,4 +89,10 @@ cp "$output/system-aot-threads" "$output/single-file/threads"
 # The aliases select their frontend whatever LLVMNET_DRIVER says (TC-26, review 1.17).
 LLVMNET_DRIVER=flang "$root/bin/llvmnet-clang" -### -x c -c /dev/null -o "$output/alias.o" 2>"$output/alias.log"
 grep -Eq '(^|/)clang-22 ' "$output/alias.log" || { printf 'FAIL: llvmnet-clang did not run clang\n' >&2; cat "$output/alias.log" >&2; exit 1; }
+# llvmnet-clang++ gives Fortran inputs to Flang without Clang's g++ driver mode (TC-26, review 1.18).
+for step in -c -E; do
+    "$root/bin/llvmnet-clang++" -### "$step" -x f95 /dev/null -o "$output/mixed.o" 2>"$output/mixed.log"
+    grep -Eq '(^|/)flang-22 ' "$output/mixed.log" && ! grep -q -- '--driver-mode' "$output/mixed.log" ||
+        { printf 'FAIL: llvmnet-clang++ %s passed --driver-mode to Flang\n' "$step" >&2; cat "$output/mixed.log" >&2; exit 1; }
+done
 printf 'PASS: response files, dependency output, joined -o, relocatable bitcode, real NativeAOT entry and native callbacks\n'

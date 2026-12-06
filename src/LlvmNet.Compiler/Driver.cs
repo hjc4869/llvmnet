@@ -453,7 +453,8 @@ internal static class Driver
             if (options.Runtime == "portable") preprocessing.InsertRange(0, PortableAbi.Arguments(frontend, fortranInput, driver == "clang++" || inputs.Any(IsCpp), options.Isa));
             else if (!fortranInput) preprocessing.InsertRange(0, ["-idirafter", Extensions.InterfaceInclude]);
             if (!fortranInput) preprocessing.InsertRange(0, IsaArguments(options.Isa));
-            if (driver == "clang++") preprocessing.Insert(0, "--driver-mode=g++");
+            // Flang has its own driver; g++ mode is Clang's, for C++ under llvmnet-clang++.
+            if (driver == "clang++" && !fortranInput) preprocessing.Insert(0, "--driver-mode=g++");
             return Toolchain.Run(fortranInput ? flang : clang, preprocessing, verbose, options.Runtime == "portable");
         }
         if (inputs.Count == 0 && invocation.Libraries.Count == 0)
@@ -520,7 +521,7 @@ internal static class Driver
                 // -O1 unless the command line gives a level (ADR-11). The frontend then decides the vectorizers by the level,
                 // as natively: -O2 and above run them, -O1 does not (the owner's SV-05 decision of 2026-11-05).
                 List<string> command = ["-O1"];
-                if (driver == "clang++") command.Add("--driver-mode=g++");
+                if (driver == "clang++" && !fortran) command.Add("--driver-mode=g++");
                 // LLVM IR gets the mode's target and macros only; its headers and feature macros do not apply.
                 if (options.Runtime == "portable") command.AddRange(ir ? PortableAbi.Arguments(frontend, true, false, "baseline") : PortableAbi.Arguments(frontend, fortran, cpp, options.Isa));
                 // <llvmnet/ext.h> after the host's headers, so that it shadows nothing.
