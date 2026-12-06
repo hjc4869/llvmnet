@@ -215,7 +215,11 @@ internal sealed class Invocation
                     break;
                 case "--cil-reference": Options.CilReferences.Add(Path.GetFullPath(value)); break;
                 case "--embed-libc": Options.EmbedLibc = true; break;
-                case "--system-library": Options.SystemLibraries.Add(value); break;
+                case "--system-library":
+                    // A value with a directory names a file, which the bridge's link and the NativeAOT project take by
+                    // its full path; a bare name is the dynamic loader's to find (-l:<name>).
+                    Options.SystemLibraries.Add(value.IndexOfAny(['/', Path.DirectorySeparatorChar]) >= 0 ? Path.GetFullPath(value) : value);
+                    break;
                 case "--extension": ExtensionNames.Add(value); break;
                 case "--native-kernels": KernelDirectories.Add(Path.GetFullPath(value)); break;
                 case "--print-kernel-data=": KernelData = Path.GetFullPath(value); break;

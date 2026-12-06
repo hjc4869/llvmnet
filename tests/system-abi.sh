@@ -19,6 +19,10 @@ clang-22 -shared -fPIC -O1 "$root/tests/c/system-library.c" -o "$output/libexter
 "$output/external-client"
 "$root/bin/llvmnet" --runtime=system --nativeaot --system-library "$output/libexternal.so" \
     "$root/tests/c/system-library-client.c" -o "$output/external-client-aot"
+# A library named by a relative path links as the file it names (TC-26, review 1.19).
+(cd "$output" && "$root/bin/llvmnet" --runtime=system --system-library ./libexternal.so \
+    "$root/tests/c/system-library-client.c" -o relative-client)
+"$output/relative-client"
 "$output/external-client-aot"
 "$root/bin/llvmnet" --runtime=system -c "$root/tests/c/link-main.c" -o "$output/system.o"
 "$root/bin/llvmnet" -c "$root/tests/c/link-library.c" -o "$output/compat.o"

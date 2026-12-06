@@ -102,6 +102,19 @@ public sealed class DriverTests
         Assert.Equal(values, parsed.Where(argument => argument.Spec is not null).Select(argument => argument.Value).Take(values.Length));
     }
 
+    /// <summary>A --system-library value with a directory names a file, which the bridge's link and the NativeAOT project
+    /// get as a full path; a bare name stays for the loader to find (review 1.19, TC-26).</summary>
+    [Theory]
+    [InlineData("./libfoo.so", true)]
+    [InlineData("lib/libfoo.so", true)]
+    [InlineData("/opt/lib/libfoo.so", true)]
+    [InlineData("libfoo.so.1", false)]
+    public void SystemLibraryPathsAreMadeFull(string library, bool path)
+    {
+        var invocation = new Invocation(DriverOptions.Parse(["--runtime=system", "--system-library", library, "input.c"]), "clang");
+        Assert.Equal(path ? Path.GetFullPath(library) : library, Assert.Single(invocation.Options.SystemLibraries));
+    }
+
     /// <summary>A joined-and-separate option reaches the frontend as the two arguments it was given (review 1.11, TC-26).</summary>
     [Theory]
     [InlineData("-Xarch_x86_64", "-Wall")]
