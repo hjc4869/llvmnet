@@ -682,6 +682,30 @@ static void clocks(void)
     CHECK("clock_gettime bad clock", clock_gettime(99, &first));
     struct timespec negative = {-1, 0};
     CHECK("nanosleep negative", nanosleep(&negative, 0));
+    /* Times before 1970 (review 1.90): stat reports them with tv_nsec in [0, 10^9), so they can be set again. */
+    write_file("old", "");
+    struct timespec before_epoch[2] = {{-100, 250000000}, {-100, 250000000}};
+    CHECK("utimensat before 1970", utimensat(AT_FDCWD, "old", before_epoch, 0));
+    struct stat metadata;
+    stat("old", &metadata);
+    printf("%-44s %ld %ld\n", "stat modification time before 1970", (long)metadata.st_mtim.tv_sec, (long)metadata.st_mtim.tv_nsec);
+    struct timespec reported[2] = {metadata.st_atim, metadata.st_mtim};
+    CHECK("utimensat with the times stat reported", utimensat(AT_FDCWD, "old", reported, 0));
+    unlink("old");
+    /* Timeouts beyond the host's TimeSpan (review 1.90) wait without limit instead of failing. */
+    int ends[2];
+    pipe(ends);
+    write(ends[1], "x", 1);
+    struct pollfd ready = {ends[0], POLLIN, 0};
+    struct timespec ages = {922337203686L, 0};
+    CHECK("ppoll with a timeout of 29000 years", ppoll(&ready, 1, &ages, 0));
+    fd_set readable;
+    FD_ZERO(&readable);
+    FD_SET(ends[0], &readable);
+    struct timeval eons = {9223372036854775L, 0};
+    CHECK("select with a timeout of 290000 years", select(ends[0] + 1, &readable, 0, 0, &eons));
+    close(ends[0]);
+    close(ends[1]);
     CHECK("clock_gettime PROCESS_CPUTIME_ID", clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &first));
     CHECK("clock_gettime THREAD_CPUTIME_ID", clock_gettime(CLOCK_THREAD_CPUTIME_ID, &first));
     struct timeval now;

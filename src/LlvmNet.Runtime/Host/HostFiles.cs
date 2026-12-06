@@ -843,17 +843,19 @@ public static unsafe partial class HostSyscalls
     private static bool WaitForIo(long deadline)
     {
         if (deadline == long.MaxValue) { Monitor.Wait(ioChanged); return true; }
-        long remaining = deadline - Stopwatch.GetTimestamp();
-        if (remaining <= 0) return false;
-        Monitor.Wait(ioChanged, TimeSpan.FromTicks(Math.Max(1, remaining * TimeSpan.TicksPerSecond / Stopwatch.Frequency)));
+        int milliseconds = MillisecondsUntil(deadline);
+        if (milliseconds == 0) return false;
+        Monitor.Wait(ioChanged, milliseconds);
         return true;
     }
 
     /// <summary>Marks an invalid timeout argument of select, pselect6 or ppoll (EINVAL); any other negative value waits forever.</summary>
     private const int InvalidTimeout = int.MinValue;
 
+    /// <summary>A timeval as milliseconds, rounded up; at most int.MaxValue (24.8 days), which poll and select wait in turns.</summary>
     private static int MillisecondsFromTimeval(long* time) =>
-        time[0] < 0 || time[1] is < 0 or >= 1_000_000 ? InvalidTimeout : (int)Math.Min(int.MaxValue, time[0] * 1000 + (time[1] + 999) / 1000);
+        time[0] < 0 || time[1] is < 0 or >= 1_000_000 ? InvalidTimeout
+        : time[0] >= int.MaxValue / 1000 ? int.MaxValue : (int)Math.Min(int.MaxValue, time[0] * 1000 + (time[1] + 999) / 1000);
 
     private static int MillisecondsFromTimespec(Timespec* time) =>
         time->Duration is TimeSpan duration ? (int)Math.Min(int.MaxValue, Math.Ceiling(duration.TotalMilliseconds)) : InvalidTimeout;

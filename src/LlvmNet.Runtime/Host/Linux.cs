@@ -140,14 +140,24 @@ internal static class Linux
         internal long Seconds;
         internal long Nanoseconds;
 
-        internal static Timespec From(TimeSpan sinceEpoch) =>
-            new() { Seconds = Math.DivRem(sinceEpoch.Ticks, TimeSpan.TicksPerSecond, out long remainder), Nanoseconds = remainder * 100 };
+        /// <summary>A time as the kernel states it: whole seconds rounded down, so before 1970 the nanoseconds stay positive.</summary>
+        internal static Timespec From(TimeSpan sinceEpoch)
+        {
+            long seconds = Math.DivRem(sinceEpoch.Ticks, TimeSpan.TicksPerSecond, out long remainder);
+            if (remainder < 0) (seconds, remainder) = (seconds - 1, remainder + TimeSpan.TicksPerSecond);
+            return new() { Seconds = seconds, Nanoseconds = remainder * 100 };
+        }
 
         internal static Timespec From(DateTime utc) => From(utc - DateTime.UnixEpoch);
 
-        /// <summary>The duration, or null when the nanoseconds are out of range or the value is negative (EINVAL).</summary>
+        /// <summary>
+        /// The duration, rounded up to .NET's 100 ns tick (a wait lasts at least its timeout) and at most TimeSpan.MaxValue
+        /// (29,000 years); null when the nanoseconds are out of range or the value is negative (EINVAL).
+        /// </summary>
         internal readonly TimeSpan? Duration =>
-            Seconds < 0 || Nanoseconds is < 0 or >= 1_000_000_000 ? null : TimeSpan.FromTicks(Seconds * TimeSpan.TicksPerSecond + Nanoseconds / 100);
+            Seconds < 0 || Nanoseconds is < 0 or >= 1_000_000_000 ? null
+            : Seconds >= TimeSpan.MaxValue.Ticks / TimeSpan.TicksPerSecond ? TimeSpan.MaxValue
+            : TimeSpan.FromTicks(Seconds * TimeSpan.TicksPerSecond + (Nanoseconds + 99) / 100);
     }
 
     /// <summary>struct statfs on x86-64 (120 bytes).</summary>
