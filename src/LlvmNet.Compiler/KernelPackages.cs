@@ -140,7 +140,9 @@ internal sealed class KernelStubs(CilCompiler compiler, IReadOnlyList<KernelPack
             throw new NotSupportedException($"native kernel {name} of package {package.Name} is variadic; kernels take a fixed list of integers, pointers, float and double.");
         nint result = Llvm.LLVMGetReturnType(signature);
         nint[] parameters = Enumerable.Range(0, (int)Llvm.LLVMCountParamTypes(signature)).Select(index => Llvm.LLVMTypeOf(Llvm.LLVMGetParam(function, (uint)index))).ToArray();
-        Type Native(nint type, string role)
+        uint signext = Llvm.LLVMGetEnumAttributeKindForName("signext", 7);
+        bool Signed(int index) => Llvm.LLVMGetEnumAttributeAtIndex(function, (uint)index + 1, signext) != 0;
+        Type Native(nint type, string role, int index = -1)
         {
             int kind = TypeSystem.Kind(type);
             return kind switch
@@ -148,6 +150,10 @@ internal sealed class KernelStubs(CilCompiler compiler, IReadOnlyList<KernelPack
                 0 when role == "result" => typeof(void),
                 2 => typeof(float),
                 3 => typeof(double),
+                // A narrow parameter keeps its width: Darwin's ARM64 convention gives one on the stack 1 or 2 bytes, which
+                // a 32-bit parameter would misplace with every argument after it (review 1.27, TC-26).
+                8 when role == "parameter" && TypeSystem.Width(type) <= 8 => Signed(index) ? typeof(sbyte) : typeof(byte),
+                8 when role == "parameter" && TypeSystem.Width(type) <= 16 => Signed(index) ? typeof(short) : typeof(ushort),
                 8 when TypeSystem.Width(type) <= 32 => typeof(int),
                 8 when TypeSystem.Width(type) == 64 => typeof(long),
                 12 => typeof(nint),
@@ -161,7 +167,7 @@ internal sealed class KernelStubs(CilCompiler compiler, IReadOnlyList<KernelPack
                 if (Llvm.LLVMGetEnumAttributeAtIndex(function, index == 0 ? 0u : index, Llvm.LLVMGetEnumAttributeKindForName(memory, (nuint)memory.Length)) != 0)
                     throw new NotSupportedException($"native kernel {name} of package {package.Name} passes a structure by value ({memory}); kernels take and return integers of up to 64 bits, pointers, float and double.");
         Type nativeResult = Native(result, "result");
-        Type[] nativeParameters = parameters.Select(parameter => Native(parameter, "parameter")).ToArray();
+        Type[] nativeParameters = parameters.Select((parameter, index) => Native(parameter, "parameter", index)).ToArray();
         if (package.Symbols[name].Optional && nativeResult != typeof(void))
             throw new NotSupportedException($"native kernel {name} of package {package.Name} is optional but returns a value; an optional kernel returns nothing, as it does nothing where the host has no library.");
         MethodInfo wrapper = Define(package, name, nativeResult, nativeParameters, parameters, package.Symbols[name], function, result);
@@ -189,11 +195,20 @@ internal sealed class KernelStubs(CilCompiler compiler, IReadOnlyList<KernelPack
         // binds its import statically, so a leaf kernel goes without the transition there.
         MethodBuilder jit = Import($"llvmnet-kernel:{package.Name}:{name}", "_jit", withoutTransition: false);
         MethodBuilder aot = Import(package.Library, "_aot", withoutTransition: symbol.Leaf);
+        // The NativeAOT import is called from a method of its own, which the JIT never compiles, as it never calls it: a
+        // wrapper compiled without optimization (DOTNET_JITMinOpts=1, a debugger) keeps the NativeAOT branch, and would
+        // bind the import there (review 1.27, TC-26). NativeAOT inlines it.
+        MethodBuilder aotCall = holder.DefineMethod("__kernel_" + name + "_aot_call", MethodAttributes.Private | MethodAttributes.Static, nativeResult, nativeParameters);
+        aotCall.SetImplementationFlags(MethodImplAttributes.AggressiveInlining);
+        ILGenerator forward = aotCall.GetILGenerator();
+        for (int index = 0; index < nativeParameters.Length; index++)
+            forward.Emit(OpCodes.Ldarg, checked((short)index));
+        forward.Emit(OpCodes.Call, aot);
+        forward.Emit(OpCodes.Ret);
         Type managedResult = result == 0 ? nativeResult : compiler.Types.Map(result);
         MethodBuilder wrapper = holder.DefineMethod(name, MethodAttributes.Assembly | MethodAttributes.Static, managedResult == typeof(void) ? typeof(void) : managedResult,
             parameters.Select(compiler.Types.Map).ToArray());
-        // Optimized from the start: unoptimized code (tier 0) keeps the NativeAOT branch, whose transition-free import the JIT
-        // would bind when it compiles the wrapper.
+        // Optimized from the start, where the JIT drops the NativeAOT branch.
         wrapper.SetImplementationFlags(MethodImplAttributes.AggressiveInlining | MethodImplAttributes.AggressiveOptimization);
         ILGenerator il = wrapper.GetILGenerator();
         uint signext = Llvm.LLVMGetEnumAttributeKindForName("signext", 7);
@@ -226,7 +241,7 @@ internal sealed class KernelStubs(CilCompiler compiler, IReadOnlyList<KernelPack
         il.Emit(OpCodes.Br, done);
         il.MarkLabel(native);
         Arguments();
-        il.Emit(OpCodes.Call, aot);
+        il.Emit(OpCodes.Call, aotCall);
         il.MarkLabel(done);
         // A narrow result's upper bits are the callee's to leave undefined; llvmnet keeps narrow integers zero-extended.
         if (result != 0 && TypeSystem.Kind(result) == 8 && TypeSystem.Width(result) < 32)

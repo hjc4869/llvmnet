@@ -74,6 +74,8 @@ printf '#include <stdint.h>\n#include <stdio.h>\n#include <llvmnet/cpu.h>\nexter
 test "$(dotnet reset/reset.dll)" = 21
 rm -r reset/runtimes/linux-x64
 test "$(dotnet reset/reset.dll)" = -1
+# Also with every method compiled without optimization, which keeps the wrappers' NativeAOT branch (TC-26, review 1.27).
+test "$(DOTNET_JITMinOpts=1 dotnet reset/reset.dll)" = -1
 "$llvmnet" -O1 --native-kernels optional "$kernels/program.c" -o optional.dll 2>optional.err || true
 grep -q 'native kernel sk_mix of package synthetic is optional but returns a value' optional.err
 printf 'PASS: native kernels run under the JIT and NativeAOT, the C paths without the library, and a kernel called anyway stops the process\n'
