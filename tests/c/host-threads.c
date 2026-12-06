@@ -373,6 +373,41 @@ static int spawn_actions(void)
     return 0;
 }
 
+/* review 4.12: pthread_cancel on a thread with cancellation disabled does not interrupt its later blocking calls. */
+static int cancel_pipe[2];
+static volatile int cancel_stage;
+
+static void *cancel_disabled_worker(void *unused)
+{
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, 0);
+    cancel_stage = 1;
+    while (cancel_stage != 2) sched_yield();
+    char byte;
+    ssize_t got = read(cancel_pipe[0], &byte, 1);
+    printf("read with cancellation disabled: %zd (%s)\n", got, got < 0 ? strerror(errno) : "no error");
+    fflush(stdout);
+    pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, 0);
+    pthread_testcancel();
+    printf("not reached\n");
+    return 0;
+}
+
+static int cancel_disabled(void)
+{
+    pipe(cancel_pipe);
+    pthread_t thread;
+    pthread_create(&thread, 0, cancel_disabled_worker, 0);
+    while (cancel_stage != 1) sched_yield();
+    pthread_cancel(thread);
+    cancel_stage = 2;
+    pause_ms(200);
+    write(cancel_pipe[1], "x", 1);
+    void *result;
+    pthread_join(thread, &result);
+    printf("cancelled once enabled: %s\n", result == PTHREAD_CANCELED ? "yes" : "no");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) return 2;
@@ -388,6 +423,7 @@ int main(int argc, char **argv)
     if (!strcmp(name, "spawn-stdin-pipe")) return spawn_stdin_pipe();
     if (!strcmp(name, "spawn-wait")) return spawn_wait_test();
     if (!strcmp(name, "spawn-actions")) return spawn_actions();
+    if (!strcmp(name, "cancel-disabled")) return cancel_disabled();
     fprintf(stderr, "unknown check %s\n", name);
     return 2;
 }
