@@ -13,19 +13,39 @@
 #include <llvm/Support/raw_ostream.h>
 
 // Records the ABI tag, which every object of a link must share, and the ISA level (--isa) unless it is the baseline:
-// objects of different levels link, and the image records the levels its objects were compiled for.
+// objects of different levels link, and the image records the levels its objects were compiled for. LLVM IR that llvmnet
+// wrote (-S) already carries them (review 1.15): the same tag is kept, another one is an error (2), as the IR keeps the
+// ABI it was compiled for, and the levels are joined. Returns 1 when the file cannot be read or written.
 extern "C" __attribute__((visibility("default"))) int llvmnet_stamp_abi(const char *path, const char *tag, const char *isa, int textual, char **message)
 {
     llvm::LLVMContext context;
     llvm::SMDiagnostic diagnostic;
     auto module = llvm::parseIRFile(path, diagnostic, context);
     if (!module) {
-        *message = LLVMCreateMessage("Cannot parse object while recording llvmnet ABI");
+        std::string text = "Cannot parse object while recording llvmnet ABI: " + diagnostic.getMessage().str();
+        *message = LLVMCreateMessage(text.c_str());
         return 1;
     }
-    module->addModuleFlag(llvm::Module::Error, "llvmnet.abi", llvm::MDString::get(context, tag));
-    if (*isa)
-        module->addModuleFlag(llvm::Module::AppendUnique, "llvmnet.isa", llvm::MDTuple::get(context, {llvm::MDString::get(context, isa)}));
+    if (llvm::Metadata *existing = module->getModuleFlag("llvmnet.abi")) {
+        auto *recorded = llvm::dyn_cast<llvm::MDString>(existing);
+        if (!recorded || recorded->getString() != tag) {
+            std::string text = "LLVM IR compiled for the " + (recorded ? recorded->getString().str() : std::string("unknown")) + " ABI cannot be compiled for " +
+                tag + ": IR keeps the ABI it was compiled for, so compile its source with this --runtime mode";
+            *message = LLVMCreateMessage(text.c_str());
+            return 2;
+        }
+    } else {
+        module->addModuleFlag(llvm::Module::Error, "llvmnet.abi", llvm::MDString::get(context, tag));
+    }
+    if (*isa) {
+        std::vector<llvm::Metadata *> levels;
+        if (auto *tuple = llvm::dyn_cast_or_null<llvm::MDTuple>(module->getModuleFlag("llvmnet.isa")))
+            for (const llvm::MDOperand &operand : tuple->operands())
+                if (auto *level = llvm::dyn_cast<llvm::MDString>(operand); level && level->getString() != isa)
+                    levels.push_back(level);
+        levels.push_back(llvm::MDString::get(context, isa));
+        module->setModuleFlag(llvm::Module::AppendUnique, "llvmnet.isa", llvm::MDTuple::get(context, levels));
+    }
     std::error_code error;
     llvm::raw_fd_ostream destination(path, error, llvm::sys::fs::OF_None);
     if (error) {
@@ -114,8 +134,9 @@ extern "C" __attribute__((visibility("default"))) unsigned llvmnet_wrap_vector_i
     return invokes.size();
 }
 
-// A forwarder for a native object's function (SV-15): an exported function of the same signature and attributes that
-// tail-calls it, so that translated code can call a function the object keeps hidden directly, without a thunk's buffer.
+// A forwarder for a native object's function (SV-15): an exported function of the same signature, attributes and
+// calling convention that tail-calls it, so that translated code can call a function the object keeps hidden directly,
+// without a thunk's buffer.
 extern "C" __attribute__((visibility("default"))) void llvmnet_add_native_forwarder(LLVMModuleRef shimRef, LLVMValueRef functionRef, const char *exportName)
 {
     auto *module = llvm::unwrap(shimRef);
@@ -123,14 +144,27 @@ extern "C" __attribute__((visibility("default"))) void llvmnet_add_native_forwar
     llvm::FunctionCallee target = module->getOrInsertFunction(source->getName(), source->getFunctionType());
     auto *forwarder = llvm::Function::Create(source->getFunctionType(), llvm::GlobalValue::ExternalLinkage, exportName, module);
     forwarder->setAttributes(source->getAttributes());
+    forwarder->setCallingConv(source->getCallingConv());
     llvm::IRBuilder<> builder(llvm::BasicBlock::Create(module->getContext(), "entry", forwarder));
     std::vector<llvm::Value *> arguments;
     for (auto &argument : forwarder->args()) arguments.push_back(&argument);
     auto *call = builder.CreateCall(target, arguments);
     call->setAttributes(source->getAttributes());
+    call->setCallingConv(source->getCallingConv());
     call->setTailCallKind(llvm::CallInst::TCK_MustTail);
     if (call->getType()->isVoidTy()) builder.CreateRetVoid();
     else builder.CreateRet(call);
+}
+
+// Whether a call's arguments fit a function type: its parameters' types first, and any more only if it is variadic.
+static bool fits(llvm::FunctionType *type, llvm::ArrayRef<llvm::Value *> arguments)
+{
+    if (arguments.size() < type->getNumParams() || (arguments.size() > type->getNumParams() && !type->isVarArg()))
+        return false;
+    for (unsigned index = 0; index < type->getNumParams(); ++index)
+        if (arguments[index]->getType() != type->getParamType(index))
+            return false;
+    return true;
 }
 
 extern "C" __attribute__((visibility("default"))) void llvmnet_add_native_thunk(LLVMModuleRef shimRef, LLVMValueRef functionRef,
@@ -166,7 +200,13 @@ extern "C" __attribute__((visibility("default"))) void llvmnet_add_native_thunk(
     }
     llvm::FunctionCallee target;
     if (source) {
-        target = module->getOrInsertFunction(source->getName(), source->getFunctionType());
+        // The declaration's type, unless the call passes what does not fit it (a call through a cast function pointer, or
+        // through another prototype than the definition's): then the call site's parameters with the declaration's result,
+        // which the wrapper returns (review 1.28).
+        llvm::FunctionType *type = source->getFunctionType();
+        if (callSource && !fits(type, arguments))
+            type = llvm::FunctionType::get(type->getReturnType(), callSource->getFunctionType()->params(), callSource->getFunctionType()->isVarArg());
+        target = module->getOrInsertFunction(source->getName(), type);
     } else if (assembly) {
         target = llvm::FunctionCallee(callSource->getFunctionType(), assembly);
     } else {
@@ -175,7 +215,10 @@ extern "C" __attribute__((visibility("default"))) void llvmnet_add_native_thunk(
     }
     auto *call = builder.CreateCall(target, arguments);
     call->setCallingConv(callSource ? callSource->getCallingConv() : source->getCallingConv());
-    call->setAttributes(callSource ? callSource->getAttributes() : source->getAttributes());
+    llvm::AttributeList attributes = callSource ? callSource->getAttributes() : source->getAttributes();
+    if (callSource && callSource->getType() != call->getType())
+        attributes = attributes.removeAttributesAtIndex(context, llvm::AttributeList::ReturnIndex);
+    call->setAttributes(attributes);
     if (!call->getType()->isVoidTy())
         builder.CreateStore(call, thunk->getArg(0))->setAlignment(llvm::Align(1));
     builder.CreateRetVoid();

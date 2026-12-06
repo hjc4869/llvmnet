@@ -31,4 +31,4 @@ if "$root/bin/llvmnet" --runtime=system "$output/system.o" "$output/compat.o" -o
     exit 1
 fi
 grep -q 'ABI mismatch' "$output/mismatch.log"
-printf 'PASS: system libc/stdio, native varargs, qsort and pthread callbacks, narrow integers through native pointers and callbacks, OS mappings, and ABI-mix rejection\n'
+printf 'PASS: system libc/stdio, native varargs, qsort and pthread callbacks, narrow integers through native pointers and callbacks, byval varargs, calls through cast pointers, OS mappings, and ABI-mix rejection\n'

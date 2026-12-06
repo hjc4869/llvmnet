@@ -17,7 +17,7 @@ namespace LlvmNet;
 /// libllvmnet-llvm, or unset for LlvmNet.Llvm.dll beside the compiler when it is there and the native libraries
 /// otherwise. scripts/selfhost/build-library.sh builds the library; `llvmnet --print-llvm-imports` names its roots.
 /// </remarks>
-internal static unsafe partial class LlvmManaged
+internal static unsafe class LlvmManaged
 {
     internal const string LibraryFileName = "LlvmNet.Llvm.dll";
 
@@ -112,9 +112,17 @@ internal static unsafe partial class LlvmManaged
     /// ("C:\x\y.bc" is "/c/x/y.bc") and separators are "/", which LLVM's POSIX path functions split correctly; elsewhere the
     /// path itself (docs/dev/host-abi.md).
     /// </summary>
-    internal static string ProgramPath(string path)
+    internal static string ProgramPath(string path) => OperatingSystem.IsWindows() ? WindowsProgramPath(path, Path.GetFullPath) : path;
+
+    /// <summary>
+    /// <see cref="ProgramPath"/> on Windows. A path relative to a drive's current directory ("C:foo.c") is resolved by
+    /// <paramref name="fullPath"/> first: "/c/foo.c" would name the drive's root (review 1.26).
+    /// </summary>
+    internal static string WindowsProgramPath(string path, Func<string, string> fullPath)
     {
-        if (!OperatingSystem.IsWindows() || path.Length == 0) return path;
+        if (path.Length == 0) return path;
+        if (path.Length >= 2 && char.IsAsciiLetter(path[0]) && path[1] == ':' && (path.Length == 2 || path[2] is not ('/' or '\\')))
+            path = fullPath(path);
         path = path.Replace('\\', '/');
         if (path.Length >= 2 && char.IsAsciiLetter(path[0]) && path[1] == ':')
             return "/" + char.ToLowerInvariant(path[0]) + (path.Length > 2 && path[2] == '/' ? path[2..] : "/" + path[2..]);
@@ -212,12 +220,13 @@ internal static unsafe partial class LlvmManaged
     internal static nint LLVMIsPoison;
     internal static nint LLVMIsAConstantFP;
     internal static nint LLVMIsAConstantExpr;
+    internal static nint LLVMIsAConstantDataSequential;
+    internal static nint LLVMGetRawDataValues;
     internal static nint LLVMIsAInlineAsm;
     internal static nint LLVMGetInlineAsmAsmString;
     internal static nint LLVMGetInlineAsmConstraintString;
     internal static nint LLVMIsAFunction;
     internal static nint LLVMGetConstOpcode;
-    internal static nint LLVMConstRealGetDouble;
     internal static nint LLVMGetAggregateElement;
     internal static nint LLVMCountIncoming;
     internal static nint LLVMGetIncomingValue;

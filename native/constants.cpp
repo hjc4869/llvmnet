@@ -1,8 +1,10 @@
 #include <llvm-c/Core.h>
+#include <llvm/Demangle/Demangle.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/Support/CBindingWrapping.h>
 #include <algorithm>
 #include <cstdint>
+#include <string>
 
 extern "C" __attribute__((visibility("default"))) unsigned llvmnet_constant_bits(LLVMValueRef value, uint8_t *destination, unsigned capacity)
 {
@@ -21,8 +23,6 @@ extern "C" __attribute__((visibility("default"))) unsigned llvmnet_constant_bits
         destination[index] = static_cast<uint8_t>(bits.extractBitsAsZExtValue(std::min(8u, bits.getBitWidth() - index * 8), index * 8));
     return size;
 }
-#include <llvm/Demangle/Demangle.h>
-#include <string>
 
 // Demangles an Itanium or Rust symbol for diagnostics; returns a message the caller frees with LLVMDisposeMessage.
 extern "C" __attribute__((visibility("default"))) char *llvmnet_demangle(const char *name)

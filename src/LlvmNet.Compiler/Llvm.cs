@@ -103,13 +103,17 @@ internal static unsafe class Llvm
         }
     }
 
-    /// <summary>Records the ABI tag and, unless it is the baseline, the ISA level (--isa) in a compiled object.</summary>
+    /// <summary>
+    /// Records the ABI tag and, unless it is the baseline, the ISA level (--isa) in a compiled object. LLVM IR tagged for
+    /// another ABI is a compile error (NotSupportedException); an object that cannot be read is InvalidOperationException.
+    /// </summary>
     internal static void StampAbi(string path, string abi, string isa, bool textual)
     {
-        if (StampFile(path, abi, isa == "baseline" ? "" : isa, textual ? 1 : 0, out nint message) == 0) return;
+        int status = StampFile(path, abi, isa == "baseline" ? "" : isa, textual ? 1 : 0, out nint message);
+        if (status == 0) return;
         string text = Marshal.PtrToStringUTF8(message) ?? "Cannot stamp LLVM ABI";
         LLVMDisposeMessage(message);
-        throw new InvalidOperationException(text);
+        throw status == 2 ? new NotSupportedException(text) : new InvalidOperationException(text);
     }
 
     /// <summary>The ISA levels other than the baseline that a linked module's objects were compiled for, comma-separated.</summary>
@@ -138,7 +142,8 @@ internal static unsafe class Llvm
         try
         {
             for (int index = 0; index < pointers.Length; index++)
-                pointers[index] = Marshal.StringToCoTaskMemUTF8(index < paths.Length ? LlvmManaged.ProgramPath(paths[index]) : index < paths.Length + entry.Length
+                // Only the llvmnet-built LLVM, a portable program, reads paths in the program's form (review 1.37).
+                pointers[index] = Marshal.StringToCoTaskMemUTF8(index < paths.Length ? LlvmManaged.Active ? LlvmManaged.ProgramPath(paths[index]) : paths[index] : index < paths.Length + entry.Length
                     ? entry[index - paths.Length] : required[index - paths.Length - entry.Length]);
             fixed (nint* pointer = pointers)
             fixed (int* flags = whole)
@@ -173,7 +178,8 @@ internal static unsafe class Llvm
         string lines = Marshal.PtrToStringUTF8(listing) ?? "";
         LLVMDisposeMessage(listing);
         List<NativeObject> objects = [];
-        HashSet<string>? functions = null, data = null, undefined = null;
+        HashSet<string>? functions = null, data = null;
+        UndefinedSymbols? undefined = null;
         foreach (string line in lines.Split('\n', StringSplitOptions.RemoveEmptyEntries))
         {
             string name = line[2..];
@@ -182,10 +188,20 @@ internal static unsafe class Llvm
                 case 'F': objects.Add(new NativeObject(name, functions = [], data = [], undefined = [])); break;
                 case 'T': functions!.Add(name); break;
                 case 'D': data!.Add(name); break;
+                case 'W': undefined!.Add(name); undefined.Weak.Add(name); break;
                 default: undefined!.Add(name); break;
             }
         }
         return objects;
+    }
+
+    /// <summary>
+    /// A native object's undefined symbols (NativeObject.Undefined). The weak ones may stay undefined, and are then null
+    /// (review 1.37).
+    /// </summary>
+    internal sealed class UndefinedSymbols : HashSet<string>
+    {
+        internal HashSet<string> Weak { get; } = [];
     }
 
     internal static byte[] Bits(nint value)
@@ -317,6 +333,14 @@ internal static unsafe class Llvm
     internal static int LLVMIsPoison(nint value) => LlvmManaged.Active ? ((delegate*<nint, int>)LlvmManaged.LLVMIsPoison)(value) : LlvmNative.LLVMIsPoison(value);
     internal static nint LLVMIsAConstantFP(nint value) => LlvmManaged.Active ? ((delegate*<nint, nint>)LlvmManaged.LLVMIsAConstantFP)(value) : LlvmNative.LLVMIsAConstantFP(value);
     internal static nint LLVMIsAConstantExpr(nint value) => LlvmManaged.Active ? ((delegate*<nint, nint>)LlvmManaged.LLVMIsAConstantExpr)(value) : LlvmNative.LLVMIsAConstantExpr(value);
+    internal static nint LLVMIsAConstantDataSequential(nint value) => LlvmManaged.Active ? ((delegate*<nint, nint>)LlvmManaged.LLVMIsAConstantDataSequential)(value) : LlvmNative.LLVMIsAConstantDataSequential(value);
+    internal static nint LLVMGetRawDataValues(nint value, out nuint size)
+    {
+        if (!LlvmManaged.Active) return LlvmNative.LLVMGetRawDataValues(value, out size);
+        size = default;
+        fixed (nuint* sizePointer = &size)
+            return ((delegate*<nint, nint, nint>)LlvmManaged.LLVMGetRawDataValues)(value, (nint)sizePointer);
+    }
     internal static nint LLVMIsAInlineAsm(nint value) => LlvmManaged.Active ? ((delegate*<nint, nint>)LlvmManaged.LLVMIsAInlineAsm)(value) : LlvmNative.LLVMIsAInlineAsm(value);
     internal static nint LLVMGetInlineAsmAsmString(nint value, out nuint length)
     {
@@ -334,13 +358,6 @@ internal static unsafe class Llvm
     }
     internal static nint LLVMIsAFunction(nint value) => LlvmManaged.Active ? ((delegate*<nint, nint>)LlvmManaged.LLVMIsAFunction)(value) : LlvmNative.LLVMIsAFunction(value);
     internal static int LLVMGetConstOpcode(nint value) => LlvmManaged.Active ? ((delegate*<nint, int>)LlvmManaged.LLVMGetConstOpcode)(value) : LlvmNative.LLVMGetConstOpcode(value);
-    internal static double LLVMConstRealGetDouble(nint value, out int losesInfo)
-    {
-        if (!LlvmManaged.Active) return LlvmNative.LLVMConstRealGetDouble(value, out losesInfo);
-        losesInfo = default;
-        fixed (int* losesInfoPointer = &losesInfo)
-            return ((delegate*<nint, nint, double>)LlvmManaged.LLVMConstRealGetDouble)(value, (nint)losesInfoPointer);
-    }
     internal static nint LLVMGetAggregateElement(nint value, uint index) => LlvmManaged.Active ? ((delegate*<nint, uint, nint>)LlvmManaged.LLVMGetAggregateElement)(value, index) : LlvmNative.LLVMGetAggregateElement(value, index);
     internal static uint LLVMCountIncoming(nint phi) => LlvmManaged.Active ? ((delegate*<nint, uint>)LlvmManaged.LLVMCountIncoming)(phi) : LlvmNative.LLVMCountIncoming(phi);
     internal static nint LLVMGetIncomingValue(nint phi, uint index) => LlvmManaged.Active ? ((delegate*<nint, uint, nint>)LlvmManaged.LLVMGetIncomingValue)(phi, index) : LlvmNative.LLVMGetIncomingValue(phi, index);
@@ -475,7 +492,8 @@ internal static unsafe class Llvm
         if (!Path.IsPathRooted(name) && directory != 0 && directoryLength != 0)
             name = Path.Combine(Marshal.PtrToStringUTF8(directory, checked((int)directoryLength)), name);
         uint line = LLVMGetDebugLocLine(value);
-        uint column = LLVMIsAFunction(value) != 0 ? 0 : LLVMGetDebugLocColumn(value);
+        // LLVM-C reads a column only from an instruction's location (review 4.5).
+        uint column = LLVMIsAInstruction(value) != 0 ? LLVMGetDebugLocColumn(value) : 0;
         return line == 0 ? name : column == 0 ? $"{name}:{line}" : $"{name}:{line}:{column}";
     }
 
@@ -539,11 +557,20 @@ internal sealed class LlvmModule : IDisposable
 
     internal LlvmModule(string path)
     {
-        if (Llvm.LLVMCreateMemoryBufferWithContentsOfFile(path, out nint buffer, out nint message) != 0)
-            throw Error(message);
-        if (Llvm.LLVMParseIRInContext(context, buffer, out nint module, out message) != 0)
-            throw Error(message);
-        Handle = module;
+        // The context is disposed when the module cannot be read (review 1.32); the parser owns the buffer either way.
+        try
+        {
+            if (Llvm.LLVMCreateMemoryBufferWithContentsOfFile(path, out nint buffer, out nint message) != 0)
+                throw Error(message);
+            if (Llvm.LLVMParseIRInContext(context, buffer, out nint module, out message) != 0)
+                throw Error(message);
+            Handle = module;
+        }
+        catch
+        {
+            Llvm.LLVMContextDispose(context);
+            throw;
+        }
     }
 
     private static Exception Error(nint message)

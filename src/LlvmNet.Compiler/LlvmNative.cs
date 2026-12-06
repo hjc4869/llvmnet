@@ -103,12 +103,13 @@ internal static unsafe class LlvmNative
     [DllImport(Llvm.Library, EntryPoint = "LLVMIsPoison")] internal static extern int LLVMIsPoison(nint value);
     [DllImport(Llvm.Library, EntryPoint = "LLVMIsAConstantFP")] internal static extern nint LLVMIsAConstantFP(nint value);
     [DllImport(Llvm.Library, EntryPoint = "LLVMIsAConstantExpr")] internal static extern nint LLVMIsAConstantExpr(nint value);
+    [DllImport(Llvm.Library, EntryPoint = "LLVMIsAConstantDataSequential")] internal static extern nint LLVMIsAConstantDataSequential(nint value);
+    [DllImport(Llvm.Library, EntryPoint = "LLVMGetRawDataValues")] internal static extern nint LLVMGetRawDataValues(nint value, out nuint size);
     [DllImport(Llvm.Library, EntryPoint = "LLVMIsAInlineAsm")] internal static extern nint LLVMIsAInlineAsm(nint value);
     [DllImport(Llvm.Library, EntryPoint = "LLVMGetInlineAsmAsmString")] internal static extern nint LLVMGetInlineAsmAsmString(nint value, out nuint length);
     [DllImport(Llvm.Library, EntryPoint = "LLVMGetInlineAsmConstraintString")] internal static extern nint LLVMGetInlineAsmConstraintString(nint value, out nuint length);
     [DllImport(Llvm.Library, EntryPoint = "LLVMIsAFunction")] internal static extern nint LLVMIsAFunction(nint value);
     [DllImport(Llvm.Library, EntryPoint = "LLVMGetConstOpcode")] internal static extern int LLVMGetConstOpcode(nint value);
-    [DllImport(Llvm.Library, EntryPoint = "LLVMConstRealGetDouble")] internal static extern double LLVMConstRealGetDouble(nint value, out int losesInfo);
     [DllImport(Llvm.Library, EntryPoint = "LLVMGetAggregateElement")] internal static extern nint LLVMGetAggregateElement(nint value, uint index);
     [DllImport(Llvm.Library, EntryPoint = "LLVMCountIncoming")] internal static extern uint LLVMCountIncoming(nint phi);
     [DllImport(Llvm.Library, EntryPoint = "LLVMGetIncomingValue")] internal static extern nint LLVMGetIncomingValue(nint phi, uint index);

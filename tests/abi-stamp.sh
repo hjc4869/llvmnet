@@ -111,4 +111,17 @@ EOF
 "$llvmnet" --runtime=system -c other.c -o other.system.o
 if "$llvmnet" caller.o other.system.o -o refused.dll 2>refused.log; then fail "a system-mode object linked with a portable one"; fi
 grep -q 'ABI mismatch: other.system.o was compiled for system-linux-x64-v1' refused.log || { cat refused.log >&2; fail "the link of mixed ABIs failed for another reason"; }
+# llvmnet's own textual output compiles again (review 1.15): the object keeps one ABI tag, an ISA level joins the one
+# the IR records, and IR of another ABI is a compile error that names both.
+"$llvmnet" -x ir -c unit.ll -o again.o
+[[ "$(flags again.o | grep -c '"llvmnet.abi"')" -eq 1 ]] || fail "recompiled IR carries the ABI tag twice"
+"$llvmnet" again.o -o again.dll
+[[ "$(dotnet again.dll)" == "44 1" ]] || fail "the program of recompiled IR printed something else"
+"$llvmnet" -O1 --isa=x86-64-v3 -S unit.c -o unit-v3.ll
+"$llvmnet" --isa=x86-64-v2 -x ir -c unit-v3.ll -o again-v3.o
+[[ "$(flags again-v3.o | grep -c '"llvmnet.isa"')" -eq 1 ]] || fail "recompiled IR carries the ISA flag twice"
+llvm-dis-22 again-v3.o -o - | grep -q '^![0-9]* = !{!"x86-64-v3", !"x86-64-v2"}$' || { flags again-v3.o >&2; fail "recompiled IR lost an ISA level"; }
+"$llvmnet" again-v3.o -o again-v3.dll
+if "$llvmnet" --runtime=system -x ir -c unit.ll -o other-abi.o 2>other-abi.log; then fail "IR of the portable ABI compiled for system mode"; fi
+grep -q 'LLVM IR compiled for the dotnet64-v2 ABI cannot be compiled for system-linux-x64-v1' other-abi.log || { cat other-abi.log >&2; fail "IR of another ABI failed for another reason"; }
 printf 'PASS: abi-stamp\n'

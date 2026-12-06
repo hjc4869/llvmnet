@@ -21,6 +21,15 @@ if "$llvmnet" "$output/rejected.bc" -o "$output/rejected.dll" > "$output/used-vo
     exit 1
 fi
 grep -q 'Incompatible direct call signature' "$output/used-void-return.log"
+# What the vector lowering cannot rewrite is an error from the translator, not an LLVM assertion (review 1.12, 1.13).
+for rejected in scalable-gep:'<vscale x 4 x ptr>' wide-shift:'i256'; do
+    name="${rejected%%:*}"
+    tag_ir portable "$root/tests/ir/rejected/$name.ll" "$output/$name.bc"
+    status=0
+    "$llvmnet" "$output/$name.bc" -o "$output/$name.dll" > "$output/$name.log" 2>&1 || status=$?
+    [[ "$status" -eq 1 ]] || { printf 'FAIL: %s exited with %s, not a compile error\n' "$name" "$status" >&2; cat "$output/$name.log" >&2; exit 1; }
+    grep -qF "Unsupported LLVM type: ${rejected#*:}" "$output/$name.log"
+done
 # Link inputs must carry an ABI tag; untagged IR is rejected with guidance.
 if "$llvmnet" "$root/tests/ir/switch.ll" -o "$output/untagged.dll" > "$output/untagged.log" 2>&1; then
     printf 'FAIL: untagged LLVM IR was accepted as a link input\n' >&2

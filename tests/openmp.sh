@@ -28,3 +28,9 @@ for optimization in 0 3; do
     diff -u "$output/native.txt" "$target-aot.txt"
     printf 'PASS: system OpenMP O%s with four workers in JIT/NativeAOT\n' "$optimization"
 done
+# A region with more captured variables than the portable libomp's C invoker takes: native libomp passes each of them
+# itself, so the system link must not give the region the portable runtime's argument-array thunk (review 1.2).
+clang-22 -fopenmp "${compiler_args[@]}" "${native_link_args[@]}" -O1 "$root/tests/c/openmp-many.c" -o "$output/many-native"
+"$root/bin/llvmnet" --runtime=system --system-library "$library" -fopenmp "${compiler_args[@]}" -O1 "$root/tests/c/openmp-many.c" -o "$output/many.dll"
+[[ "$(timeout 30 dotnet "$output/many.dll")" == "$(timeout 30 "$output/many-native")" ]]
+printf 'PASS: system OpenMP region with 21 captured variables\n'

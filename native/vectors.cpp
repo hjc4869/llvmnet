@@ -79,7 +79,8 @@ extern "C" __attribute__((visibility("default"))) unsigned llvmnet_narrow_vector
             if (!truncation && instruction->getOpcode() == llvm::Instruction::LShr && instruction->getOperand(0) == cast &&
                 llvm::isa<llvm::ConstantInt>(instruction->getOperand(1)) && instruction->hasOneUse() &&
                 llvm::isa<llvm::TruncInst>(*instruction->user_begin())) {
-                shift = llvm::cast<llvm::ConstantInt>(instruction->getOperand(1))->getZExtValue();
+                // A shift of 2^64 or more saturates and is skipped below, as is any shift past the vector (review 1.13).
+                shift = llvm::cast<llvm::ConstantInt>(instruction->getOperand(1))->getValue().getLimitedValue();
                 truncation = llvm::cast<llvm::TruncInst>(*instruction->user_begin());
             }
             if (truncation) {
@@ -149,6 +150,28 @@ extern "C" __attribute__((visibility("default"))) unsigned llvmnet_fuse_multiply
     return fused;
 }
 
+// A struct index of a GEP as a number: a constant, or a vector splatting one; null otherwise.
+static llvm::ConstantInt *fieldNumber(llvm::Value *operand)
+{
+    auto *field = llvm::dyn_cast<llvm::Constant>(operand);
+    if (field != nullptr && field->getType()->isVectorTy())
+        field = field->getSplatValue();
+    return llvm::dyn_cast_or_null<llvm::ConstantInt>(field);
+}
+
+// Whether a GEP is a fixed-width vector GEP whose struct indices are numbers (review 1.12): a scalable vector GEP is left
+// for the translator to reject.
+static bool expandable(llvm::GetElementPtrInst *gep)
+{
+    if (!llvm::isa<llvm::FixedVectorType>(gep->getType()))
+        return false;
+    auto step = llvm::gep_type_begin(gep);
+    for (auto index = gep->idx_begin(); index != gep->idx_end(); ++index, ++step)
+        if (step.getStructTypeOrNull() != nullptr && fieldNumber(*index) == nullptr)
+            return false;
+    return true;
+}
+
 // Vector getelementptrs, which the loop vectorizer's runtime alias checks and gathers make (getelementptr i8, <2 x ptr>
 // %bounds, i64 1), as integer arithmetic on the addresses: ptrtoint of the base (a scalar base splatted), plus each
 // index sign-extended to 64 bits and scaled by its element size (a shift for a power of two), plus the field offsets of
@@ -163,7 +186,7 @@ extern "C" __attribute__((visibility("default"))) unsigned llvmnet_expand_vector
     for (auto &function : *module)
         for (auto &block : function)
             for (auto &instruction : block)
-                if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(&instruction); gep != nullptr && gep->getType()->isVectorTy())
+                if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(&instruction); gep != nullptr && expandable(gep))
                     geps.push_back(gep);
     for (auto *gep : geps) {
         llvm::IRBuilder<> builder(gep);
@@ -177,15 +200,14 @@ extern "C" __attribute__((visibility("default"))) unsigned llvmnet_expand_vector
         for (auto index = gep->idx_begin(); index != gep->idx_end(); ++index, ++step) {
             llvm::Value *operand = *index;
             if (llvm::StructType *structure = step.getStructTypeOrNull()) {
-                auto *field = llvm::cast<llvm::Constant>(operand);
-                if (field->getType()->isVectorTy()) field = field->getSplatValue();
-                constant += layout.getStructLayout(structure)->getElementOffset(llvm::cast<llvm::ConstantInt>(field)->getZExtValue());
+                constant += layout.getStructLayout(structure)->getElementOffset(fieldNumber(operand)->getZExtValue());
                 continue;
             }
             uint64_t stride = step.getSequentialElementStride(layout).getFixedValue();
             if (stride == 0) continue;
             if (auto *number = llvm::dyn_cast<llvm::ConstantInt>(operand)) {
-                constant += number->getSExtValue() * stride;
+                // An index is sign-extended or truncated to the 64 bits of an address, as in a GEP (review 1.12).
+                constant += static_cast<uint64_t>(number->getValue().sextOrTrunc(64).getSExtValue()) * stride;
                 continue;
             }
             llvm::Value *offset = builder.CreateSExtOrTrunc(splat(operand), addresses);
@@ -445,6 +467,73 @@ bool Leaves(llvm::CallInst *reduction, llvm::SmallVectorImpl<llvm::Instruction *
     return true;
 }
 
+// How a leaf's lanes reach the reduction (review 1.1): the adds of the tree it reaches through single uses, each of
+// which holds its lanes exactly once, and, when the last of them is a loop's accumulator (a phi of the tree carries it
+// into the next iteration, where the phi's one use adds to it again, and its one other use takes it out of the loop),
+// the phi and the adds of one block that the accumulator's other use reaches through single uses.
+struct Fate
+{
+    llvm::SmallPtrSet<llvm::Instruction *, 8> sums, exits;
+    llvm::PHINode *carried = nullptr;
+    llvm::BasicBlock *exitBlock = nullptr;
+};
+
+// The instruction's one user when that is an add of the tree, or a phi of the tree with one incoming value, in block
+// (any block when null); null otherwise.
+llvm::Instruction *NextSum(llvm::Instruction *value, const llvm::SmallPtrSetImpl<llvm::Instruction *> &tree, llvm::BasicBlock *block)
+{
+    if (!value->hasOneUse()) return nullptr;
+    auto *user = llvm::cast<llvm::Instruction>(*value->user_begin());
+    auto *phi = llvm::dyn_cast<llvm::PHINode>(user);
+    bool sum = user->getOpcode() == llvm::Instruction::Add || (phi != nullptr && phi->getNumIncomingValues() == 1);
+    return sum && tree.count(user) != 0 && (block == nullptr || user->getParent() == block) ? user : nullptr;
+}
+
+Fate Follow(llvm::Instruction *leaf, const llvm::SmallPtrSetImpl<llvm::Instruction *> &tree)
+{
+    Fate fate;
+    llvm::Instruction *top = nullptr;
+    for (llvm::Instruction *value = leaf; value->hasOneUse();) {
+        auto *user = llvm::cast<llvm::Instruction>(*value->user_begin());
+        if (user->getOpcode() != llvm::Instruction::Add || tree.count(user) == 0) break;
+        fate.sums.insert(user);
+        value = top = user;
+    }
+    if (top == nullptr || !top->hasNUses(2)) return fate;
+    llvm::PHINode *carried = nullptr;
+    llvm::Instruction *exit = nullptr;
+    for (llvm::User *user : top->users()) {
+        auto *phi = llvm::dyn_cast<llvm::PHINode>(user);
+        if (phi != nullptr && carried == nullptr && phi->getNumIncomingValues() == 2 && phi->hasOneUse() && tree.count(phi) != 0 &&
+            fate.sums.count(llvm::cast<llvm::Instruction>(*phi->user_begin())) != 0 &&
+            (phi->getIncomingValue(0) == top) != (phi->getIncomingValue(1) == top))
+            carried = phi;
+        else
+            exit = llvm::cast<llvm::Instruction>(user);
+    }
+    bool sum = exit != nullptr && (exit->getOpcode() == llvm::Instruction::Add ||
+                                   (llvm::isa<llvm::PHINode>(exit) && llvm::cast<llvm::PHINode>(exit)->getNumIncomingValues() == 1));
+    if (carried == nullptr || !sum || tree.count(exit) == 0) return fate;
+    fate.carried = carried;
+    fate.exitBlock = exit->getParent();
+    for (llvm::Instruction *value = exit; value != nullptr; value = NextSum(value, tree, exit->getParent())) fate.exits.insert(value);
+    return fate;
+}
+
+// Whether two leaves of one block count the same number of times in the reduction, so that their lanes may be moved
+// between them: their sums meet in one add, which holds each once; or each is added once per iteration to an
+// accumulator of one loop, and the accumulators' values after it meet in one add (the vectorizer's interleaved sums).
+// A leaf used twice (l + l), or that a phi passes on only on some paths, may count another number of times.
+bool Together(const Fate &left, const Fate &right)
+{
+    auto meet = [](const llvm::SmallPtrSetImpl<llvm::Instruction *> &one, const llvm::SmallPtrSetImpl<llvm::Instruction *> &other) {
+        return llvm::any_of(one, [&](llvm::Instruction *value) { return other.count(value) != 0; });
+    };
+    if (meet(left.sums, right.sums)) return true;
+    return left.carried != nullptr && right.carried != nullptr && left.carried->getParent() == right.carried->getParent() &&
+           left.exitBlock == right.exitBlock && meet(left.exits, right.exits);
+}
+
 } // namespace
 
 // The widening reductions LLVM's x86 backend matches to psadbw and pmaddwd (SV-21, after X86PartialReduction): in the
@@ -484,15 +573,19 @@ extern "C" __attribute__((visibility("default"))) unsigned llvmnet_widening_redu
             Replace(idioms, fragmentBits, reduction);
             continue;
         }
-        // Pairs, in program order, of the leaves of one block, kind and type that each fill half a fragment.
+        // Pairs, in program order, of the leaves of one block, kind and type that each fill half a fragment and that the
+        // reduction counts the same number of times (Together).
         std::sort(idioms.begin(), idioms.end(), [&](const Idiom &left, const Idiom &right) { return position.lookup(left.leaf) < position.lookup(right.leaf); });
+        std::vector<Fate> fates;
+        for (const Idiom &idiom : idioms) fates.push_back(Follow(idiom.leaf, tree));
         std::vector<bool> done(idioms.size());
         for (size_t index = 0; index < idioms.size(); ++index) {
             if (done[index]) continue;
             llvm::SmallVector<Idiom, 2> group{idioms[index]};
             for (size_t other = index + 1; other < idioms.size() && OperandBytes(idioms[index]) * 2 == fragmentBits / 8; ++other)
                 if (!done[other] && idioms[other].leaf->getParent() == idioms[index].leaf->getParent() &&
-                    idioms[other].products == idioms[index].products && idioms[other].leaf->getType() == idioms[index].leaf->getType()) {
+                    idioms[other].products == idioms[index].products && idioms[other].leaf->getType() == idioms[index].leaf->getType() &&
+                    Together(fates[index], fates[other])) {
                     group.push_back(idioms[other]);
                     done[other] = true;
                     break;
@@ -746,8 +839,10 @@ std::optional<Gather> Chain(llvm::InsertElementInst *end, const llvm::DataLayout
         if (!other.Same(gather.address) || other.offset - gather.address.offset != gather.stride * index) return std::nullopt;
     }
     gather.element = bytes;
+    // The stride is checked before the span is computed, which a stride near 2^64 / (lanes - 1) wraps around (review 1.21).
+    if (gather.stride < bytes || gather.stride > 64 || gather.stride % bytes != 0) return std::nullopt;
     gather.span = gather.stride * (lanes - 1) + bytes;
-    if (gather.stride < bytes || gather.stride % bytes != 0 || gather.span > 64) return std::nullopt;
+    if (gather.span > 64) return std::nullopt;
     return gather;
 }
 
@@ -833,7 +928,8 @@ std::vector<Gather> Plan(llvm::BasicBlock &block, const llvm::DataLayout &layout
             bool canBeNull = false, canBeFreed = false;
             auto known = static_cast<int64_t>(gather.address.root->getPointerDereferenceableBytes(layout, canBeNull, canBeFreed));
             int64_t start = -static_cast<int64_t>(gather.address.offset);
-            if (known > 0 && start < high && low < start + known) {
+            // Bytes that may be freed before the gather (dereferenceable-at-point semantics) prove nothing (review 1.21).
+            if (known > 0 && !canBeFreed && start < high && low < start + known) {
                 low = std::min(low, start);
                 high = std::max(high, start + known);
             }

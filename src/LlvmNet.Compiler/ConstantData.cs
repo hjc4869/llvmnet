@@ -1,6 +1,6 @@
 namespace LlvmNet;
 
-internal sealed class ConstantData
+internal sealed unsafe class ConstantData
 {
     internal const int ChunkSize = 1 << 20;
 
@@ -23,7 +23,18 @@ internal sealed class ConstantData
         if (Llvm.LLVMIsNull(value) != 0 || Llvm.LLVMIsUndef(value) != 0 || Llvm.LLVMIsPoison(value) != 0)
             return;
         nint type = Llvm.LLVMTypeOf(value);
-        if (TypeSystem.IsAggregate(type))
+        // An array or vector of 8- to 64-bit integers or of floating-point values: its bytes as LLVM holds them, which is
+        // their layout in memory on the little-endian targets (review 5.1).
+        if (Llvm.LLVMIsAConstantDataSequential(value) != 0)
+        {
+            byte* data = (byte*)Llvm.LLVMGetRawDataValues(value, out nuint size);
+            for (long done = 0; done < (long)size; done += 1 << 30)
+                Copy(checked(offset + done), new ReadOnlySpan<byte>(data + done, (int)Math.Min((long)size - done, 1 << 30)));
+            return;
+        }
+        // A constant expression of a vector or aggregate type (a bitcast of an address to a vector) has no elements to
+        // read: the initializer computes and stores it as a whole, as it does a scalar address (review 1.6).
+        if (TypeSystem.IsAggregate(type) && Llvm.LLVMIsAConstantExpr(value) == 0)
         {
             if (TypeSystem.Kind(type) == 13 && TypeSystem.Width(Llvm.LLVMGetElementType(type)) is int width &&
                 width > 0 && width is not (8 or 16 or 32 or 64 or 128))
@@ -31,6 +42,8 @@ internal sealed class ConstantData
                 for (uint index = 0; index < types.ElementCount(type); index++)
                 {
                     nint element = Llvm.LLVMGetAggregateElement(value, index);
+                    if (element == 0)
+                        throw new NotSupportedException($"Unsupported constant initializer element: {Llvm.Print(value)}");
                     if (Llvm.LLVMIsNull(element) != 0 || Llvm.LLVMIsUndef(element) != 0 || Llvm.LLVMIsPoison(element) != 0)
                         continue;
                     byte[] bits = Llvm.Bits(element);
@@ -45,7 +58,10 @@ internal sealed class ConstantData
             for (uint index = 0; index < types.ElementCount(type); index++)
             {
                 (_, long elementOffset) = types.Element(type, index);
-                Write(Llvm.LLVMGetAggregateElement(value, index), checked(offset + elementOffset));
+                nint element = Llvm.LLVMGetAggregateElement(value, index);
+                if (element == 0)
+                    throw new NotSupportedException($"Unsupported constant initializer element: {Llvm.Print(value)}");
+                Write(element, checked(offset + elementOffset));
             }
             return;
         }

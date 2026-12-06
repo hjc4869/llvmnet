@@ -109,6 +109,13 @@ for runtime in system portable; do
     expect_failure "$out/dup.log" "duplicate definition of 'calculate' in .*dup.o; it is already defined in .*library.o" "${compiler[@]}" "$out/main.o" "$out/library.o" "$out/dup.o" -o "$out/dup.dll"
     llvm-ar-22 rcs "$out/libdup.a" "$out/dup.o"
     expect_failure "$out/dup-archive.log" "duplicate definition of 'calculate' in .*libdup.a\(dup.o\); it is already defined in .*library.o" "${compiler[@]}" "$out/main.o" "$out/library.o" -L"$out" -Wl,--whole-archive -ldup -o "$out/dup-archive.dll"
+    # Another link failure that names a symbol only the failing file defines is reported as LLVM's message, not as a
+    # duplicate of itself (review 1.37).
+    printf 'target triple = "x86_64-pc-linux-gnu"\n$key = comdat any\n@first = global i32 1, comdat($key)\ndeclare i32 @use()\ndefine i32 @main() {\n  %%r = call i32 @use()\n  ret i32 %%r\n}\n' >"$out/comdat-any.ll"
+    printf 'target triple = "x86_64-pc-linux-gnu"\n$key = comdat largest\n@key = global i32 2, comdat\ndefine i32 @use() {\n  ret i32 0\n}\n' >"$out/comdat-largest.ll"
+    "${compiler[@]}" -x ir -c "$out/comdat-any.ll" -o "$out/comdat-any.o" 2>/dev/null
+    "${compiler[@]}" -x ir -c "$out/comdat-largest.ll" -o "$out/comdat-largest.o" 2>/dev/null
+    expect_failure "$out/comdat.log" "cannot link .*comdat-largest.o: Linking COMDATs named 'key'" "${compiler[@]}" "$out/comdat-any.o" "$out/comdat-largest.o" -o "$out/comdat.dll"
     # -r links archives too: the needed members become part of the relocatable object, and --whole-archive all of them.
     "${compiler[@]}" -r "$out/main.o" -L"$out" -l:example.a -o "$out/combined.o"
     llvm-nm-22 --defined-only "$out/combined.o" | grep -q ' T calculate$'

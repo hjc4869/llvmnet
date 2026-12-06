@@ -637,7 +637,9 @@ internal static class Driver
                 if (bitcode.All(input => LinkerInputKind(input.Path) == ".a" && !input.WholeArchive))
                     throw new ArgumentException("Provide at least one explicit object or source as the link root, or -Wl,--whole-archive before an archive.");
                 string inputsModule = Path.Combine(temporary, "library-inputs.bc");
-                Llvm.Link([.. bitcode.Select(input => input.Path)], [.. bitcode.Select(input => input.WholeArchive)], inputsModule, options.AbiTag);
+                // Native members of the inputs' archives belong to a kernel package here as in the link below (review 1.37).
+                Llvm.Link([.. bitcode.Select(input => input.Path)], [.. bitcode.Select(input => input.WholeArchive)], inputsModule, options.AbiTag,
+                    nativeMembers: options.KernelPackages.Count != 0 || invocation.KernelData is not null || options.Runtime == "system");
                 using (var inputsLinked = new LlvmModule(inputsModule))
                     options.EmbeddedExports = Llvm.ExportedDefinitions(inputsLinked.Handle);
                 bitcode.Clear();
@@ -699,11 +701,16 @@ internal static class Driver
                 else File.WriteAllText(invocation.Output, source);
                 return 0;
             }
+            // Files written here get their directory as the image does (review 1.31).
             if (invocation.KeepIr is not null)
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(invocation.KeepIr))!);
                 File.Copy(linked, invocation.KeepIr, true);
+            }
             string output = Path.GetFullPath(invocation.Output ?? (options.Library ? "a.dll" : invocation.Relocatable ? "a.o" : invocation.EmitLlvm ? "a.bc" : "a.out"));
             if (invocation.EmitLlvm)
             {
+                Directory.CreateDirectory(Path.GetDirectoryName(output)!);
                 File.Copy(linked, output, true);
                 return 0;
             }
@@ -714,9 +721,10 @@ internal static class Driver
                 Llvm.NarrowVectorIntegers(prepared.Handle);
                 Llvm.ExpandVectorGeps(prepared.Handle);
                 Llvm.ExpandCountTrailingZeroElements(prepared.Handle);
+                // A constrained fmuladd becomes llvm.fmuladd before FMA functions fuse theirs (review 1.14).
+                Llvm.LowerConstrainedFloatingPoint(prepared.Handle);
                 Llvm.FuseMultiplyAdds(prepared.Handle);
                 Llvm.RemoveTargetAttributes(prepared.Handle);
-                Llvm.LowerConstrainedFloatingPoint(prepared.Handle);
                 if (Llvm.LLVMWriteBitcodeToFile(prepared.Handle, linked) != 0)
                     throw new IOException("Cannot write the legalized module.");
             }
@@ -733,7 +741,9 @@ internal static class Driver
             {
                 // A file rather than a list on the command line: a library may export thousands of names.
                 string publicApi = Path.Combine(temporary, "exports.txt");
-                File.WriteAllLines(publicApi, [.. exports.Order(StringComparer.Ordinal), .. EmbeddedLibcRoots]);
+                // The data a kernel package or a native object shares with the library stays too, hidden or not (review 1.37).
+                File.WriteAllLines(publicApi, [.. exports.Order(StringComparer.Ordinal), .. EmbeddedLibcRoots,
+                    .. options.KernelPackages.SelectMany(package => package.Data), .. nativeReferences]);
                 optimization.Add("--internalize-public-api-file=" + publicApi);
             }
             if (!options.Library) optimization.Add("--internalize-public-api-list=main,_QQmain" + (options.Runtime == "portable" ? ",__llvmnet_libc_main,__llvmnet_register_finalizer,__llvmnet_cxx_can_catch" : "") +
@@ -759,10 +769,18 @@ internal static class Driver
             }
             catch (CompilationError error)
             {
-                // Keep the linked IR so the failure can be reproduced with "llvmnet <file> -o ...".
+                // Keep the linked IR so the failure can be reproduced with "llvmnet <file> -o ...". NativeAOT creates the
+                // output's directory only at the end; when the IR cannot be kept, the error is reported without it (review 1.31).
                 string kept = output + ".failed.bc";
-                File.Copy(linkedInput, kept, true);
-                error.KeptIr = kept;
+                try
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(kept)!);
+                    File.Copy(linkedInput, kept, true);
+                    error.KeptIr = kept;
+                }
+                catch (Exception copy) when (copy is IOException or UnauthorizedAccessException)
+                {
+                }
                 throw;
             }
             string levels = Llvm.IsaLevels(module.Handle);
