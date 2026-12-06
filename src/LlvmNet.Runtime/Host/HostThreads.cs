@@ -12,7 +12,7 @@ public static unsafe partial class HostSyscalls
     private static nint processThreadPointer;
     private static int nextThreadId = 1;
     private static int clonedThreads;
-    private static readonly ConcurrentDictionary<nint, object> priorityFutexes = new();
+    private static readonly Dictionary<nint, PriorityFutex> priorityFutexes = [];
     private static bool priorityFutexesUsed;
     private static readonly ConcurrentDictionary<int, Thread> threads = new();
     [ThreadStatic] private static nint robustList;
@@ -194,11 +194,15 @@ public static unsafe partial class HostSyscalls
                 return FutexWake(address, value, command == FUTEX_WAKE ? uint.MaxValue : (uint)value3);
             case FUTEX_REQUEUE or FUTEX_CMP_REQUEUE:
                 return Requeue(address, address2, value, (int)(nint)timeout, command == FUTEX_CMP_REQUEUE ? value3 : null);
-            case FUTEX_LOCK_PI or FUTEX_TRYLOCK_PI:
+            case FUTEX_LOCK_PI or FUTEX_TRYLOCK_PI or FUTEX_UNLOCK_PI:
                 Volatile.Write(ref priorityFutexesUsed, true);
-                return LockPriorityInheritance(address, priorityFutexes.GetOrAdd(address, _ => new object()), command == FUTEX_TRYLOCK_PI, timeout);
-            case FUTEX_UNLOCK_PI:
-                return UnlockPriorityInheritance(address, priorityFutexes.GetOrAdd(address, _ => new object()));
+                PriorityFutex queue = EnterPriorityFutex(address);
+                try
+                {
+                    return command == FUTEX_UNLOCK_PI ? UnlockPriorityInheritance(address, queue)
+                        : LockPriorityInheritance(address, queue, command == FUTEX_TRYLOCK_PI, timeout);
+                }
+                finally { ExitPriorityFutex(queue); }
             default:
                 return -ENOSYS;
         }
@@ -210,8 +214,12 @@ public static unsafe partial class HostSyscalls
         if (bitset == 0) return -EINVAL;
         // A dead thread's robust priority-inheritance mutex: musl marks it owner-died and wakes it with FUTEX_WAKE,
         // where the kernel would act on the robust list itself, so the FUTEX_LOCK_PI waiters are woken to retry.
-        if (Volatile.Read(ref priorityFutexesUsed) && priorityFutexes.TryGetValue(address, out object? queue))
-            lock (queue) Monitor.PulseAll(queue);
+        if (Volatile.Read(ref priorityFutexesUsed))
+        {
+            PriorityFutex? queue;
+            lock (priorityFutexes) queue = priorityFutexes.GetValueOrDefault(address);
+            if (queue is not null) lock (queue) Monitor.PulseAll(queue);
+        }
         FutexBucket bucket = BucketOf(address);
         FutexWaiter? woken = null;
         int number = 0;
@@ -375,10 +383,55 @@ public static unsafe partial class HostSyscalls
     }
 
     /// <summary>
+    /// The monitor of one priority-inheritance futex, with the threads inside a PI operation on it and the ones waiting
+    /// for its owner. It exists while a thread uses it: the last one out removes it, so the table does not grow with
+    /// every mutex a program ever contended for.
+    /// </summary>
+    private sealed class PriorityFutex(nint address)
+    {
+        internal readonly nint Address = address;
+        internal int Users;                  // under the table's lock
+        internal int Waiters;                // under the monitor
+    }
+
+    private static PriorityFutex EnterPriorityFutex(nint address)
+    {
+        lock (priorityFutexes)
+        {
+            if (!priorityFutexes.TryGetValue(address, out PriorityFutex? queue)) priorityFutexes[address] = queue = new PriorityFutex(address);
+            queue.Users++;
+            return queue;
+        }
+    }
+
+    private static void ExitPriorityFutex(PriorityFutex queue)
+    {
+        lock (priorityFutexes)
+            if (--queue.Users == 0) priorityFutexes.Remove(queue.Address);
+    }
+
+    /// <summary>The priority-inheritance futexes in use, for tests (tests/LlvmNet.UnitTests/HostFutexTests.cs).</summary>
+    internal static int PriorityFutexesInUse
+    {
+        get { lock (priorityFutexes) return priorityFutexes.Count; }
+    }
+
+    /// <summary>The threads waiting for a priority-inheritance futex's owner, for tests.</summary>
+    internal static int PriorityFutexWaiters(nint address)
+    {
+        PriorityFutex? queue;
+        lock (priorityFutexes) queue = priorityFutexes.GetValueOrDefault(address);
+        if (queue is null) return 0;
+        lock (queue) return queue.Waiters;
+    }
+
+    /// <summary>
     /// FUTEX_LOCK_PI: the futex word holds the owner's thread id, with FUTEX_WAITERS while others wait. There are no
     /// thread priorities to inherit on .NET, so this is an ordinary owner-tracking mutex. The timeout is absolute (realtime).
+    /// A thread that takes the word while others still wait keeps FUTEX_WAITERS set, so its unlock comes back here to
+    /// wake the next one instead of releasing the word in user space.
     /// </summary>
-    private static long LockPriorityInheritance(nint address, object queue, bool tryOnly, Timespec* timeout)
+    private static long LockPriorityInheritance(nint address, PriorityFutex queue, bool tryOnly, Timespec* timeout)
     {
         int tid = CurrentThreadId;
         TimeSpan? absolute = timeout == null ? null : timeout->Duration;
@@ -390,30 +443,36 @@ public static unsafe partial class HostSyscalls
                 int word = Volatile.Read(ref *(int*)address);
                 if ((word & FUTEX_TID_MASK) == 0)
                 {
-                    int waiters = word & FUTEX_WAITERS;
+                    int waiters = queue.Waiters > 0 ? FUTEX_WAITERS : 0;
                     if (Interlocked.CompareExchange(ref *(int*)address, tid | waiters | (word & FUTEX_OWNER_DIED), word) == word) return 0;
                     continue;
                 }
                 if ((word & FUTEX_TID_MASK) == tid) return -EDEADLK;
                 if (tryOnly) return -EAGAIN;
                 if ((word & FUTEX_WAITERS) == 0 && Interlocked.CompareExchange(ref *(int*)address, word | FUTEX_WAITERS, word) != word) continue;
-                if (absolute is null) Monitor.Wait(queue);
-                else
+                queue.Waiters++;
+                try
                 {
-                    int milliseconds = MillisecondsUntil(deadline);
-                    if (milliseconds == 0) return -ETIMEDOUT;
-                    Monitor.Wait(queue, milliseconds);
+                    if (absolute is null) Monitor.Wait(queue);
+                    else
+                    {
+                        int milliseconds = MillisecondsUntil(deadline);
+                        if (milliseconds == 0) return -ETIMEDOUT;
+                        Monitor.Wait(queue, milliseconds);
+                    }
                 }
+                finally { queue.Waiters--; }
             }
     }
 
-    /// <summary>FUTEX_UNLOCK_PI: only the owner releases; one waiter wakes to compete for the word.</summary>
-    private static long UnlockPriorityInheritance(nint address, object queue)
+    /// <summary>FUTEX_UNLOCK_PI: only the owner releases; one waiter wakes to take the word.</summary>
+    private static long UnlockPriorityInheritance(nint address, PriorityFutex queue)
     {
         lock (queue)
         {
             int word = Volatile.Read(ref *(int*)address);
             if ((word & FUTEX_TID_MASK) != CurrentThreadId) return -EPERM;
+            // A waiter that timed out or was cancelled has left; the one woken sets FUTEX_WAITERS again if others remain.
             Volatile.Write(ref *(int*)address, 0);
             Monitor.Pulse(queue);
         }

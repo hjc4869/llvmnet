@@ -11,7 +11,8 @@ namespace LlvmNet.UnitTests;
 public sealed unsafe class HostFutexTests : IDisposable
 {
     private const long SysFutex = 202;
-    private const int Wait = 0, Wake = 1, CompareRequeue = 4, WaitBitset = 9, WakeBitset = 10, Private = 128;
+    private const int Wait = 0, Wake = 1, CompareRequeue = 4, LockPi = 6, UnlockPi = 7, WaitBitset = 9, WakeBitset = 10, Private = 128;
+    private const int FutexWaiters = unchecked((int)0x80000000), TidMask = 0x3fffffff;
     private const long EAGAIN = 11, ETIMEDOUT = 110;
     private readonly int* words = (int*)NativeMemory.AllocZeroed(2, sizeof(int));
 
@@ -91,5 +92,44 @@ public sealed unsafe class HostFutexTests : IDisposable
         Assert.Equal(0, Futex(words, Wake, int.MaxValue));
         Assert.Equal(2, Futex(words + 1, Wake, int.MaxValue));
         Join(threads);
+    }
+
+    /// <summary>
+    /// Review 1.69 (LC-34): with two threads waiting for a priority-inheritance futex, the one an unlock wakes takes the
+    /// word with FUTEX_WAITERS still set, so its own unlock enters the host again and wakes the other; musl releases a
+    /// word without FUTEX_WAITERS in user space, which used to strand the second waiter. The per-futex state is gone
+    /// once no thread uses it (review 2.6).
+    /// </summary>
+    [Fact]
+    public void PriorityInheritanceUnlockWakesEveryWaiterInTurn()
+    {
+        nint address = (nint)words;
+        Assert.Equal(0, Futex(words, LockPi, 0));
+        int owner = words[0];
+        long[] locked = [-1, -1];
+        int[] flagged = new int[2];
+        Thread[] threads = Enumerable.Range(0, 2).Select(index => new Thread(() =>
+        {
+            locked[index] = HostSyscalls.Syscall(SysFutex, address, LockPi | Private, 0, 0, 0, 0);
+            int word = Volatile.Read(ref *(int*)address);
+            flagged[index] = word & FutexWaiters;
+            // musl's unlock: a compare-and-swap to 0 unless FUTEX_WAITERS is set, else FUTEX_UNLOCK_PI.
+            if (Interlocked.CompareExchange(ref *(int*)address, 0, word & TidMask) != (word & TidMask))
+                HostSyscalls.Syscall(SysFutex, address, UnlockPi | Private, 0, 0, 0, 0);
+        })).ToArray();
+        foreach (Thread thread in threads) thread.Start();
+        var clock = Stopwatch.StartNew();
+        while (HostSyscalls.PriorityFutexWaiters(address) < 2)
+        {
+            Assert.True(clock.Elapsed < TimeSpan.FromSeconds(30), "waiters did not block");
+            Thread.Sleep(1);
+        }
+        Assert.Equal(owner | FutexWaiters, words[0]);
+        Assert.Equal(0, Futex(words, UnlockPi, 0));
+        foreach (Thread thread in threads) Assert.True(thread.Join(TimeSpan.FromSeconds(30)), "a waiter was not woken");
+        Assert.Equal([0, 0], locked);
+        Assert.Equal(1, flagged.Count(flag => flag != 0));
+        Assert.Equal(0, words[0]);
+        Assert.Equal(0, HostSyscalls.PriorityFutexesInUse);
     }
 }
