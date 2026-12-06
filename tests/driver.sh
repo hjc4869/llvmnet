@@ -83,6 +83,13 @@ grep -q "^llvmnet: note: option '-Wl,--enable-new-dtags' has no effect" "$output
 printf -- '-fcolor-diagnostics\n' >"$output/colors.rsp"
 "$root/bin/llvmnet" @"$output/colors.rsp" -rdynamic "$root/tests/c/link-library.c" 2>"$output/colors.txt" || true
 grep -q $'^\e\[1mllvmnet: \e\[0;1;31merror: ' "$output/colors.txt"
+# Every argument after -- is an input, also one that starts with -, and the linker's other spellings of options without
+# effect are accepted (TC-26, review 4.15).
+mkdir -p "$output/dash"
+cp "$root/tests/c/link-library.c" "$output/dash/-library.c"
+(cd "$output/dash" && "$root/bin/llvmnet" -c -o library.o -- -library.c)
+test -f "$output/dash/library.o"
+"$root/bin/llvmnet" -Wl,-zrelro,-z,now,--rpath=/opt/lib,--soname=libx.so.1,-hlibx.so.1 -fsyntax-only "$root/tests/c/link-library.c"
 # An @ argument that names no file stays as it is, as for Clang and GCC (TC-26, review 4.13).
 rm -f "$output/@out.o"
 "$root/bin/llvmnet" -c "$root/tests/c/link-library.c" -o "$output/@out.o"

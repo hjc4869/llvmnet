@@ -204,6 +204,46 @@ public sealed class DriverTests
         Assert.Contains("| `-Wl,--whole-archive` |", DriverOptions.Reference());
     }
 
+    /// <summary>Every argument after -- is an input, as in Clang; one that starts with - reaches the frontend as a path
+    /// (review 4.15, TC-26).</summary>
+    [Fact]
+    public void ArgumentsAfterDoubleDashAreInputs()
+    {
+        var invocation = new Invocation(DriverOptions.Parse(["-c", "--", "-file.c", "-", "-o", "x.c"]), "clang");
+        Assert.Equal(["./-file.c", "-", "./-o", "x.c"], invocation.Inputs.Select(input => input.Path));
+        Assert.Null(invocation.Output);
+    }
+
+    /// <summary>The linker's other spellings of the options llvmnet ignores are ignored too: -z and -h joined to their value,
+    /// and --rpath, --rpath-link and --soname with two dashes (review 4.15, TC-26).</summary>
+    [Theory]
+    [InlineData("-zrelro")]
+    [InlineData("-z", "now")]
+    [InlineData("-hlibx.so.1")]
+    [InlineData("-h", "libx.so.1")]
+    [InlineData("--rpath=/opt/lib")]
+    [InlineData("--rpath", "/opt/lib")]
+    [InlineData("--rpath-link=/opt/lib")]
+    [InlineData("--rpath-link", "/opt/lib")]
+    [InlineData("--soname=libx.so.1")]
+    [InlineData("--soname", "libx.so.1")]
+    public void LinkerAliasesAreIgnored(params string[] arguments)
+    {
+        ParsedArgument parsed = Assert.Single(DriverOptions.ParseLinker(arguments));
+        Assert.Equal(Handling.Ignored, parsed.Spec!.Portable);
+        if (arguments.Length == 2) Assert.Equal(arguments[1], parsed.Value);
+        _ = new Invocation(DriverOptions.Parse(["-Wl," + string.Join(',', arguments), "input.o"]), "clang");
+    }
+
+    /// <summary>A -l library keeps its place among the inputs, with the --whole-archive state where it is named (review
+    /// 4.15, TC-26).</summary>
+    [Fact]
+    public void LibrariesKeepTheirPlaceAmongInputs()
+    {
+        var invocation = new Invocation(DriverOptions.Parse(["-L.", "-Wl,--whole-archive", "-lfoo", "-Wl,--no-whole-archive", "a.o", "-lbar", "b.o"]), "clang");
+        Assert.Equal([("foo", true, 0), ("bar", false, 1)], invocation.Libraries);
+    }
+
     [Fact]
     public void FrontendSeparateValueOptionsAreKnown()
     {

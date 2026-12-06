@@ -287,10 +287,14 @@ internal static class DriverOptions
         new("--whole-archive", OptionKind.Flag, Linker, "Link every member of the archives that follow, until --no-whole-archive", H),
         new("--no-whole-archive", OptionKind.Flag, Hidden, "", H),
         new("--version", OptionKind.Flag, Linker, "Print the linker interface version and exit", H),
-        new("-rpath", OptionKind.Separate, Linker, "", I, "there is no native loader path to record (also -rpath=, -rpath-link, --enable-new-dtags, --disable-new-dtags)", "<dir>"),
+        new("-rpath", OptionKind.Separate, Linker, "", I, "there is no native loader path to record (also -rpath=, --rpath, --rpath=, -rpath-link, -rpath-link=, --rpath-link, --rpath-link=, --enable-new-dtags, --disable-new-dtags)", "<dir>"),
         new("-rpath=", OptionKind.Joined, Hidden, "", I, "there is no native loader path to record", "<dir>"),
+        new("--rpath", OptionKind.Separate, Hidden, "", I, "there is no native loader path to record", "<dir>"),
+        new("--rpath=", OptionKind.Joined, Hidden, "", I, "there is no native loader path to record", "<dir>"),
         new("-rpath-link", OptionKind.Separate, Hidden, "", I, "there is no native loader path to record", "<dir>"),
         new("-rpath-link=", OptionKind.Joined, Hidden, "", I, "there is no native loader path to record", "<dir>"),
+        new("--rpath-link", OptionKind.Separate, Hidden, "", I, "there is no native loader path to record", "<dir>"),
+        new("--rpath-link=", OptionKind.Joined, Hidden, "", I, "there is no native loader path to record", "<dir>"),
         new("--enable-new-dtags", OptionKind.Flag, Hidden, "", I, "there is no native loader path to record"),
         new("--disable-new-dtags", OptionKind.Flag, Hidden, "", I, "there is no native loader path to record"),
         new("--as-needed", OptionKind.Flag, Linker, "", I, "archive members are linked only when they resolve a symbol, and there are no shared-object dependencies (also --no-as-needed, -Bstatic, -Bdynamic, -Bsymbolic, -Bsymbolic-functions)"),
@@ -304,13 +308,15 @@ internal static class DriverOptions
         new("--icf=", OptionKind.Joined, Hidden, "", I, "there are no sections to fold", "<mode>"),
         new("-O", OptionKind.Joined, Hidden, "", I, "there are no native sections to optimize", "<n>"),
         new("--sort-common", OptionKind.Flag, Hidden, "", I, "there are no native sections"),
-        new("-z", OptionKind.Separate, Linker, "", I, "ELF dynamic-section keywords have no CIL equivalent", "<keyword>"),
+        new("-z", OptionKind.JoinedOrSeparate, Linker, "", I, "ELF dynamic-section keywords have no CIL equivalent", "<keyword>"),
         new("--build-id", OptionKind.Flag, Linker, "", I, "there is no ELF note section; the assembly's MVID is derived from its contents (also --build-id=, --hash-style=)"),
         new("--build-id=", OptionKind.Joined, Hidden, "", I, "there is no ELF note section", "<style>"),
         new("--hash-style=", OptionKind.Joined, Hidden, "", I, "there is no ELF symbol hash table", "<style>"),
-        new("-soname", OptionKind.Separate, Linker, "", I, "a CIL library is named by its assembly name (also -soname=, -h)", "<name>"),
+        new("-soname", OptionKind.Separate, Linker, "", I, "a CIL library is named by its assembly name (also -soname=, --soname, --soname=, -h)", "<name>"),
         new("-soname=", OptionKind.Joined, Hidden, "", I, "a CIL library is named by its assembly name", "<name>"),
-        new("-h", OptionKind.Separate, Hidden, "", I, "a CIL library is named by its assembly name", "<name>"),
+        new("--soname", OptionKind.Separate, Hidden, "", I, "a CIL library is named by its assembly name", "<name>"),
+        new("--soname=", OptionKind.Joined, Hidden, "", I, "a CIL library is named by its assembly name", "<name>"),
+        new("-h", OptionKind.JoinedOrSeparate, Hidden, "", I, "a CIL library is named by its assembly name", "<name>"),
         new("-s", OptionKind.Flag, Linker, "", I, "there is no native symbol table to strip (also --strip-all, -S, --strip-debug)"),
         new("--strip-all", OptionKind.Flag, Hidden, "", I, "there is no native symbol table to strip"),
         new("-S", OptionKind.Flag, Hidden, "", I, "there is no native symbol table to strip"),
@@ -375,6 +381,13 @@ internal static class DriverOptions
         for (int index = 0; index < arguments.Count; index++)
         {
             string argument = arguments[index];
+            if (argument == "--")
+            {
+                // Every argument after -- is an input, as in Clang; one that starts with - reaches the frontend as ./-name.
+                foreach (string input in arguments.Skip(index + 1))
+                    result.Add(new ParsedArgument(null, input.StartsWith('-') && input != "-" ? "./" + input : input, null));
+                break;
+            }
             if (!argument.StartsWith('-') || argument == "-") { result.Add(new ParsedArgument(null, argument, null)); continue; }
             (OptionSpec spec, string? value, bool takesNext) = Match(argument, exact, prefixes);
             if (takesNext)

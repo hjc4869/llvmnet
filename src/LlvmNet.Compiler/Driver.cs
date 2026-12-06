@@ -71,8 +71,9 @@ internal sealed class Invocation
     internal List<string> Frontend { get; } = [];
     internal List<LinkInput> Inputs { get; } = [];
     internal List<string> SearchPaths { get; } = [];
-    /// <summary>-l libraries with the whole-archive state in effect where each was named.</summary>
-    internal List<(string Name, bool WholeArchive)> Libraries { get; } = [];
+    /// <summary>-l libraries with the whole-archive state in effect where each was named, and the number of inputs before
+    /// each: a library links where it is on the command line, among the inputs.</summary>
+    internal List<(string Name, bool WholeArchive, int Position)> Libraries { get; } = [];
     internal string? Output { get; private set; }
     internal string? KeepIr { get; private set; }
     internal bool CompileOnly { get; private set; }
@@ -179,7 +180,7 @@ internal sealed class Invocation
                 case "-l":
                     wholeArchive = ApplyLinker(linker, wholeArchive);
                     linker.Clear();
-                    Libraries.Add((value, wholeArchive));
+                    Libraries.Add((value, wholeArchive, Inputs.Count));
                     break;
                 case "-nostdlib": StartFiles = false; DefaultLibraries = false; break;
                 case "-nostartfiles": StartFiles = false; break;
@@ -490,8 +491,11 @@ internal static class Driver
             List<string> nativeInputs = [];
             Dictionary<string, string> assemblySources = [];
             string members = Path.Combine(temporary, "native-members");
+            // Where the bitcode of each input starts: the -l libraries named before an input link before it (review 4.15).
+            List<int> positions = [];
             foreach (LinkInput input in inputs)
             {
+                positions.Add(bitcode.Count);
                 string extension = Path.GetExtension(input.Path);
                 if (input.Language is "assembler" or "assembler-with-cpp" || input.Language is null && extension is ".s" or ".S" or ".sx" or ".asm")
                 {
@@ -588,7 +592,12 @@ internal static class Driver
             if (invocation.CompileOnly || invocation.DryRun)
                 return 0;
             List<ExtensionPackage> extensions = [.. invocation.ExtensionNames.Select(Extensions.Find)];
-            foreach ((string library, bool wholeArchive) in invocation.Libraries)
+            // The libraries link in their places among the inputs, as for a native linker: the order decides which of two
+            // weak definitions --whole-archive links and the order of constructors (review 4.15, TC-26). The linker
+            // extracts archive members after every object, wherever the archive is.
+            positions.Add(bitcode.Count);
+            int placed = 0;
+            foreach ((string library, bool wholeArchive, int position) in invocation.Libraries)
             {
                 // Parts of the C library in both modes; in portable mode the sysroot also supplies the C++ and Fortran runtimes.
                 if (CLibraryNames.Contains(library) || options.Runtime == "portable" && PortableRuntimeNames.Contains(library))
@@ -602,7 +611,7 @@ internal static class Driver
                 }
                 if (archive is null)
                     throw new FileNotFoundException($"Cannot find LLVM bitcode archive {(library.StartsWith(':') ? library[1..] : $"lib{library}.a or lib{library}.so")} in the -L directories ({string.Join(", ", invocation.SearchPaths.DefaultIfEmpty("none given"))}), and no native extension answers -l{library}. Native libraries need --runtime=system with --system-library, or a native extension (llvmnet --list-extensions).");
-                bitcode.Add((archive, wholeArchive));
+                bitcode.Insert(positions[position] + placed++, (archive, wholeArchive));
             }
             // A native extension is a managed reference registered at start in portable mode, and its Linux libraries in
             // system mode, where generated bridges call them directly.
