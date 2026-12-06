@@ -50,7 +50,11 @@ internal sealed class CilCompiler(CompilerOptions options)
 
     /// <summary>CIL-level signature text used by --check-indirect-calls; calli compatibility is decided at this level.</summary>
     internal static string CilSignature(Type returnType, IEnumerable<Type> parameters) =>
-        $"{returnType.Name}({string.Join(",", parameters.Select(parameter => parameter.Name))})";
+        $"{CilName(returnType)}({string.Join(",", parameters.Select(CilName))})";
+
+    /// <summary>A type's name with its generic arguments, so that Vector128&lt;float&gt; and Vector128&lt;long&gt; differ (BE-49).</summary>
+    private static string CilName(Type type) => type.IsGenericType
+        ? $"{type.Name[..type.Name.IndexOf('`')]}<{string.Join(",", type.GetGenericArguments().Select(CilName))}>" : type.Name;
     private readonly Dictionary<nint, FieldBuilder> constants = [];
     private ILGenerator? constantInitializer;
     private readonly List<(MethodBuilder Method, int Offset, Type ReturnType, Type[] Parameters)> indirectCalls = [];
