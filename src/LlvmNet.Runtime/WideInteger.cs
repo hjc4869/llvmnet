@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 
@@ -5,16 +6,8 @@ namespace LlvmNet.Runtime;
 
 public static unsafe class WideInteger
 {
-    public static UInt128 ByteSwap(UInt128 value, int width)
-    {
-        UInt128 result = 0;
-        for (int offset = 0; offset < width; offset += 8)
-        {
-            result = (result << 8) | (value & 255);
-            value >>= 8;
-        }
-        return result;
-    }
+    /// <summary>llvm.bswap of a width that is a multiple of 16: the low width / 8 bytes in reverse order.</summary>
+    public static UInt128 ByteSwap(UInt128 value, int width) => BinaryPrimitives.ReverseEndianness(value) >> (128 - width);
 
     public static UInt128 FromBits(long low, long high) => new(unchecked((ulong)high), unchecked((ulong)low));
     public static UInt128 FromUnsigned(long value) => unchecked((ulong)value);
@@ -92,13 +85,8 @@ public static unsafe class WideInteger
         return Mask(result, width);
     }
 
-    private static UInt128 Reverse(UInt128 value, int width)
-    {
-        UInt128 result = 0;
-        for (int bit = 0; bit < width; bit++)
-            if ((value >> bit & 1) != 0) result |= UInt128.One << (width - 1 - bit);
-        return result;
-    }
+    private static UInt128 Reverse(UInt128 value, int width) =>
+        new UInt128((ulong)Numeric.ReverseBits((long)(ulong)value, 64), (ulong)Numeric.ReverseBits((long)High(value), 64)) >> (128 - width);
 
     private static UInt128 Funnel(UInt128 high, UInt128 low, UInt128 amount, int width, bool right)
     {
@@ -109,9 +97,10 @@ public static unsafe class WideInteger
 
     private static Int128 SaturatingSigned(Int128 left, Int128 right, bool subtract, Int128 minimum, Int128 maximum)
     {
-        // Operands are at most 128 bits wide; compute in a wider domain to detect overflow exactly.
-        var exact = subtract ? (System.Numerics.BigInteger)left - right : (System.Numerics.BigInteger)left + right;
-        return exact > maximum ? maximum : exact < minimum ? minimum : (Int128)exact;
+        // Operands are at most 128 bits wide: a sum that leaves Int128 goes the way of the left operand's sign.
+        Int128 result = subtract ? left - right : left + right;
+        if ((subtract ? (left ^ right) & (left ^ result) : ~(left ^ right) & (left ^ result)) < 0) return left < 0 ? minimum : maximum;
+        return result > maximum ? maximum : result < minimum ? minimum : result;
     }
 
     /// <summary>llvm.fptosi.sat / llvm.fptoui.sat to widths above 64 bits: NaN gives 0, out-of-range values clamp.</summary>
@@ -132,6 +121,11 @@ public static unsafe class WideInteger
         return whole >= (double)umax ? umax : (UInt128)whole;
     }
 
+    /// <summary>
+    /// An LLVM binary operator on 65- to 128-bit integers. A shift by the width or more is poison, not undefined
+    /// behavior: Clang speculates <c>n &lt; 128 ? x &lt;&lt; n : 0</c> into the shift and a select, so the shift runs with
+    /// the oversized count and must not trap. It gives 0 (shl, lshr) or the sign (ashr), as other poison values here do.
+    /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static UInt128 Binary(UInt128 left, UInt128 right, int opcode, int width)
     {
@@ -149,20 +143,14 @@ public static unsafe class WideInteger
             case 15: return Mask(unchecked((UInt128)((Int128)ExtendSign(left, width) / (Int128)ExtendSign(right, width))), width);
             case 17: return Mask(left % right, width);
             case 18: return Mask(unchecked((UInt128)((Int128)ExtendSign(left, width) % (Int128)ExtendSign(right, width))), width);
-            case 20: return Mask(left << ShiftAmount(right, width), width);
-            case 21: return Mask(left >> ShiftAmount(right, width), width);
-            case 22: return Mask(unchecked((UInt128)((Int128)ExtendSign(left, width) >> ShiftAmount(right, width))), width);
+            case 20: return right >= (uint)width ? UInt128.Zero : Mask(left << (int)(ulong)right, width);
+            case 21: return right >= (uint)width ? UInt128.Zero : Mask(left >> (int)(ulong)right, width);
+            case 22: return Mask(unchecked((UInt128)((Int128)ExtendSign(left, width) >> (right >= (uint)width ? width - 1 : (int)(ulong)right))), width);
             case 23: return Mask(new UInt128(High(left) & High(right), (ulong)left & (ulong)right), width);
             case 24: return Mask(new UInt128(High(left) | High(right), (ulong)left | (ulong)right), width);
             case 25: return Mask(new UInt128(High(left) ^ High(right), (ulong)left ^ (ulong)right), width);
             default: throw new NotSupportedException($"Wide integer opcode {opcode}");
         }
-    }
-
-    private static int ShiftAmount(UInt128 amount, int width)
-    {
-        if (amount >= (uint)width) throw new ArithmeticException("Undefined oversized LLVM integer shift.");
-        return (int)(ulong)amount;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -191,15 +179,43 @@ public static unsafe class WideInteger
 
     private static UInt128 SignBit => new(1UL << 63, 0);
 
+    /// <summary>
+    /// llvm.{s,u}{add,sub,mul}.with.overflow of a wide integer: the result's low <paramref name="width"/> bits at
+    /// <paramref name="destination"/> and whether the exact result leaves the type at <paramref name="flagOffset"/>.
+    /// The exact result is computed in 128 bits, with the carry or the high half of the product where it leaves them.
+    /// </summary>
     public static void Overflow(int operation, int signed, int width, UInt128 left, UInt128 right, nint destination, int flagOffset)
     {
-        BigInteger first = signed != 0 ? (BigInteger)unchecked((Int128)ExtendSign(left, width)) : (BigInteger)left;
-        BigInteger second = signed != 0 ? (BigInteger)unchecked((Int128)ExtendSign(right, width)) : (BigInteger)right;
-        BigInteger result = operation switch { 0 => first + second, 1 => first - second, 2 => first * second, _ => throw new ArgumentOutOfRangeException(nameof(operation)) };
-        BigInteger minimum = signed != 0 ? -(BigInteger.One << (width - 1)) : BigInteger.Zero;
-        BigInteger maximum = (BigInteger.One << (signed != 0 ? width - 1 : width)) - 1;
-        Write(destination, (UInt128)(result & ((BigInteger.One << width) - 1)), width);
-        *((byte*)destination + flagOffset) = result < minimum || result > maximum ? (byte)1 : (byte)0;
+        left = Mask(left, width);
+        right = Mask(right, width);
+        UInt128 result;
+        bool overflow;
+        if (signed != 0)
+        {
+            Int128 first = unchecked((Int128)ExtendSign(left, width)), second = unchecked((Int128)ExtendSign(right, width)), exact;
+            switch (operation)
+            {
+                case 0: exact = first + second; overflow = ((first ^ exact) & (second ^ exact)) < 0; break;
+                case 1: exact = first - second; overflow = ((first ^ second) & (first ^ exact)) < 0; break;
+                case 2: overflow = Int128.BigMul(first, second, out exact) != exact >> 127; break;
+                default: throw new ArgumentOutOfRangeException(nameof(operation));
+            }
+            result = unchecked((UInt128)exact);
+            overflow |= ExtendSign(Mask(result, width), width) != result;
+        }
+        else
+        {
+            switch (operation)
+            {
+                case 0: result = left + right; overflow = result < left; break;
+                case 1: result = left - right; overflow = left < right; break;
+                case 2: overflow = UInt128.BigMul(left, right, out result) != 0; break;
+                default: throw new ArgumentOutOfRangeException(nameof(operation));
+            }
+            overflow |= Mask(result, width) != result;
+        }
+        Write(destination, Mask(result, width), width);
+        *((byte*)destination + flagOffset) = overflow ? (byte)1 : (byte)0;
     }
     /// <summary>The integer in the first 1 to 8 bytes at an address, with two loads that overlap when the count is not a power of two.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

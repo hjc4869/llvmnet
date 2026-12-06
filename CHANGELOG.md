@@ -206,6 +206,17 @@ All notable user-visible changes are recorded here. The format follows [Keep a C
   - `--readytorun` failed when the restore found crossgen2 in a NuGet fallback folder.
   - A `linux-arm64` NativeAOT cross build with only `gcc` was blamed on a missing cross sysroot, although the SDK's `--target=` needs clang; a `CppCompilerAndLinker` that cannot be run gave .NET's process error.
   - A launcher written with `--write-launcher` for a payload on another Windows drive appended the payload's full path to its own directory.
+- Wide integers (`__int128`, `_BitInt(96)`) threw `ArithmeticException` for a shift by their width or more, which Clang's `-O2` code computes speculatively before a `select` discards it (`n < 128 ? x << n : 0`); such shifts now give 0, or the sign for `>>` of a signed value (CX-14).
+- System-mode C++: a function-local static whose initializer reached itself again on the same thread was initialized twice; it now ends in `std::terminate` with a message, as libc++abi does, and the guard is published with a release store. `throw;` outside a handler and a violated dynamic exception specification threw a .NET exception instead of calling the terminate handler (CX-14).
+- System-mode `catch` and `dynamic_cast`: a null derived pointer, `nullptr` as `std::nullptr_t`, and qualification conversions below the first level (`int **` as `const int *const *`) were not caught, and private or protected bases did not count toward ambiguity, so an ambiguous or inaccessible base was caught or cast to (CX-14).
+- System-mode `operator new` ignored `std::set_new_handler`, allocated one byte for a size above `PTRDIFF_MAX` (`new (std::align_val_t{64}) char[SIZE_MAX / 2 + 1]`), and threw `std::bad_alloc`, `std::length_error` and the other standard exceptions as objects that `catch (const std::exception &)` missed and whose `what()` crashed (CX-14).
+- `fmal` of a finite product that overflows and an infinite addend returned NaN instead of the infinity (CX-14).
+- A pthread in system mode that used a VLA, `setjmp` or `musttail` leaked its scoped-alloca memory when it ended, and threads that end without the runtime's cleanup (native threads in callbacks, thread-pool threads in exported functions) leaked it and their `thread_local` blocks; with an allocator that places blocks back to back (tcmalloc), leaving a VLA's scope could make the arena grow on every later allocation (CX-14).
+- System mode: a `pthread_key` destructor that deleted another key and created one in its place made the deleted key's destructor run on the new key's value (CX-14).
+- Portable `getauxval(AT_UID)`, `AT_EUID`, `AT_GID` and `AT_EGID` returned 0 (root) while `getuid()` returned 1000 (CX-14).
+- A launcher reached through a symbolic link to its directory (macOS's `/tmp`) reported the unresolved path as `/proc/self/exe`, a launcher whose payload path was longer than about 1,000 bytes did not start, and a Windows program started without a launcher saw `argv[0]` as `C:\...` instead of `/c/...` (CX-14).
+- `std::exception_ptr::__cxa_exception_type()` on an empty pointer threw in system mode, and an exception whose destructor threw leaked its memory (CX-14).
+- System mode looked up `pthread_sigmask` and `fegetround` with `dlsym` on every `sigsetjmp`, `siglongjmp` and `FLT_ROUNDS` (about 215 and 68 ns, now 66 and 14 ns), and `__builtin_mul_overflow` on `__int128` allocated `BigInteger`s (about 500 ns, now 40 ns) (CX-14).
 
 - System-mode `exit()` skipped `atexit` handlers and all destructors.
 - `long double` stores overwrote the 6 bytes after the value.

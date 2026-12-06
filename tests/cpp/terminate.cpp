@@ -37,6 +37,14 @@ struct Concrete : Abstract {
     void run() override {}
 };
 
+// A function-local static whose initializer re-enters it: libstdc++ throws recursive_init_error, libc++abi aborts and
+// system mode's guard calls std::terminate (review 1.56); none may initialize it twice.
+static int recursive_static(int depth)
+{
+    static int value = depth < 2 ? recursive_static(depth + 1) + 1 : 0;
+    return value;
+}
+
 int main(int count, char **arguments)
 {
     if (count != 2)
@@ -64,5 +72,10 @@ int main(int count, char **arguments)
         throw_error();
     if (std::strcmp(arguments[1], "pure") == 0)
         Concrete concrete;
+    if (std::strcmp(arguments[1], "recursive") == 0)
+        return recursive_static(0);
+    // throw; with no exception being handled (review 1.58).
+    if (std::strcmp(arguments[1], "rethrow") == 0)
+        throw;
     std::terminate();
 }

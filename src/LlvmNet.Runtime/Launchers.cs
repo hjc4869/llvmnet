@@ -26,11 +26,7 @@ public static class Launchers
         try
         {
             string launcher = Resolve(path);
-            Span<byte> head = stackalloc byte[1024];
-            int read;
-            using (FileStream stream = File.OpenRead(launcher))
-                read = stream.ReadAtLeast(head, head.Length, throwOnEndOfStream: false);
-            string text = Encoding.UTF8.GetString(head[..read]);
+            string text = Head(launcher);
             string[] lines = text.Split('\n', 3);
             if (lines.Length >= 2)
             {
@@ -52,11 +48,71 @@ public static class Launchers
         }
     }
 
-    /// <summary>The path with every symbolic link resolved, as the kernel resolves /proc/self/exe.</summary>
+    /// <summary>The most a launcher's first two lines are read: a payload's path can be as long as the host allows.</summary>
+    private const int HeadLimit = 64 << 10;
+
+    /// <summary>
+    /// The file's first two lines, read in blocks until the second line ends (so a long payload path is whole and no
+    /// UTF-8 sequence is cut), or what precedes the last line break within <see cref="HeadLimit"/>.
+    /// </summary>
+    private static string Head(string file)
+    {
+        byte[] buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(HeadLimit);
+        try
+        {
+            int read = 0, lines = 0, end = 0;
+            using (FileStream stream = File.OpenRead(file))
+                while (lines < 2 && read < HeadLimit)
+                {
+                    int count = stream.Read(buffer, read, Math.Min(4096, HeadLimit - read));
+                    if (count == 0) { end = read; break; }
+                    for (int index = read; index < read + count && lines < 2; index++)
+                        if (buffer[index] == (byte)'\n') { lines++; end = index + 1; }
+                    read += count;
+                }
+            return Encoding.UTF8.GetString(buffer, 0, end);
+        }
+        finally { System.Buffers.ArrayPool<byte>.Shared.Return(buffer); }
+    }
+
+    /// <summary>
+    /// The path with every symbolic link resolved, as the kernel resolves /proc/self/exe: those of the directories on
+    /// the way too (macOS's /tmp is a link to /private/tmp), each before a ".." that follows it. An IOException reports
+    /// a chain of more than 40 links, where the kernel reports ELOOP.
+    /// </summary>
     public static string Resolve(string path)
     {
-        string full = Path.GetFullPath(path);
-        return File.ResolveLinkTarget(full, returnFinalTarget: true)?.FullName ?? full;
+        string full = Path.IsPathFullyQualified(path) ? path : Path.Join(Environment.CurrentDirectory, path);
+        string current = Path.GetPathRoot(full)!;
+        var pending = new Stack<string>();
+        Push(full[current.Length..]);
+        for (int links = 0; pending.TryPop(out string? component);)
+        {
+            if (component is "" or ".") continue;
+            if (component == "..")
+            {
+                current = Path.GetDirectoryName(current) ?? current;
+                continue;
+            }
+            string next = Path.Join(current, component);
+            string? target = (Directory.Exists(next) ? new DirectoryInfo(next) : (FileSystemInfo)new FileInfo(next)).LinkTarget;
+            if (target is null)
+            {
+                current = next;
+                continue;
+            }
+            if (++links > 40) throw new IOException($"Too many levels of symbolic links: {path}");
+            string targetRoot = Path.GetPathRoot(target)!;
+            if (targetRoot.Length > 0) current = Path.GetPathRoot(Path.GetFullPath(targetRoot, current))!;
+            Push(target[targetRoot.Length..]);
+        }
+        return current;
+
+        void Push(string relative)
+        {
+            string[] components = relative.Split(OperatingSystem.IsWindows() ? ['\\', '/'] : ['/']);
+            for (int index = components.Length - 1; index >= 0; index--) pending.Push(components[index]);
+        }
     }
 
     /// <summary>

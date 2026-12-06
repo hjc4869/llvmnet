@@ -98,6 +98,20 @@ public sealed class Float80Tests
         Assert.Equal(-Math.ScaleB(1, -80), Float80.ToDouble(fused));
     }
 
+    [Fact]
+    public void FusedMultiplyAddOfAnOverflowingProductAndAnInfinityIsTheInfinity()
+    {
+        // Review 1.57: the exact product 2^32000 is finite, so the sum is the infinite addend, not +Inf + -Inf.
+        Float80 large = new(unchecked((long)0x8000000000000000), 0x3fff + 16000);
+        Float80 negativeInfinity = Value(double.NegativeInfinity), positiveInfinity = Value(double.PositiveInfinity);
+        Assert.Equal(double.NegativeInfinity, Float80.ToDouble(Float80.FusedMultiplyAdd(large, large, negativeInfinity)));
+        Assert.Equal(double.PositiveInfinity, Float80.ToDouble(Float80.FusedMultiplyAdd(large, Float80.Negate(large), positiveInfinity)));
+        Assert.Equal(double.NegativeInfinity, Float80.ToDouble(Float80Reference.FusedMultiplyAdd(large, large, negativeInfinity)));
+        Assert.True(double.IsNaN(Float80.ToDouble(Float80.FusedMultiplyAdd(Value(double.PositiveInfinity), large, negativeInfinity))));
+        Assert.True(double.IsNaN(Float80.ToDouble(Float80.FusedMultiplyAdd(Value(0), Value(double.PositiveInfinity), negativeInfinity))));
+        Assert.True(double.IsNaN(Float80.ToDouble(Float80.FusedMultiplyAdd(large, large, Value(double.NaN)))));
+    }
+
     /// <summary>
     /// Ordered comparisons agree with the exact values, significand times two to the scale, for zeros of both signs,
     /// denormals, unnormals (integer bit clear), normals across the exponent range and infinities.

@@ -2,16 +2,32 @@ using System.Runtime.InteropServices;
 
 namespace LlvmNet.Runtime;
 
+/// <summary>
+/// Storage of LLVM thread_local globals, allocated per thread on first use, and the thread's C++ thread_local destructors.
+/// <see cref="Release"/> frees a thread's blocks when it ends; a thread that ends without it leaves them to the finalizer
+/// of its <see cref="Blocks"/>, which the GC finds once the thread's statics are gone (as StackMemory's owner).
+/// </summary>
 public static unsafe class ThreadStorage
 {
-    [ThreadStatic] private static List<nint>? allocations;
+    private sealed class Blocks
+    {
+        internal readonly List<nint> Pointers = [];
+        ~Blocks() => FreeAll(Pointers);
+    }
+
+    [ThreadStatic] private static Blocks? allocations;
     [ThreadStatic] private static Stack<(nint Callback, nint Argument)>? destructors;
+    private static long liveBlocks;
+
+    /// <summary>The blocks allocated and not yet freed, in every thread (for tests).</summary>
+    internal static long LiveBlocks => Interlocked.Read(ref liveBlocks);
 
     public static nint Allocate(long size, int alignment)
     {
         nint pointer = Memory.Allocate(size, alignment);
-        try { (allocations ??= []).Add(pointer); }
+        try { (allocations ??= new Blocks()).Pointers.Add(pointer); }
         catch { NativeMemory.AlignedFree((void*)pointer); throw; }
+        Interlocked.Increment(ref liveBlocks);
         return pointer;
     }
 
@@ -35,8 +51,13 @@ public static unsafe class ThreadStorage
 
     public static void Release()
     {
-        if (allocations is null) return;
-        foreach (nint pointer in allocations) NativeMemory.AlignedFree((void*)pointer);
-        allocations.Clear();
+        if (allocations is not null) FreeAll(allocations.Pointers);
+    }
+
+    private static void FreeAll(List<nint> pointers)
+    {
+        foreach (nint pointer in pointers) NativeMemory.AlignedFree((void*)pointer);
+        Interlocked.Add(ref liveBlocks, -pointers.Count);
+        pointers.Clear();
     }
 }

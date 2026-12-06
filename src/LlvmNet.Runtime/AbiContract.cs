@@ -5,8 +5,7 @@ namespace LlvmNet.Runtime;
 public static class AbiContract
 {
     private static string? active;
-    public static bool Portable => active == "dotnet64-v2";
-    public static bool SystemCallbacks => active == "system-linux-x64-v1";
+    public static bool SystemCallbacks => Volatile.Read(ref active) == "system-linux-x64-v1";
 
     /// <summary>Called from every emitted image's type initializer before any translated code runs.</summary>
     public static void Require(string contract, string compilerVersion)

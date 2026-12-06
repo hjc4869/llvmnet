@@ -205,8 +205,10 @@ internal static class Float80Reference
 
     public static Float80 FusedMultiplyAdd(Float80 left, Float80 right, Float80 addend)
     {
-        if (IsInfinity(left) || IsNan(left) || IsInfinity(right) || IsNan(right) || IsInfinity(addend) || IsNan(addend))
+        if (IsInfinity(left) || IsNan(left) || IsInfinity(right) || IsNan(right) || IsNan(addend))
             return Add(Multiply(left, right), addend);
+        if (IsInfinity(addend))
+            return addend;
         int productScale = Scale(left) + Scale(right);
         int scale = Math.Min(productScale, Scale(addend));
         BigInteger sum = ((Signed(left) * Signed(right)) << (productScale - scale)) + (Signed(addend) << (Scale(addend) - scale));

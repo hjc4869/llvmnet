@@ -15,6 +15,23 @@ static int ready;
 static int go;
 static void initialize(void) { initialized++; }
 static void destroy(void *value) { if (value) atomic_fetch_add(&destructed, 1); }
+static pthread_key_t first, second, replacement;
+static int deleted_destroyed, replacement_destroyed;
+static void destroy_second(void *value) { (void)value; deleted_destroyed++; }
+static void destroy_replacement(void *value) { (void)value; replacement_destroyed++; }
+/* A key destructor that deletes a key whose destructor has not run yet and creates one in its place, which glibc gives
+   the deleted key's number: the new key's value goes to the new key's destructor. */
+static void destroy_first(void *value)
+{
+    pthread_key_delete(second);
+    if (pthread_key_create(&replacement, destroy_replacement) == 0) pthread_setspecific(replacement, value);
+}
+static void *replacing(void *value)
+{
+    pthread_setspecific(first, value);
+    pthread_setspecific(second, value);
+    return NULL;
+}
 static void *worker(void *value)
 {
     pthread_once(&once, initialize);
@@ -48,6 +65,10 @@ int main(void)
     if (pthread_cond_timedwait(&condition, &mutex, &past) != ETIMEDOUT) return 5;
     pthread_mutex_unlock(&mutex);
     if (pthread_mutex_destroy(&mutex) || pthread_cond_destroy(&condition) || pthread_key_delete(key)) return 6;
+    pthread_t thread;
+    if (pthread_key_create(&first, destroy_first) || pthread_key_create(&second, destroy_second)) return 7;
+    if (pthread_create(&thread, NULL, replacing, &first) || pthread_join(thread, NULL)) return 8;
+    printf("key destructors: deleted=%d replacement=%d\n", deleted_destroyed, replacement_destroyed);
     printf("threads: count=%d initialized=%d destructed=%d\n", counter, initialized, destructed);
     return 0;
 }

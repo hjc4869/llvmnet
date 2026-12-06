@@ -1,6 +1,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/auxv.h>
+#include <unistd.h>
 #include <stdarg.h>
 #include <stdint.h>
 
@@ -58,6 +60,9 @@ int main(int argc, char **argv)
     if (setenv("LLVMNET_RUNTIME_TEST_VALUE", "managed", 1)) return 11;
     if (strcmp(getenv("LLVMNET_RUNTIME_TEST_VALUE"), "managed")) return 12;
     if (unsetenv("LLVMNET_RUNTIME_TEST_VALUE") || getenv("LLVMNET_RUNTIME_TEST_VALUE") != NULL) return 13;
+    /* The auxiliary vector names the ids the process runs as (review 1.65). */
+    if (getauxval(AT_UID) != getuid() || getauxval(AT_EUID) != geteuid() || getauxval(AT_GID) != getgid() ||
+        getauxval(AT_EGID) != getegid() || getauxval(AT_SECURE) != 0) return 14;
     printf("runtime: %s, sum=%ld, mixed=%.2f\n", buffer, sum(3, 10L, 20L, 30L), mixed(1, 0.25, 0.5, 1));
     return 0;
 }

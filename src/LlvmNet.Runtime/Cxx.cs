@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
@@ -62,13 +63,83 @@ public static unsafe class Cxx
     public static int UncaughtExceptions() => uncaughtExceptions;
 
     public static bool HasGlobal(string name) => name.StartsWith("_ZTI", StringComparison.Ordinal) || name.StartsWith("_ZTVN10__cxxabiv1", StringComparison.Ordinal) || name is "__dso_handle" or "_ZSt7nothrow" or "_ZNSt3__17nothrowE";
-    public static nint Global(string name) => typeGlobals.GetOrAdd(name, CreateGlobal);
+    /// <summary>
+    /// The bridge's definition of a C++ runtime global (system mode): a type_info placeholder, a type_info vtable, the
+    /// nothrow tag, __dso_handle. Created under a lock, so two threads asking for a new one at once do not both allocate.
+    /// </summary>
+    public static nint Global(string name)
+    {
+        if (typeGlobals.TryGetValue(name, out nint address)) return address;
+        lock (typeGlobals)
+            return typeGlobals.TryGetValue(name, out address) ? address : typeGlobals[name] = CreateGlobal(name);
+    }
     private static nint CreateGlobal(string name)
     {
         nint address = Memory.Allocate(128, 8);
         if (name.StartsWith("_ZTI", StringComparison.Ordinal))
+        {
             *(nint*)(address + 8) = Marshal.StringToCoTaskMemUTF8(name[4..]);
+            if (StandardExceptions.Classes.TryGetValue(name[4..], out var standard))
+            {
+                *(nint*)address = Global(standard.Base is null ? "_ZTVN10__cxxabiv117__class_type_infoE" : "_ZTVN10__cxxabiv120__si_class_type_infoE") + 16;
+                if (standard.Base is not null) *(nint*)(address + 16) = Global("_ZTI" + standard.Base);
+            }
+        }
         return address;
+    }
+
+    /// <summary>
+    /// The standard exceptions the bridge throws in system mode, where no C++ runtime defines them unless the libstdc++
+    /// archive is linked: the placeholders of their type_info link their bases, so a handler of std::exception or
+    /// std::logic_error catches them, and an object has a vtable whose what() returns libstdc++'s text (the message,
+    /// for std::length_error) at offset 8.
+    /// </summary>
+    private static class StandardExceptions
+    {
+        internal static readonly Dictionary<string, (string? Base, string What)> Classes = new(StringComparer.Ordinal)
+        {
+            ["St9exception"] = (null, "std::exception"),
+            ["St9bad_alloc"] = ("St9exception", "std::bad_alloc"),
+            ["St20bad_array_new_length"] = ("St9bad_alloc", "std::bad_array_new_length"),
+            ["St8bad_cast"] = ("St9exception", "std::bad_cast"),
+            ["St10bad_typeid"] = ("St9exception", "std::bad_typeid"),
+            ["St11logic_error"] = ("St9exception", "std::logic_error"),
+            ["St12length_error"] = ("St11logic_error", "std::length_error"),
+        };
+        private static readonly Dictionary<string, (nint Vtable, nint What)> types = new(StringComparer.Ordinal);
+        private static readonly nint destructor = SystemAbi.RegisterCallback((nint)(delegate* unmanaged[Cdecl]<nint, void>)&NativeDestroy, (nint)(delegate* managed<nint, void>)&Destroy);
+        private static readonly nint what = SystemAbi.RegisterCallback((nint)(delegate* unmanaged[Cdecl]<nint, nint>)&NativeText, (nint)(delegate* managed<nint, nint>)&Text);
+
+        internal static void Throw(string type, nint message = 0)
+        {
+            (nint vtable, nint text) = Type(type);
+            nint value = AllocateException(2 * sizeof(nint));
+            *(nint*)value = vtable;
+            *(nint*)(value + sizeof(nint)) = message != 0 ? message : text;
+            Cxx.Throw(value, Global("_ZTI" + type), 0);
+        }
+
+        private static (nint Vtable, nint What) Type(string type)
+        {
+            lock (types)
+            {
+                if (types.TryGetValue(type, out var known)) return known;
+                // offset to top, type_info, the complete and deleting destructors, what().
+                nint slots = Memory.AllocateGlobal(5 * sizeof(nint), 16);
+                ((nint*)slots)[1] = Global("_ZTI" + type);
+                ((nint*)slots)[2] = destructor;
+                ((nint*)slots)[3] = destructor;
+                ((nint*)slots)[4] = what;
+                return types[type] = (slots + 2 * sizeof(nint), Marshal.StringToCoTaskMemUTF8(Classes[type].What));
+            }
+        }
+
+        private static void Destroy(nint value) { }
+        private static nint Text(nint value) => *(nint*)(value + sizeof(nint));
+        [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+        private static void NativeDestroy(nint value) => Destroy(value);
+        [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+        private static nint NativeText(nint value) => Text(value);
     }
     public static string TypeName(nint typeInfo) => typeInfo == 0 ? "unknown" : CString.Text(*(nint*)(typeInfo + 8));
     public static int TypeId(nint typeInfo)
@@ -88,20 +159,31 @@ public static unsafe class Cxx
             return false;
         return TypeName(actual) == TypeName(requested);
     }
-    private static List<nint> Bases(nint actual, nint value, nint requested)
+    /// <summary>
+    /// The subobjects of type <paramref name="requested"/> in an object of type <paramref name="actual"/> at
+    /// <paramref name="value"/>, each with whether a path of public bases reaches it. Private and protected bases count
+    /// towards ambiguity, as [class.member.lookup] counts them. Without an object (<paramref name="hasObject"/> false, a
+    /// thrown null pointer) a virtual base's offset cannot be read, so a subobject is known by the virtual base it lies in
+    /// and its offset there, and its address is 0.
+    /// </summary>
+    private static List<(nint Address, bool Public)> Bases(nint actual, nint value, nint requested, bool hasObject = true)
     {
-        HashSet<(nint Type, nint Object)> visited = [];
-        HashSet<nint> found = [];
-        Visit(actual, value);
-        return found.ToList();
+        Dictionary<(nint Type, nint Root, nint Offset), bool> visited = [];
+        Dictionary<(nint Root, nint Offset), (nint Address, bool Public)> found = [];
+        Visit(actual, value, 0, 0, true);
+        return [.. found.Values];
 
-        void Visit(nint type, nint instance)
+        void Visit(nint type, nint instance, nint root, nint offset, bool reachable)
         {
-            if (type == 0 || !visited.Add((type, instance))) return;
-            if (SameType(type, requested)) found.Add(instance);
+            if (type == 0) return;
+            (nint Root, nint Offset) key = hasObject ? (0, instance) : (root, offset);
+            if (visited.TryGetValue((type, key.Root, key.Offset), out bool wasPublic) && (wasPublic || !reachable)) return;
+            visited[(type, key.Root, key.Offset)] = reachable;
+            if (SameType(type, requested))
+                found[key] = (hasObject ? instance : 0, reachable || found.TryGetValue(key, out var earlier) && earlier.Public);
             nint vtable = *(nint*)type;
             if (vtable == Global("_ZTVN10__cxxabiv120__si_class_type_infoE") + 16)
-                Visit(*(nint*)(type + 16), instance);
+                Visit(*(nint*)(type + 16), instance, root, offset, reachable);
             else if (vtable == Global("_ZTVN10__cxxabiv121__vmi_class_type_infoE") + 16)
             {
                 int count = *(int*)(type + 20);
@@ -109,15 +191,25 @@ public static unsafe class Cxx
                 for (int index = 0; index < count; index++)
                 {
                     nint entry = type + 24 + index * 16;
+                    nint baseType = *(nint*)entry;
                     long flags = *(long*)(entry + 8);
-                    if ((flags & 2) == 0) continue;
-                    long offset = flags >> 8;
-                    if ((flags & 1) != 0)
-                        offset = *(long*)(*(nint*)instance + (nint)offset);
-                    Visit(*(nint*)entry, instance + (nint)offset);
+                    bool publicBase = reachable && (flags & 2) != 0;
+                    long baseOffset = flags >> 8;
+                    if ((flags & 1) == 0)
+                        Visit(baseType, instance + (nint)baseOffset, root, offset + (nint)baseOffset, publicBase);
+                    else
+                        Visit(baseType, hasObject ? instance + (nint)(*(long*)(*(nint*)instance + (nint)baseOffset)) : 0, baseType, 0, publicBase);
                 }
             }
         }
+    }
+
+    /// <summary>The unique subobject of type <paramref name="requested"/>, when it is unambiguous and public.</summary>
+    private static bool UniquePublicBase(List<(nint Address, bool Public)> matches, out nint address)
+    {
+        bool unique = matches.Count == 1 && matches[0].Public;
+        address = unique ? matches[0].Address : 0;
+        return unique;
     }
     /// <summary>libc++abi's __llvmnet_cxx_can_catch, registered by portable images; system mode walks the RTTI with Bases.</summary>
     private static nint catchMatcher;
@@ -134,16 +226,21 @@ public static unsafe class Cxx
             return caught;
         }
         string thrownName = TypeName(exception.TypeInfo), caughtName = TypeName(clause);
+        if (thrownName is "Dn" && caughtName.StartsWith('P'))
+        {
+            // std::nullptr_t converts to every pointer type; the handler receives a null pointer.
+            adjusted = 0;
+            return true;
+        }
         if (thrownName.StartsWith('P') && caughtName.StartsWith('P'))
             return CanCatchPointer(exception, clause, thrownName, caughtName, out adjusted);
-        List<nint> matches = Bases(exception.TypeInfo, exception.Object, clause);
-        adjusted = matches.Count == 1 ? matches[0] : 0;
-        return matches.Count == 1;
+        return UniquePublicBase(Bases(exception.TypeInfo, exception.Object, clause), out adjusted);
     }
 
     /// <summary>System mode's pointer handlers, decided from the mangled names because the bridge's placeholders for
-    /// fundamental pointer types carry nothing else: the handler receives the pointer value, may add but not drop const and
-    /// volatile, and accepts the same pointee, <c>void</c>, or a public base of a class pointee.</summary>
+    /// fundamental pointer types carry nothing else. The handler receives the pointer value and accepts the same pointee,
+    /// <c>void</c> for an object pointee, a pointee with const and volatile added as a qualification conversion allows
+    /// ([conv.qual], at every level), or an unambiguous public base of a class pointee, also for a null pointer.</summary>
     private static bool CanCatchPointer(CxxException exception, nint clause, string thrownName, string caughtName, out nint adjusted)
     {
         nint value = *(nint*)exception.Object;
@@ -151,12 +248,24 @@ public static unsafe class Cxx
         (string caughtPointee, string caughtQualifiers) = Pointee(caughtName);
         adjusted = value;
         if (thrownQualifiers.Any(qualifier => !caughtQualifiers.Contains(qualifier))) return false;
-        if (thrownPointee == caughtPointee || caughtPointee == "v" && !thrownPointee.StartsWith('F')) return true;
+        if (thrownPointee == caughtPointee) return true;
+        if (caughtPointee == "v") return !IsFunction(thrownPointee);
+        if (caughtPointee.StartsWith('P')) return caughtQualifiers.Contains('K') && CanCatchNested(thrownPointee, caughtPointee);
         nint pointerType = Global("_ZTVN10__cxxabiv119__pointer_type_infoE") + 16;
-        if (value == 0 || *(nint*)exception.TypeInfo != pointerType || *(nint*)clause != pointerType) return false;
-        List<nint> matches = Bases(*(nint*)(exception.TypeInfo + 24), value, *(nint*)(clause + 24));
-        adjusted = matches.Count == 1 ? matches[0] : 0;
-        return matches.Count == 1;
+        if (*(nint*)exception.TypeInfo != pointerType || *(nint*)clause != pointerType) return false;
+        return UniquePublicBase(Bases(*(nint*)(exception.TypeInfo + 24), value, *(nint*)(clause + 24), hasObject: value != 0), out adjusted);
+
+        // A pointer nested in the handler's pointee: qualifiers may be added at a level only when every level above it,
+        // which the caller checked, is const.
+        static bool CanCatchNested(string thrown, string caught)
+        {
+            if (!thrown.StartsWith('P')) return false;
+            (string thrownPointee, string thrownQualifiers) = Pointee(thrown);
+            (string caughtPointee, string caughtQualifiers) = Pointee(caught);
+            if (thrownQualifiers.Any(qualifier => !caughtQualifiers.Contains(qualifier))) return false;
+            if (thrownPointee == caughtPointee) return true;
+            return caughtQualifiers.Contains('K') && caughtPointee.StartsWith('P') && CanCatchNested(thrownPointee, caughtPointee);
+        }
 
         static (string Pointee, string Qualifiers) Pointee(string name)
         {
@@ -164,6 +273,9 @@ public static unsafe class Cxx
             while (start < name.Length && name[start] is 'r' or 'V' or 'K') start++;
             return (name[start..], name[1..start]);
         }
+
+        static bool IsFunction(string type) => type.StartsWith('F') || type.StartsWith("Do", StringComparison.Ordinal) ||
+            type.StartsWith("DO", StringComparison.Ordinal) || type.StartsWith("Dw", StringComparison.Ordinal);
     }
 
     public static int Selector(CxxException exception, nint[] clauses)
@@ -199,31 +311,62 @@ public static unsafe class Cxx
         nint vtable = *(nint*)value;
         nint complete = value + (nint)(*(long*)(vtable - 16));
         nint actualType = *(nint*)(vtable - 8);
-        List<nint> candidates = Bases(actualType, complete, destinationType);
-        List<nint> downcasts = candidates.Where(candidate => Bases(destinationType, candidate, sourceType).Contains(value)).ToList();
+        // [expr.dynamic.cast]: the one destination object of which the source is a public base subobject; otherwise,
+        // when the source is a public base subobject of the complete object, the destination's unambiguous public
+        // subobject of it. A base reached only through a private or protected base is not public.
+        List<(nint Address, bool Public)> candidates = Bases(actualType, complete, destinationType);
+        List<nint> downcasts = candidates.Where(candidate => Bases(destinationType, candidate.Address, sourceType)
+            .Any(source => source.Address == value && source.Public)).Select(candidate => candidate.Address).ToList();
         if (downcasts.Count == 1) return downcasts[0];
-        if (downcasts.Count == 0 && candidates.Count == 1 && Bases(actualType, complete, sourceType).Contains(value)) return candidates[0];
+        if (downcasts.Count == 0 && UniquePublicBase(candidates, out nint crossCast) &&
+            Bases(actualType, complete, sourceType).Any(source => source.Address == value && source.Public))
+            return crossCast;
         return 0;
     }
 
+    /// <summary>
+    /// System mode's operator new (libc++abi's in portable mode), as libstdc++'s: while the allocation fails, call the
+    /// new_handler, and throw std::bad_alloc when there is none. A size_t above LONG_MAX arrives negative and fails.
+    /// </summary>
     [CExport("_Znwm"), CExport("_Znam")]
     public static nint New(long size)
     {
-        nint pointer = CString.Malloc(size);
-        if (pointer == 0)
-            throw new CxxException(AllocateException(8), Global("_ZTISt9bad_alloc"), 0);
+        nint pointer;
+        while ((pointer = CString.Malloc(size)) == 0) CallNewHandler();
         return pointer;
     }
     [CExport("_ZdlPv"), CExport("_ZdaPv")]
     public static void Delete(nint pointer) => CString.Free(pointer);
+    /// <summary>The nothrow forms call the throwing one and return null for any exception, as libstdc++'s do.</summary>
     [CExport("_ZnwmRKSt9nothrow_t"), CExport("_ZnamRKSt9nothrow_t")]
-    public static nint NothrowNew(long size, nint tag) => CString.Malloc(size);
+    public static nint NothrowNew(long size, nint tag)
+    {
+        try { return New(size); }
+        catch (CxxException exception)
+        {
+            BeginCatch(exception.Handle);
+            EndCatch();
+            return 0;
+        }
+    }
     [CExport("_ZdlPvRKSt9nothrow_t"), CExport("_ZdaPvRKSt9nothrow_t")]
     public static void NothrowDelete(nint pointer, nint tag) => Delete(pointer);
     [CExport("_ZdlPvm"), CExport("_ZdaPvm")]
     public static void SizedDelete(nint pointer, long size) => Delete(pointer);
     [CExport("_ZnwmSt11align_val_t"), CExport("_ZnamSt11align_val_t")]
-    public static nint AlignedNew(long size, long alignment) => Memory.Allocate(size, checked((int)alignment));
+    public static nint AlignedNew(long size, long alignment)
+    {
+        if (alignment <= 0 || alignment > int.MaxValue || (alignment & (alignment - 1)) != 0) BadAlloc();
+        nint pointer;
+        while ((pointer = Memory.TryAllocate(size, (int)alignment)) == 0) CallNewHandler();
+        return pointer;
+    }
+    private static void CallNewHandler()
+    {
+        nint handler = GetNewHandler();
+        if (handler == 0) BadAlloc();
+        InvokeCallback(handler);
+    }
     [CExport("_ZdlPvSt11align_val_t"), CExport("_ZdaPvSt11align_val_t")]
     public static void AlignedDelete(nint pointer, long alignment) => NativeMemory.AlignedFree((void*)pointer);
     [CExport("_ZdlPvmSt11align_val_t"), CExport("_ZdaPvmSt11align_val_t")]
@@ -346,17 +489,28 @@ public static unsafe class Cxx
         if (handle == 0) throw new InvalidOperationException("Cannot rethrow an empty C++ exception_ptr.");
         throw new CxxException((CxxException)GCHandle.FromIntPtr(handle).Target!);
     }
+    /// <summary>The type of an exception_ptr's exception, or null for an empty one (which libstdc++ does not check).</summary>
     [CExport("_ZNKSt15__exception_ptr13exception_ptr20__cxa_exception_typeEv")]
-    public static nint ExceptionPointerType(nint pointer) => ((CxxException)GCHandle.FromIntPtr(*(nint*)pointer).Target!).TypeInfo;
+    public static nint ExceptionPointerType(nint pointer)
+    {
+        nint handle = *(nint*)pointer;
+        return handle == 0 ? 0 : ((CxxException)GCHandle.FromIntPtr(handle).Target!).TypeInfo;
+    }
 
     private static void ReleaseException(CxxException exception)
     {
         CxxException primary = exception.Primary;
         if (Interlocked.Decrement(ref primary.References) != 0) return;
         primaries.TryRemove(primary.Object, out _);
-        if (primary.Destructor != 0) InvokeDestructor(primary.Destructor, primary.Object);
-        FreeException(primary.Object);
-        GCHandle.FromIntPtr(primary.Handle).Free();
+        try
+        {
+            if (primary.Destructor != 0) InvokeDestructor(primary.Destructor, primary.Object);
+        }
+        finally
+        {
+            FreeException(primary.Object);
+            GCHandle.FromIntPtr(primary.Handle).Free();
+        }
     }
 
     [CExport("__cxa_begin_catch")]
@@ -382,7 +536,9 @@ public static unsafe class Cxx
     [CExport("__cxa_rethrow")]
     public static void Rethrow()
     {
-        CxxException exception = catches!.Peek();
+        // A throw; with no exception being handled calls std::terminate ([except.throw]).
+        CxxException? exception = null;
+        if (catches is null || !catches.TryPeek(out exception)) Terminate();
         uncaughtExceptions++;
         exception.Rethrown = true;
         throw exception;
@@ -393,8 +549,13 @@ public static unsafe class Cxx
         CxxException exception = (CxxException)GCHandle.FromIntPtr(handle).Target!;
         ExceptionDispatchInfo.Capture(exception).Throw();
     }
+    /// <summary>An exception that a dynamic exception specification does not allow: std::unexpected's default, std::terminate, with the exception current.</summary>
     [CExport("__cxa_call_unexpected")]
-    public static void Unexpected(nint handle) => throw new InvalidOperationException("C++ terminate: unexpected exception escaped a noexcept function.");
+    public static void Unexpected(nint handle)
+    {
+        BeginCatch(handle);
+        Terminate();
+    }
     [CExport("__clang_call_terminate")]
     public static void CallTerminate(nint handle)
     {
@@ -406,16 +567,10 @@ public static unsafe class Cxx
     [CExport("_ZSt13get_terminatev"), CExport("_ZNSt3__113get_terminateEv")]
     public static nint GetTerminate() => Volatile.Read(ref terminateHandler);
     [CExport("__cxa_pure_virtual"), CExport("_ZSt9terminatev"), CExport("_ZNSt3__19terminateEv")]
+    [DoesNotReturn]
     public static void Terminate()
     {
-        nint callback = GetTerminate();
-        try
-        {
-            nint managed = SystemAbi.ResolveCallback(callback);
-            if (managed != 0) ((delegate* managed<void>)managed)();
-            else if (AbiContract.SystemCallbacks) ((delegate* unmanaged[Cdecl]<void>)callback)();
-            else ((delegate* managed<void>)callback)();
-        }
+        try { InvokeCallback(GetTerminate()); }
         catch (Exception exception) { Environment.FailFast("C++ terminate handler threw an exception.", exception); }
         Environment.FailFast("C++ terminate handler returned.");
     }
@@ -423,18 +578,40 @@ public static unsafe class Cxx
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
     private static void NativeDefaultTerminate() => DefaultTerminate();
 
+    /// <summary>
+    /// System mode's guards of function-local statics (libc++abi provides them in portable mode). Clang tests the guard's
+    /// first byte with an acquire load before it calls here, so the release stores it with release semantics after the
+    /// initializer's stores. A thread initializing a static holds its gate; a gate leaves the table once its static is
+    /// initialized, because later calls see the byte and never need it. Initialization that re-enters its own static on
+    /// the same thread is undefined behavior ([stmt.dcl]); like libc++abi, the runtime reports it and terminates.
+    /// </summary>
     [CExport("__cxa_guard_acquire")]
     public static int GuardAcquire(nint guard)
     {
-        object gate = guards.GetOrAdd(guard, _ => new object());
+        if (Volatile.Read(ref *(byte*)guard) != 0) return 0;
+        object gate = guards.GetOrAdd(guard, static _ => new object());
+        if (Monitor.IsEntered(gate)) RecursiveInitialization();
         Monitor.Enter(gate);
-        if (*(byte*)guard != 0) { Monitor.Exit(gate); return 0; }
-        return 1;
+        if (Volatile.Read(ref *(byte*)guard) == 0) return 1;
+        Monitor.Exit(gate);
+        guards.TryRemove(KeyValuePair.Create(guard, gate));
+        return 0;
     }
     [CExport("__cxa_guard_release")]
-    public static void GuardRelease(nint guard) { *(byte*)guard = 1; Monitor.Exit(guards[guard]); }
+    public static void GuardRelease(nint guard)
+    {
+        object gate = guards[guard];
+        Volatile.Write(ref *(byte*)guard, 1);
+        guards.TryRemove(KeyValuePair.Create(guard, gate));
+        Monitor.Exit(gate);
+    }
     [CExport("__cxa_guard_abort")]
     public static void GuardAbort(nint guard) => Monitor.Exit(guards[guard]);
+    private static void RecursiveInitialization()
+    {
+        Console.Error.WriteLine("llvmnet: __cxa_guard_acquire detected recursive initialization: do you have a function-local static variable whose initialization depends on that function?");
+        Terminate();
+    }
     [CExport("__cxa_atexit")]
     public static int AtExit(nint callback, nint argument, nint module)
     {
@@ -444,6 +621,15 @@ public static unsafe class Cxx
     [CExport("__cxa_finalize")]
     public static void FinalizeModule(nint module) => ExitHandlers.Run(module);
 
+    /// <summary>Calls a <c>void (*)()</c> that translated code installed (a terminate or new handler).</summary>
+    private static void InvokeCallback(nint callback)
+    {
+        nint managed = SystemAbi.ResolveCallback(callback);
+        if (managed != 0) ((delegate* managed<void>)managed)();
+        else if (AbiContract.SystemCallbacks) ((delegate* unmanaged[Cdecl]<void>)callback)();
+        else ((delegate* managed<void>)callback)();
+    }
+
     private static void InvokeDestructor(nint callback, nint argument)
     {
         nint managed = SystemAbi.ResolveCallback(callback);
@@ -452,16 +638,17 @@ public static unsafe class Cxx
         else ((delegate* managed<nint, void>)callback)(argument);
     }
 
+    /// <summary>libstdc++'s helper, which its headers call with a string literal; what() returns it.</summary>
     [CExport("_ZSt20__throw_length_errorPKc")]
-    public static void LengthError(nint message) => Throw(New(16), Global("_ZTISt12length_error"), 0);
+    public static void LengthError(nint message) => StandardExceptions.Throw("St12length_error", message);
     [CExport("_ZSt17__throw_bad_allocv")]
-    public static void BadAlloc() => Throw(New(8), Global("_ZTISt9bad_alloc"), 0);
+    public static void BadAlloc() => StandardExceptions.Throw("St9bad_alloc");
     [CExport("_ZSt28__throw_bad_array_new_lengthv")]
-    public static void BadArrayLength() => Throw(New(8), Global("_ZTISt20bad_array_new_length"), 0);
+    public static void BadArrayLength() => StandardExceptions.Throw("St20bad_array_new_length");
     [CExport("_ZSt21__glibcxx_assert_failPKciS0_S0_")]
     public static void AssertFail(nint file, int line, nint function, nint assertion) => ProcessRuntime.AssertFail(assertion, file, line, function);
     [CExport("_ZSt16__throw_bad_castv"), CExport("__cxa_bad_cast")]
-    public static void BadCast() => Throw(New(8), Global("_ZTISt8bad_cast"), 0);
+    public static void BadCast() => StandardExceptions.Throw("St8bad_cast");
     [CExport("_ZSt17__throw_bad_typeidv"), CExport("__cxa_bad_typeid")]
-    public static void BadTypeid() => Throw(New(8), Global("_ZTISt10bad_typeid"), 0);
+    public static void BadTypeid() => StandardExceptions.Throw("St10bad_typeid");
 }

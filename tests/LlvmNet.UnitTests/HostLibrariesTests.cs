@@ -145,6 +145,15 @@ public sealed unsafe class HostLibrariesTests
         Assert.Equal(new nint[] { 0x10, 0x20, 0x30 }, targets);
     }
 
+    [Fact]
+    public void ANullFunctionHasNoThunkSlot()
+    {
+        // Review 2.9: a free slot holds 0, so a null function was handed a free slot, whose thunk calls nothing.
+        nint[] targets = new nint[2];
+        Assert.Throws<ArgumentOutOfRangeException>(() => NativeCallbacks.Slot(targets, 0, "unit", "UNITPROC"));
+        Assert.Equal(new nint[2], targets);
+    }
+
     private sealed class Reporting(string name, string? problem) : NativeExtension(name, $"lib{name}.so.1")
     {
         public override nint Resolve(string library, string symbol) => 0;

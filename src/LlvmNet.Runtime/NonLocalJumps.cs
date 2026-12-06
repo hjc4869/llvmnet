@@ -11,6 +11,7 @@ public sealed class NonLocalJumpException(long frame, int site, int value, nint 
 public static unsafe class NonLocalJumps
 {
     private static long nextFrame;
+    private static nint signalMask;
 
     public static long NewFrame() => Interlocked.Increment(ref nextFrame);
 
@@ -24,8 +25,8 @@ public static unsafe class NonLocalJumps
         if (*(int*)(buffer + 12) == 2) *(ulong*)(buffer + 24) = HostSyscalls.BlockedSignals;
         else if (*(int*)(buffer + 12) == 1)
         {
-            var signalMask = (delegate* unmanaged[Cdecl]<int, nint, nint, int>)SystemAbi.Symbol("libc.so.6", "pthread_sigmask");
-            if (signalMask(0, 0, buffer + 24) != 0)
+            var mask = (delegate* unmanaged[Cdecl]<int, nint, nint, int>)SystemAbi.Symbol(ref signalMask, "libc.so.6", "pthread_sigmask");
+            if (mask(0, 0, buffer + 24) != 0)
                 throw new InvalidOperationException("Cannot save the signal mask for sigsetjmp.");
         }
         return 0;
@@ -40,8 +41,8 @@ public static unsafe class NonLocalJumps
         if (*(int*)(buffer + 12) == 2) HostSyscalls.BlockedSignals = *(ulong*)(buffer + 24);
         else if (*(int*)(buffer + 12) == 1)
         {
-            var signalMask = (delegate* unmanaged[Cdecl]<int, nint, nint, int>)SystemAbi.Symbol("libc.so.6", "pthread_sigmask");
-            if (signalMask(2, buffer + 24, 0) != 0)
+            var mask = (delegate* unmanaged[Cdecl]<int, nint, nint, int>)SystemAbi.Symbol(ref signalMask, "libc.so.6", "pthread_sigmask");
+            if (mask(2, buffer + 24, 0) != 0)
                 throw new InvalidOperationException("Cannot restore the signal mask for siglongjmp.");
         }
         throw new NonLocalJumpException(frame, site, value == 0 ? 1 : value, stackPosition);

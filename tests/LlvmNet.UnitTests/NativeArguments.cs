@@ -1,6 +1,5 @@
 using System.Runtime.InteropServices;
 using System.Text;
-using LlvmNet.Runtime;
 
 namespace LlvmNet.UnitTests;
 
@@ -43,8 +42,19 @@ internal sealed unsafe class NativeArguments : IDisposable
             if (general < 6) *(long*)(registers + 8 * general++) = slot;
             else *(long*)(overflow + 8 * spilled++) = slot;
         }
-        list = Allocate(sizeof(VarArgs));
-        *(VarArgs*)list = new VarArgs { GeneralOffset = 0, FloatingOffset = 48, Overflow = overflow, Registers = registers };
+        list = Allocate(sizeof(VaList));
+        *(VaList*)list = new VaList { GeneralOffset = 0, FloatingOffset = 48, Overflow = overflow, Registers = registers };
+    }
+
+    /// <summary>The va_list itself: offsets into the register area of the next integer and vector argument, then the
+    /// next overflow argument and the register area.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VaList
+    {
+        public uint GeneralOffset;
+        public uint FloatingOffset;
+        public nint Overflow;
+        public nint Registers;
     }
 
     internal nint List => list;

@@ -20,10 +20,14 @@ public static unsafe class ProcessRuntime
     /// so a launcher (Toolchain.Launcher in the compiler) passes its own $0 in LLVMNET_ARGV0 and its path, with links
     /// resolved, in LLVMNET_EXE. Both leave the environment here: a native program's environment has no such variables, and
     /// a child process must not take them for its own. On Windows a launcher's name is a host path (a .cmd launcher passes
-    /// C:\...\name), which the program sees in its own form (/c/.../name), as it sees every other path.
+    /// C:\...\name), which the program sees in its own form (/c/.../name), as it sees every other path; so does the
+    /// image or executable a program started without a launcher (dotnet program.dll, a NativeAOT executable) gets.
     /// </summary>
-    public static string ProgramName { get; } = TakeVariable("LLVMNET_ARGV0") is string launcher ? HostPaths.ToProgram(launcher)
-        : Environment.GetCommandLineArgs().FirstOrDefault() ?? Environment.ProcessPath ?? "program";
+    public static string ProgramName { get; } = ProgramNameOf(TakeVariable("LLVMNET_ARGV0"),
+        Environment.GetCommandLineArgs().FirstOrDefault() ?? Environment.ProcessPath, OperatingSystem.IsWindows());
+
+    internal static string ProgramNameOf(string? launcher, string? started, bool windows) =>
+        HostPaths.ToProgram(launcher ?? started ?? "program", windows);
 
     /// <summary>
     /// The host path /proc/self/exe names: the launcher, else the process's executable (the dotnet host, or the NativeAOT
@@ -112,8 +116,8 @@ public static unsafe class ProcessRuntime
 
     /// <summary>
     /// Builds musl's Linux-style start vector: argv entries, NULL, environment entries, NULL, then an auxiliary
-    /// vector with AT_PAGESZ, AT_RANDOM, equal real/effective ids and the host's AT_HWCAP, which __init_libc and
-    /// getauxval read.
+    /// vector with AT_PAGESZ, AT_RANDOM, the real and effective user and group ids getuid() and getgid() report
+    /// (1000), AT_SECURE 0 and the host's AT_HWCAP, which __init_libc and getauxval read.
     /// </summary>
     public static int InitializeStartup(string[] arguments)
     {
@@ -132,7 +136,7 @@ public static unsafe class ProcessRuntime
         nint random = (nint)NativeMemory.Alloc(16);
         argumentAllocations.Add(random);
         HostRandom.Fill(new Span<byte>((void*)random, 16));
-        foreach ((nint key, nint value) in new (nint, nint)[] { (6, 4096), (25, random), (11, 0), (12, 0), (13, 0), (14, 0), (23, 0), (16, CpuFeatures.HardwareCapabilities()), (26, CpuFeatures.HardwareCapabilities2()) })
+        foreach ((nint key, nint value) in new (nint, nint)[] { (6, 4096), (25, random), (11, Linux.UserId), (12, Linux.UserId), (13, Linux.GroupId), (14, Linux.GroupId), (23, 0), (16, CpuFeatures.HardwareCapabilities()), (26, CpuFeatures.HardwareCapabilities2()) })
         {
             *slot++ = key;
             *slot++ = value;
@@ -177,6 +181,7 @@ public static unsafe class ProcessRuntime
         foreach (nint pointer in argumentAllocations)
             NativeMemory.Free((void*)pointer);
         ThreadStorage.Release();
+        StackMemory.ReleaseThread();
         argumentAllocations.Clear();
         Arguments = 0;
         EnvironmentVector = 0;
