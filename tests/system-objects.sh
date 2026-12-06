@@ -31,6 +31,21 @@ dotnet archive/archive.dll kernels | diff -u native.txt -
 if ldd aot/program | grep -q llvmnet-host; then printf 'FAIL: the NativeAOT executable loads the native library instead of linking it\n' >&2; exit 1; fi
 printf 'PASS: assembly, objects and archive members run in system mode under the JIT and NativeAOT\n'
 
+# Two archives whose native members have one name both reach the native library (review 1.9).
+mkdir -p twin/a twin/b
+printf '    .text\n    .globl twin_a\ntwin_a:\n    mov $1, %%eax\n    ret\n    .section .note.GNU-stack,"",@progbits\n' >twin/a/k.S
+printf '    .text\n    .globl twin_b\ntwin_b:\n    mov $2, %%eax\n    ret\n    .section .note.GNU-stack,"",@progbits\n' >twin/b/k.S
+"$llvmnet" --runtime=system -c twin/a/k.S -o twin/a/k.o
+"$llvmnet" --runtime=system -c twin/b/k.S -o twin/b/k.o
+llvm-ar-22 rcs twin/liba.a twin/a/k.o
+llvm-ar-22 rcs twin/libb.a twin/b/k.o
+printf 'int twin_a(void);\nint twin_b(void);\nint main(void) { return twin_a() * 10 + twin_b() == 12 ? 0 : 1; }\n' >twin.c
+"$llvmnet" --runtime=system twin.c twin/liba.a twin/libb.a -o twin/twin.dll
+dotnet twin/twin.dll
+"$llvmnet" --runtime=system twin.c twin/liba.a twin/libb.a --nativeaot -o twin-aot/twin >twin-aot.log 2>&1
+./twin-aot/twin
+printf 'PASS: native members of one name in two archives under the JIT and NativeAOT\n'
+
 if command -v nasm >/dev/null; then
     nasm_kernel="$root/tests/kernels/nasm"
     "$llvmnet" --runtime=system -O1 -DNK_SCALE=3 "$nasm_kernel/program.c" "$nasm_kernel/add.asm" -o nasm/nasm.dll

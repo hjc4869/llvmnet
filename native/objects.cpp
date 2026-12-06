@@ -52,8 +52,9 @@ std::string describe(llvm::MemoryBufferRef buffer, const std::string &file, std:
 
 // Native object files for system mode (SV-15): a project's assembled kernels, given as objects or as members of the
 // project's archives beside its bitcode. For an ELF, COFF or Mach-O object `path`, or each such member of an archive
-// (written into `directory` under a unique name, as one archive can hold two members of one name), the listing has the
-// file and its global symbols (describe). Bitcode members and other inputs list nothing.
+// (written into `directory` under a name no file there has, as one archive, or two archives of one link, can hold
+// members of one name: review 1.9), the listing has the file and its global symbols (describe). Bitcode members and
+// other inputs list nothing.
 extern "C" __attribute__((visibility("default"))) int llvmnet_native_objects(const char *path, const char *directory, char **listing, char **message)
 {
     auto buffer = llvm::MemoryBuffer::getFile(path);
@@ -82,8 +83,14 @@ extern "C" __attribute__((visibility("default"))) int llvmnet_native_objects(con
             if (!isNativeObject(llvm::identify_magic(data->getBuffer())))
                 continue;
             auto name = child.getName();
-            llvm::SmallString<256> file(directory);
-            llvm::sys::path::append(file, std::to_string(index++) + "-" + llvm::sys::path::filename(name ? *name : "member.o").str());
+            std::string base = name ? llvm::sys::path::filename(*name).str() : "member.o";
+            if (!name)
+                llvm::consumeError(name.takeError());
+            llvm::SmallString<256> file;
+            do {
+                file = directory;
+                llvm::sys::path::append(file, std::to_string(index++) + "-" + base);
+            } while (llvm::sys::fs::exists(file));
             std::error_code error;
             llvm::raw_fd_ostream stream(file, error, llvm::sys::fs::OF_None);
             if (error) {
@@ -92,6 +99,11 @@ extern "C" __attribute__((visibility("default"))) int llvmnet_native_objects(con
             }
             stream << data->getBuffer();
             stream.close();
+            if (stream.has_error()) {
+                problem = file.str().str() + ": " + stream.error().message();
+                stream.clear_error();
+                break;
+            }
             problem = describe(*data, file.str().str(), text);
             if (!problem.empty())
                 break;

@@ -123,9 +123,20 @@ static void wrapLargeMicrotasks(llvm::Module &module)
     }
 }
 
+// An archive member's name, or `fallback` when the archive does not hold a readable one (review 1.10).
+static std::string memberName(const llvm::object::Archive::Child &child, const std::string &fallback)
+{
+    auto name = child.getName();
+    if (name)
+        return name->str();
+    llvm::consumeError(name.takeError());
+    return fallback;
+}
+
 // A duplicate definition is reported by LLVM's linker through the context's diagnostic handler as "Linking globals
 // named 'x': symbol multiply defined!"; the driver's message names both files, so the file that first defined each
-// symbol is recorded as modules are linked.
+// symbol is recorded as modules are linked. A failure that names a symbol only the failing file defines, or no symbol, is
+// reported as LLVM's message, and each link starts without an earlier message (review 1.37).
 struct LinkDiagnostics {
     std::string last;
     std::vector<std::string> files;
@@ -146,7 +157,7 @@ struct LinkDiagnostics {
             if (size_t close = last.find('\'', open + 1); close != std::string::npos)
                 symbol = last.substr(open + 1, close - open - 1);
         auto first = definedIn.find(symbol);
-        if (!symbol.empty() && first != definedIn.end())
+        if (!symbol.empty() && first != definedIn.end() && first->second + 1 != files.size())
             return "duplicate definition of '" + symbol + "' in " + file + "; it is already defined in " + files[first->second];
         return "cannot link " + file + ": " + (last.empty() ? std::string("LLVM linker error") : last);
     }
@@ -210,6 +221,7 @@ extern "C" __attribute__((visibility("default"))) int llvmnet_link(const char *c
             return problem;
         llvm::UpgradeDebugInfo(*module);
         diagnostics.record(*module, file);
+        diagnostics.last.clear();
         if (linker.linkInModule(std::move(module)))
             return diagnostics.describe(file);
         return "";
@@ -233,31 +245,39 @@ extern "C" __attribute__((visibility("default"))) int llvmnet_link(const char *c
                 return fail(problem);
             continue;
         }
-        auto archive = llvm::object::Archive::create((*buffer)->getMemBufferRef());
-        if (!archive)
-            return fail(llvm::toString(archive.takeError()));
+        // The archive and its buffer are kept before any member is read: the lazily loaded members refer to them, and the
+        // members already read are destroyed after them when the link fails (review 1.8).
+        archiveBuffers.push_back(std::move(*buffer));
+        auto created = llvm::object::Archive::create(archiveBuffers.back()->getMemBufferRef());
+        if (!created)
+            return fail(llvm::toString(created.takeError()));
+        archives.push_back(std::move(*created));
+        llvm::object::Archive &archive = *archives.back();
         llvm::Error iteration = llvm::Error::success();
-        for (const auto &child : (*archive)->children(iteration)) {
+        // Leaving the loop early still checks the iteration's error, as LLVM requires.
+        auto failMember = [&](const std::string &text) {
+            llvm::consumeError(std::move(iteration));
+            return fail(text);
+        };
+        for (const auto &child : archive.children(iteration)) {
             auto data = child.getMemoryBufferRef();
             if (!data)
-                return fail(llvm::toString(data.takeError()));
+                return failMember(llvm::toString(data.takeError()));
             llvm::file_magic magic = llvm::identify_magic(data->getBuffer());
             if (magic == llvm::file_magic::elf_relocatable || magic == llvm::file_magic::coff_object || magic == llvm::file_magic::macho_object) {
                 if (wholeArchive[index] & 2)
                     continue;
-                auto name = child.getName();
-                return fail(path + "(" + (name ? name->str() : "?") + ") is a native object file, such as assembled code; llvmnet links " +
+                return failMember(path + "(" + memberName(child, "?") + ") is a native object file, such as assembled code; llvmnet links " +
                     "bitcode, and calls native code through a native kernel package (--native-kernels, docs/user/native-kernels.md)");
             }
             auto module = llvm::getLazyBitcodeModule(*data, context);
             if (!module)
-                return fail(path + ": archive members must be LLVM bitcode: " + llvm::toString(module.takeError()));
-            auto name = child.getName();
-            std::string memberFile = path + "(" + (name ? name->str() : (*module)->getModuleIdentifier()) + ")";
+                return failMember(path + ": archive members must be LLVM bitcode: " + llvm::toString(module.takeError()));
+            std::string memberFile = path + "(" + memberName(child, (*module)->getModuleIdentifier()) + ")";
             if (wholeArchive[index] & 1) {
                 // --whole-archive: every member is linked like an object, in archive order.
                 if (std::string problem = add(std::move(*module), memberFile, memberFile); !problem.empty())
-                    return fail(problem);
+                    return failMember(problem);
                 continue;
             }
             members.push_back(std::move(*module));
@@ -265,8 +285,6 @@ extern "C" __attribute__((visibility("default"))) int llvmnet_link(const char *c
         }
         if (iteration)
             return fail(llvm::toString(std::move(iteration)));
-        archiveBuffers.push_back(std::move(*buffer));
-        archives.push_back(std::move(*archive));
     }
     auto isEntry = [&](llvm::StringRef name) {
         return std::any_of(entry, entry + entryCount, [&](const char *candidate) { return name == candidate; });
