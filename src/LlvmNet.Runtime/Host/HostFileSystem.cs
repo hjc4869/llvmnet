@@ -164,6 +164,17 @@ public static unsafe partial class HostSyscalls
         return (info.Attributes & FileAttributes.ReadOnly) != 0 ? permissions & ~0x92u : permissions;
     }
 
+    /// <summary>The mode bits stat reports for an open file on Windows, as for its path; 0644 once it is gone.</summary>
+    private static uint WindowsPermissions(string path)
+    {
+        try
+        {
+            var info = new FileInfo(path);
+            return info.Exists ? PermissionsOf(info, directory: false) : 0x1a4u;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return 0x1a4u; }
+    }
+
     /// <summary>
     /// On Windows, which has no mode bits, whether a file counts as executable (stat's x bits, access's X_OK): what
     /// Windows runs by its extension (.exe, .com, .bat, .cmd) and a file without an extension that starts with "#!",
@@ -230,7 +241,7 @@ public static unsafe partial class HostSyscalls
                 // An open file may already be unlinked (tmpfile), so its metadata comes from the handle.
                 stat->Device = 1;
                 stat->Inode = InodeOf(file.Path);
-                stat->Mode = S_IFREG | (OperatingSystem.IsWindows() ? 0x1a4u : (uint)File.GetUnixFileMode(stream.SafeFileHandle) & 0xfff);
+                stat->Mode = S_IFREG | (OperatingSystem.IsWindows() ? WindowsPermissions(file.Path) : (uint)File.GetUnixFileMode(stream.SafeFileHandle) & 0xfff);
                 stat->Size = RandomAccess.GetLength(stream.SafeFileHandle);
                 stat->Blocks = (stat->Size + 511) / 512;
                 stat->Access = Timespec.From(File.GetLastAccessTimeUtc(stream.SafeFileHandle));
