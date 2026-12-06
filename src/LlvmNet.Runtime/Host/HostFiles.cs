@@ -548,18 +548,25 @@ public static unsafe partial class HostSyscalls
 
     private static long Open(int directory, nint pathPointer, int flags, int mode)
     {
-        string path = Resolve(directory, pathPointer);
+        bool create = (flags & O_CREAT) != 0, exclusive = (flags & O_EXCL) != 0, truncate = (flags & O_TRUNC) != 0;
+        string path = ResolveEntry(directory, pathPointer, out PathEnd end);
+        if (end != PathEnd.Name)
+        {
+            // O_CREAT makes a file, which a path ending in "/", "." or ".." cannot name; other opens need a directory there.
+            if (create) return -EISDIR;
+            path = DirectoryAt(path);
+        }
         bool closeOnExec = (flags & O_CLOEXEC) != 0;
         if (OpenDevice(path, flags) is OpenFile device) return Install(device, closeOnExec);
         if (HostPaths.IsExecutableLink(path) && (flags & O_NOFOLLOW) == 0 && ProcessRuntime.Executable is string executable) path = executable;
         if ((flags & O_TMPFILE) == O_TMPFILE) return -EOPNOTSUPP;
-        bool create = (flags & O_CREAT) != 0, exclusive = (flags & O_EXCL) != 0, truncate = (flags & O_TRUNC) != 0;
         int access = flags & O_ACCMODE;
-        FileSystemInfo? link = SymbolicLinkAt(path);
-        if (link is not null)
+        if (SymbolicLinkAt(path) is not null)
         {
             if (create && exclusive) return -EEXIST;
             if ((flags & O_NOFOLLOW) != 0 && (flags & O_PATH) == 0) return -ELOOP;
+            // Everything below looks at what the link leads to (a file it creates, ELOOP for a loop).
+            if ((flags & O_NOFOLLOW) == 0) path = FinalPath(path);
         }
         if (Directory.Exists(path))
         {
@@ -573,8 +580,7 @@ public static unsafe partial class HostSyscalls
         bool exists = File.Exists(path);
         if ((flags & O_DIRECTORY) != 0) return exists ? -ENOTDIR : Missing(path);
         if (exists && create && exclusive) return -EEXIST;
-        if (!exists && (!create || link is not null && exclusive)) return Missing(path);
-        if (!exists && !Directory.Exists(Path.GetDirectoryName(path))) return Missing(path);
+        if (!exists && (!create || !Directory.Exists(Path.GetDirectoryName(path)))) return Missing(path);
         if ((flags & O_PATH) != 0) return Install(new OpenFile(FileKind.Regular, null, path, flags), closeOnExec);
         var options = new FileStreamOptions
         {

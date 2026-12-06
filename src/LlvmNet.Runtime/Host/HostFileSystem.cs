@@ -22,20 +22,15 @@ public static unsafe partial class HostSyscalls
         catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return null; }
     }
 
-    /// <summary>What stat (following links) sees at <paramref name="path"/>; null when nothing exists there.</summary>
+    /// <summary>What stat (following links) sees at <paramref name="path"/>; null when nothing exists there, and <see cref="Unreachable"/> says why.</summary>
     private static FileSystemInfo? Target(string path)
     {
         if (HostPaths.IsExecutableLink(path) && ProcessRuntime.Executable is string executable) path = executable;
-        if (SymbolicLinkAt(path) is FileSystemInfo link)
-        {
-            // The resolved entry has the link's own type (FileInfo), whose Exists is false for a directory target.
-            FileSystemInfo? final = link.ResolveLinkTarget(returnFinalTarget: true);
-            if (final is null) return null;
-            if (Directory.Exists(final.FullName)) return new DirectoryInfo(final.FullName);
-            return File.Exists(final.FullName) ? new FileInfo(final.FullName) : null;
-        }
-        if (Directory.Exists(path)) return new DirectoryInfo(path);
-        return File.Exists(path) ? new FileInfo(path) : null;
+        string final;
+        try { final = FinalPath(path); }
+        catch (HostException) { return null; }
+        if (Directory.Exists(final)) return new DirectoryInfo(final);
+        return File.Exists(final) ? new FileInfo(final) : null;
     }
 
     /// <summary>The target of the symbolic link at <paramref name="path"/> as the host names it, or null when it is none; /proc/self/exe is a link on every host.</summary>
@@ -47,14 +42,19 @@ public static unsafe partial class HostSyscalls
         _ => SymbolicLinkAt(path)?.LinkTarget
     };
 
-    /// <summary>The errno when following <paramref name="path"/> finds nothing: for a symbolic link, the error of its final target.</summary>
+    /// <summary>The errno when following <paramref name="path"/> finds nothing: for a symbolic link, the error of its final target (ELOOP for a loop).</summary>
     private static long Unreachable(string path)
     {
-        if (SymbolicLinkAt(path) is not FileSystemInfo link) return Missing(path);
-        try { return link.ResolveLinkTarget(returnFinalTarget: true) is FileSystemInfo final ? Missing(final.FullName) : -ENOENT; }
+        if (SymbolicLinkAt(path) is null) return Missing(path);
+        try { return Missing(FinalPath(path)); }
         catch (UnauthorizedAccessException) { return -EACCES; }
         catch (IOException error) { return -Errno(error); }
     }
+
+    /// <summary>Whether a path the host serves itself names a file: what <see cref="OpenDevice"/> opens, and /proc/self/exe.</summary>
+    private static bool IsVirtualFile(string path) =>
+        path is "/dev/urandom" or "/dev/random" or "/dev/null" or "/dev/zero" or "/dev/stdin" or "/dev/stdout" or "/dev/stderr" or
+            "/dev/tty" or "/etc/passwd" or "/etc/group" || HostPaths.IsExecutableLink(path) || HostZoneInfo.Image(path) is not null;
 
     private static ulong InodeOf(string path) => (ulong)(uint)StringComparer.Ordinal.GetHashCode(Path.GetFullPath(path)) + 2;
 
@@ -234,8 +234,8 @@ public static unsafe partial class HostSyscalls
 
     private static long MakeDirectory(int directory, nint pathPointer, int mode)
     {
-        string path = Resolve(directory, pathPointer);
-        if (File.Exists(path) || Directory.Exists(path) || SymbolicLinkAt(path) is not null) return -EEXIST;
+        string path = ResolveEntry(directory, pathPointer, out PathEnd end);
+        if (end is PathEnd.Dot or PathEnd.DotDot || File.Exists(path) || Directory.Exists(path) || SymbolicLinkAt(path) is not null) return -EEXIST;
         if (!Directory.Exists(Path.GetDirectoryName(path))) return Missing(path);
         if (OperatingSystem.IsWindows()) Directory.CreateDirectory(path);
         else Directory.CreateDirectory(path, (UnixFileMode)(mode & 0x1ff & ~fileCreationMask));
@@ -244,16 +244,23 @@ public static unsafe partial class HostSyscalls
 
     private static long Unlink(int directory, nint pathPointer, int flags)
     {
-        string path = Resolve(directory, pathPointer);
+        if ((flags & ~AT_REMOVEDIR) != 0) return -EINVAL;
+        string path = ResolveEntry(directory, pathPointer, out PathEnd end);
         bool link = SymbolicLinkAt(path) is not null;
         if ((flags & AT_REMOVEDIR) != 0)
         {
+            // rmdir refuses a final "." (EINVAL) and ".." (never empty); a trailing slash changes nothing, links are not followed.
+            if (end == PathEnd.Dot) return -EINVAL;
+            if (end == PathEnd.DotDot) return -ENOTEMPTY;
             if (link || File.Exists(path)) return -ENOTDIR;
             if (!Directory.Exists(path)) return Missing(path);
             if (Directory.EnumerateFileSystemEntries(path).Any()) return -ENOTEMPTY;
             Directory.Delete(path);
             return 0;
         }
+        // unlink removes no directory, and with a trailing slash names one, so whatever is there is refused.
+        if (end is PathEnd.Dot or PathEnd.DotDot) return -EISDIR;
+        if (end == PathEnd.Slash) return !link && Directory.Exists(path) ? -EISDIR : link || File.Exists(path) ? -ENOTDIR : Missing(path);
         if (link)
         {
             // Windows keeps directory links apart from file links; Unix unlinks either the same way.
@@ -271,10 +278,14 @@ public static unsafe partial class HostSyscalls
     {
         const int NoReplace = 1;
         if ((flags & ~NoReplace) != 0) return -EINVAL;
-        string source = Resolve(fromDirectory, from), destination = Resolve(toDirectory, to);
+        string source = ResolveEntry(fromDirectory, from, out PathEnd sourceEnd), destination = ResolveEntry(toDirectory, to, out PathEnd destinationEnd);
+        // "." and ".." can be neither renamed nor replaced.
+        if (sourceEnd is PathEnd.Dot or PathEnd.DotDot || destinationEnd is PathEnd.Dot or PathEnd.DotDot) return -EBUSY;
         bool sourceLink = SymbolicLinkAt(source) is not null, destinationLink = SymbolicLinkAt(destination) is not null;
         bool sourceDirectory = !sourceLink && Directory.Exists(source);
         if (!sourceLink && !sourceDirectory && !File.Exists(source)) return Missing(source);
+        // A trailing slash on either name says the source is a directory (links are not followed).
+        if (!sourceDirectory && (sourceEnd == PathEnd.Slash || destinationEnd == PathEnd.Slash)) return -ENOTDIR;
         bool destinationDirectory = !destinationLink && Directory.Exists(destination);
         bool destinationExists = destinationLink || destinationDirectory || File.Exists(destination);
         if (destinationExists && (flags & NoReplace) != 0) return -EEXIST;
@@ -300,9 +311,11 @@ public static unsafe partial class HostSyscalls
 
     private static long SymbolicLink(nint targetPointer, int directory, nint pathPointer)
     {
-        string target = Text(targetPointer), path = Resolve(directory, pathPointer);
+        string target = Text(targetPointer), path = ResolveEntry(directory, pathPointer, out PathEnd end);
         if (target.Length == 0) return -ENOENT;
-        if (File.Exists(path) || Directory.Exists(path) || SymbolicLinkAt(path) is not null) return -EEXIST;
+        if (end is PathEnd.Dot or PathEnd.DotDot || File.Exists(path) || Directory.Exists(path) || SymbolicLinkAt(path) is not null) return -EEXIST;
+        // A new name with a trailing slash names a directory, which a link is not.
+        if (end == PathEnd.Slash) return -ENOENT;
         if (!Directory.Exists(Path.GetDirectoryName(path))) return Missing(path);
         // A link to a directory must be a directory link on Windows; on Unix both calls create the same link.
         string hostTarget = HostPaths.ToHost(target);
@@ -364,9 +377,9 @@ public static unsafe partial class HostSyscalls
     {
         string path = Resolve(AT_FDCWD, pathPointer);
         if (length < 0) return -EINVAL;
-        if (Directory.Exists(path)) return -EISDIR;
-        if (!File.Exists(path)) return Missing(path);
-        using var stream = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+        if (Target(path) is not FileSystemInfo info) return Unreachable(path);
+        if (info is DirectoryInfo) return -EISDIR;
+        using var stream = new FileStream(info.FullName, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
         stream.SetLength(length);
         return 0;
     }

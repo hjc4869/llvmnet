@@ -23,6 +23,7 @@
 #include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/uio.h>
 #include <sys/utsname.h>
@@ -544,6 +545,109 @@ static void filesystem(void)
     CHECK("rmdir with a trailing slash", rmdir("slashed/"));
 }
 
+/* Path resolution as Linux does it: a trailing slash follows a final link and needs a directory, a final "." or ".."
+ * has a meaning of its own for each call, ".." after a link goes to the link target's parent, and link chains end in
+ * ELOOP after 40 links. */
+static void paths(void)
+{
+    struct stat metadata;
+    char buffer[PATH_MAX];
+    int descriptor;
+    mkdir("paths", 0755);
+    chdir("paths");
+    write_file("file", "abc");
+    mkdir("dir", 0755);
+    mkdir("dir/sub", 0755);
+    symlink("dir", "dirlink");
+    symlink("file", "filelink");
+    symlink("missing-target", "dangling");
+    symlink("loop", "loop");
+    symlink("loopb", "loopa");
+    symlink("loopa", "loopb");
+    CHECK("open a link to itself", open("loop", O_RDONLY));
+    CHECK("open a two-link loop", open("loopa", O_RDONLY));
+    CHECK("stat a link loop", stat("loop", &metadata));
+    CHECK("truncate a link loop", truncate("loop", 0));
+    CHECK("access a link loop", access("loop", F_OK));
+    CHECK("chdir a link loop", chdir("loop"));
+    CHECK("lstat a link loop", lstat("loop", &metadata));
+    CHECK("fstat AT_FDCWD", syscall(SYS_fstat, AT_FDCWD, &metadata));
+    /* ".." after a link is the parent of its target, through chains of links and links with ".." in them. */
+    symlink("dir/sub", "sublink");
+    symlink("sublink", "subchain");
+    mkdir("a", 0755);
+    symlink("../subchain", "a/up");
+    write_file("dir/x", "x");
+    CHECK("stat a/up/../x (two links, then ..)", stat("a/up/../x", &metadata));
+    CHECK("stat subchain/../x", stat("subchain/../x", &metadata));
+    CHECK("stat sublink/../../file", stat("sublink/../../file", &metadata));
+    symlink("../file", "dir/upfile");
+    symlink("dir/upfile", "chain");
+    CHECK("stat a link chain with .. in a target", stat("chain", &metadata) == 0 ? (long)metadata.st_size : -1);
+    FACT("realpath of the chain is file", realpath("chain", buffer) && strcmp(strrchr(buffer, '/'), "/file") == 0);
+    FACT("realpath sublink/.. is dir", realpath("sublink/..", buffer) && strcmp(strrchr(buffer, '/'), "/dir") == 0);
+    CHECK("stat loop/../file", stat("loop/../file", &metadata));
+    CHECK("stat file/.", stat("file/.", &metadata));
+    CHECK("stat file/..", stat("file/..", &metadata));
+    CHECK("open file/.", open("file/.", O_RDONLY));
+    CHECK("open file/. with O_CREAT", open("file/.", O_WRONLY | O_CREAT, 0644));
+    CHECK("open dir/. with O_CREAT", open("dir/.", O_WRONLY | O_CREAT, 0644));
+    descriptor = open("dir/..", O_RDONLY);
+    CHECK("open dir/..", descriptor >= 0 ? close(descriptor) : -1);
+    CHECK("open /dev/null/.", open("/dev/null/.", O_RDONLY));
+    CHECK("open /dev/null/", open("/dev/null/", O_RDONLY));
+    CHECK("stat /dev/null/", stat("/dev/null/", &metadata));
+    /* A final "." or "..": each call has its own error. */
+    CHECK("mkdir dir/.", mkdir("dir/.", 0755));
+    CHECK("mkdir dir/..", mkdir("dir/..", 0755));
+    CHECK("mkdir missing/.", mkdir("missing/.", 0755));
+    CHECK("rmdir dir/sub/.", rmdir("dir/sub/."));
+    CHECK("rmdir dir/sub/..", rmdir("dir/sub/.."));
+    CHECK("rmdir .", rmdir("."));
+    CHECK("unlink dir/.", unlink("dir/."));
+    CHECK("rename dir/. to new", rename("dir/.", "new"));
+    CHECK("rename file to dir/..", rename("file", "dir/.."));
+    CHECK("symlink at dir/.", symlink("x", "dir/."));
+    CHECK("readlink dir/.", readlink("dir/.", buffer, sizeof buffer));
+    /* A trailing slash follows a final link and names a directory. */
+    CHECK("open newfile/ with O_CREAT", open("newfile/", O_WRONLY | O_CREAT, 0644));
+    CHECK("newfile was not created", access("newfile", F_OK));
+    CHECK("open missing/", open("missing/", O_RDONLY));
+    CHECK("open filelink/", open("filelink/", O_RDONLY));
+    descriptor = open("dirlink/", O_RDONLY);
+    CHECK("open dirlink/", descriptor >= 0 ? close(descriptor) : -1);
+    CHECK("lstat dirlink/ follows the link", lstat("dirlink/", &metadata) == 0 ? (long)S_ISDIR(metadata.st_mode) : -1);
+    CHECK("lstat dangling/", lstat("dangling/", &metadata));
+    CHECK("readlink dirlink/", readlink("dirlink/", buffer, sizeof buffer));
+    CHECK("access file/", access("file/", F_OK));
+    CHECK("chmod file/", chmod("file/", 0644));
+    CHECK("truncate file/", truncate("file/", 0));
+    CHECK("truncate dirlink", truncate("dirlink", 0));
+    CHECK("truncate dangling", truncate("dangling", 0));
+    CHECK("mkdir file/", mkdir("file/", 0755));
+    CHECK("mkdir dangling/", mkdir("dangling/", 0755));
+    CHECK("symlink at newlink/", symlink("x", "newlink/"));
+    CHECK("symlink at file/", symlink("x", "file/"));
+    CHECK("unlink file/", unlink("file/"));
+    CHECK("unlink filelink/", unlink("filelink/"));
+    CHECK("unlink dirlink/", unlink("dirlink/"));
+    CHECK("unlink dir/", unlink("dir/"));
+    CHECK("unlink missing/", unlink("missing/"));
+    CHECK("unlinkat with an unknown flag", unlinkat(AT_FDCWD, "file", 1));
+    CHECK("rmdir dirlink/", rmdir("dirlink/"));
+    CHECK("rename file to new/", rename("file", "new/"));
+    CHECK("rename file/ to new", rename("file/", "new"));
+    CHECK("rename dirlink/ to new", rename("dirlink/", "new"));
+    CHECK("rename dir/sub/ to dir/sub2/", rename("dir/sub/", "dir/sub2/"));
+    CHECK("rename dir/sub2 to dir/sub/", rename("dir/sub2", "dir/sub/"));
+    /* Opening a dangling link with O_CREAT creates its target; with O_EXCL it is EEXIST. */
+    CHECK("open dangling with O_CREAT|O_EXCL", open("dangling", O_WRONLY | O_CREAT | O_EXCL, 0644));
+    descriptor = open("dangling", O_WRONLY | O_CREAT, 0644);
+    CHECK("open dangling with O_CREAT", descriptor >= 0 ? close(descriptor) : -1);
+    CHECK("its target now exists", access("missing-target", F_OK));
+    chdir("..");
+}
+
 static void memory(void)
 {
     char *anonymous = mmap(0, 1 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -752,6 +856,7 @@ int main(void)
     vectors();
     concurrent_descriptors();
     filesystem();
+    paths();
     memory();
     process();
     clocks();

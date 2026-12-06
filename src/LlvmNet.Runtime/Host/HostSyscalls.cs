@@ -68,7 +68,7 @@ public static unsafe partial class HostSyscalls
                 Linux.Syscall.Open => Open(AT_FDCWD, (nint)a, (int)b, (int)c),
                 Linux.Syscall.Close => Close((int)a),
                 Linux.Syscall.Stat => StatPath(AT_FDCWD, (nint)a, (nint)b, 0),
-                Linux.Syscall.Fstat => StatPath((int)a, 0, (nint)b, AT_EMPTY_PATH),
+                Linux.Syscall.Fstat => (int)a == AT_FDCWD ? -EBADF : StatPath((int)a, 0, (nint)b, AT_EMPTY_PATH),
                 Linux.Syscall.Lstat => StatPath(AT_FDCWD, (nint)a, (nint)b, AT_SYMLINK_NOFOLLOW),
                 Linux.Syscall.Poll => Poll((PollDescriptor*)a, (int)b, (int)c),
                 Linux.Syscall.Lseek => Seek((int)a, b, (int)c),
@@ -253,20 +253,56 @@ public static unsafe partial class HostSyscalls
 
     private static string Text(nint pointer) => pointer == 0 ? throw new ArgumentException("null path") : Marshal.PtrToStringUTF8(pointer)!;
 
-    /// <summary>The absolute host path for a path argument relative to a directory descriptor, as the *at calls take it.</summary>
+    /// <summary>How a path argument ends, which decides what its last component may be (path_resolution(7)).</summary>
+    private enum PathEnd { Name, Slash, Dot, DotDot }
+
+    /// <summary>The most symbolic links one path resolution follows before it fails with ELOOP, as Linux (MAXSYMLINKS).</summary>
+    private const int MaxSymbolicLinks = 40;
+
+    /// <summary>
+    /// The absolute host path for a path argument relative to a directory descriptor, as the *at calls take it, for a
+    /// call that follows a final symbolic link or reads what is there (stat, lstat, open, access, readlink, chdir). A path
+    /// ending in "/", "." or ".." names a directory: a final link is followed even for lstat and readlink, the result is
+    /// the directory's path, and a file there fails with ENOTDIR.
+    /// </summary>
     private static string Resolve(int directory, nint pathPointer)
+    {
+        string path = ResolveEntry(directory, pathPointer, out PathEnd end);
+        return end == PathEnd.Name ? path : DirectoryAt(path);
+    }
+
+    /// <summary>
+    /// The absolute host path for a path argument, for a call that acts on the last component itself (unlink, rmdir,
+    /// rename, mkdir, symlink, open with O_CREAT), and how the argument ends, which each of them checks by its own rule:
+    /// a trailing slash is dropped and nothing is followed; a final "." or ".." becomes the directory it names, which must exist.
+    /// </summary>
+    private static string ResolveEntry(int directory, nint pathPointer, out PathEnd end)
     {
         string path = Text(pathPointer);
         if (path.Length == 0) throw new FileNotFoundException(path);
         if (path.Length >= 4096) throw new PathTooLongException();
-        // Repeated slashes act as one, and a trailing slash names a directory: it is dropped, and the path must then be a
-        // directory if it exists (mkdir("dir/") creates "dir"; stat("file/") is ENOTDIR). A Windows UNC path keeps its "//".
-        int keep = OperatingSystem.IsWindows() && path.StartsWith("//", StringComparison.Ordinal) ? 2 : 0;
+        // Windows separates with "\" too, which ends a path as "/" does. Repeated slashes act as one; a UNC path keeps its "//".
+        bool windows = OperatingSystem.IsWindows();
+        if (windows) path = path.Replace('\\', '/');
+        int keep = windows && path.StartsWith("//", StringComparison.Ordinal) ? 2 : 0;
         while (path.IndexOf("//", keep, StringComparison.Ordinal) is int doubled and >= 0) path = path.Remove(doubled, 1);
-        bool directoryOnly = path.Length > 1 && path.EndsWith('/');
-        if (directoryOnly) path = path[..^1];
-        // The paths the host layer serves itself (/dev, /etc/passwd, /proc/self/exe, zoneinfo) keep their Linux names.
-        if (HostPaths.IsVirtual(path)) return path;
+        end = PathEnd.Name;
+        // "C:/" is a drive's root, not "C:" (that drive's current directory) with a slash.
+        if (path.Length > 1 && path.EndsWith('/') && !(windows && path.Length == 3 && path[1] == ':'))
+        {
+            path = path[..^1];
+            end = PathEnd.Slash;
+        }
+        string last = path[(path.LastIndexOf('/') + 1)..];
+        if (last == ".") end = PathEnd.Dot;
+        else if (last == "..") end = PathEnd.DotDot;
+        // The paths the host layer serves itself (/dev, /etc/passwd, /proc/self/exe, zoneinfo) keep their Linux names; a "."
+        // or ".." after one of its files is ENOTDIR, and after a directory ("/dev/.") resolves on the host.
+        if (HostPaths.IsVirtual(path))
+        {
+            if (end is PathEnd.Name or PathEnd.Slash) return path;
+            if (IsVirtualFile(path[..path.LastIndexOf('/')])) throw new HostException(ENOTDIR);
+        }
         path = HostPaths.ToHost(path);
         if (!Path.IsPathRooted(path))
         {
@@ -279,20 +315,48 @@ public static unsafe partial class HostSyscalls
             }
             path = Path.Combine(start, path);
         }
-        // Path.GetFullPath removes ".." textually; the kernel resolves the components before it first.
-        string resolved = HostPaths.Split(path).Components.Contains("..") ? ResolveParents(path, 0) : Path.GetFullPath(path);
-        if (directoryOnly && !Directory.Exists(resolved) && File.Exists(resolved)) throw new HostException(ENOTDIR);
-        return resolved;
+        // Path.GetFullPath removes "." and ".." textually; the kernel looks up the components before them first.
+        return end is PathEnd.Dot or PathEnd.DotDot || HostPaths.Split(path).Components.Contains("..") ? ResolveParents(path, 0) : Path.GetFullPath(path);
     }
 
     /// <summary>
-    /// Resolves an absolute path containing ".." as Linux does: each directory component is looked up in order, a
-    /// symbolic link among them is followed before a later "..", and a missing or non-directory component is an
-    /// error. The last component itself is left unresolved, so callers can still treat a final link either way.
+    /// The directory that a path ending in "/", "." or ".." names, following a final symbolic link: ENOTDIR when a file is
+    /// there, and the path the link leads to when nothing is (the caller then fails with ENOENT).
     /// </summary>
-    private static string ResolveParents(string path, int depth)
+    private static string DirectoryAt(string path)
     {
-        if (depth > 40) throw new HostException(ELOOP);
+        if (HostPaths.IsVirtual(path)) return IsVirtualFile(path) ? throw new HostException(ENOTDIR) : path;
+        string final = FinalPath(path);
+        return Directory.Exists(final) || !File.Exists(final) ? final : throw new HostException(ENOTDIR);
+    }
+
+    /// <summary>
+    /// The path a symbolic link at <paramref name="path"/> leads to, following a chain of links as the kernel does (ELOOP
+    /// after <see cref="MaxSymbolicLinks"/>), or the path itself when it is no link; the result may not exist. The host's
+    /// own link resolution is not used, because it fails with an error that has no errno for a loop on every host.
+    /// </summary>
+    private static string FinalPath(string path)
+    {
+        for (int links = 0; SymbolicLinkAt(path)?.LinkTarget is string linkTarget; links++)
+        {
+            if (links == MaxSymbolicLinks) throw new HostException(ELOOP);
+            string target = HostPaths.ToHost(linkTarget);
+            path = Path.IsPathRooted(target) ? target : Path.Combine(Path.GetDirectoryName(path)!, target);
+            // A ".." in the target is the parent of what the components before it lead to.
+            if (HostPaths.Split(path).Components.Contains("..")) path = ResolveParents(path, links + 1);
+        }
+        return path;
+    }
+
+    /// <summary>
+    /// Resolves an absolute path containing "." or ".." as Linux does: each directory component is looked up in order, a
+    /// symbolic link among them is followed (its whole chain, and its target's own components) before a later "..", and a
+    /// missing or non-directory component is an error. The last component itself is left unresolved unless
+    /// <paramref name="followLast"/>, so callers can still treat a final link either way.
+    /// </summary>
+    private static string ResolveParents(string path, int depth, bool followLast = false)
+    {
+        if (depth > MaxSymbolicLinks) throw new HostException(ELOOP);
         (string root, string[] components) = HostPaths.Split(path);
         string current = root;
         for (int index = 0; index < components.Length; index++)
@@ -306,12 +370,13 @@ public static unsafe partial class HostSyscalls
                 continue;
             }
             string next = Path.Combine(current, component);
-            if (last) return next;
+            if (last && !followLast) return next;
             if (SymbolicLinkAt(next)?.LinkTarget is string linkTarget)
             {
                 string target = HostPaths.ToHost(linkTarget);
-                next = ResolveParents(Path.IsPathRooted(target) ? target : Path.Combine(current, target), depth + 1);
+                next = ResolveParents(Path.IsPathRooted(target) ? target : Path.Combine(current, target), depth + 1, followLast: true);
             }
+            if (last) return next;
             if (!Directory.Exists(next))
             {
                 long error = File.Exists(next) ? -ENOTDIR : Missing(next);
