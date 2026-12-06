@@ -17,6 +17,31 @@ Related: [README.md](../../README.md), [user/limitations.md](../user/limitations
 
 The owner settled every open decision in [decisions.md](decisions.md): the `dotnet64-v2` tag and ADR-14 option 3 are confirmed, and parity for SPEC means passing with documented per-benchmark flags, except listed exclusions (`fork`, which stays `ENOSYS`; glibc behavior that musl does not share; and prototypes that contradict the definition, accepted 2026-10-31). v2 freezes at 1.0 with `-funsigned-char` allowed (BE-41). ADR-05, 06, 10, 11 and 12 are accepted as recommended. ADR-08 is deferred: no numeric performance target for 1.0. `--native-import` is removed (SA-01). Item-level decisions are recorded on SA-07, LC-24, FT-08, PF-08 and WG-06.
 
+## Progress (2026-12-06, the toolchain code review)
+
+A static review of the toolchain at master `c965333` (`artifacts/toolchain-code-review.md`, not tracked) listed 156 numbered findings: bugs (1.1 to 1.94), architecture and security (2.1 to 2.9), dead code (3.1 to 3.24), standards (4.1 to 4.15) and performance (5.1 to 5.14). The owner asked for the reasonable ones to be fixed. Six items took them by area, each on its own branch, reproducing a finding before fixing it and recording the ones that did not reproduce. The branches were merged into master on the owner's go (`4b24826` to `035f3e2`); `c601e91` is the one change that needed two of them (`mmap` and `posix_spawn` hold their descriptors as LC-35's calls do). Evidence: [driver](../evidence/2026-12-06-review-driver.md), [native bridge](../evidence/2026-12-06-review-native.md), [code generator](../evidence/2026-12-06-review-codegen.md), [runtime](../evidence/2026-12-06-review-runtime.md), [host threads](../evidence/2026-12-06-review-host-threads.md), [host files](../evidence/2026-12-06-review-host-files.md).
+
+- **TC-26 (done).** The driver, its CLI and the build integration. Among the fixes: `-pthread`, `-stdlib=` and `-mtune=` had their portable and system treatments swapped. The portable baseline predefined `__x86_64`. Reading a tool's output could deadlock. A kernel manifest's data names could inject C into the kernel library. Meson release builds compiled at `-O1`.
+- **SA-14 (done).** The native bridge and system interop. SV-21 paired widening-reduction leaves that are not interchangeable, giving wrong sums (1.1). System-mode OpenMP fork calls with more than 15 variables crashed (1.2). Variadic thunks were shared between a pointer and a `byval` structure (1.4). Vector-typed constant expressions crashed the compiler (1.6). Constant arrays are now copied in one call (5.1).
+- **BE-49 (done).** The code generator. Fixed: vectors and over-aligned arguments through `...` (1.38, 1.39); reused locals in functions over 32,768 values (1.40); `catch (...)` tried before a filter (1.41); and the intrinsic, vector, alias, constructor and export defects of 1.42 to 1.54.
+- **CX-14 (done).** The runtime and the C++ ABI. Shifts of wide integers by their width or more threw instead of giving poison (1.55). Fixed in system mode: static-initialization guards (1.56), catch matching and `dynamic_cast` (1.59, 1.60), `new_handler` (1.62), and thread memory leaks (1.63).
+- **LC-34 (done).** The host's threads, signals, processes and memory. A main-thread `pthread_exit` and `PTHREAD_EXPLICIT_SCHED` hung (1.68), and so did priority-inheritance mutexes (1.69). `PRI*FAST16/32` formats were wrong (1.71). Signals from outside ignored the main thread's mask (1.73). `posix_spawn` file actions and `mmap` ranges are also fixed. Results are checked against native by the new `host-threads` test.
+- **LC-35 (done).** The host's files, paths and time. A pipe write over 64 KiB hung a reader in `poll` (1.70). A `close` on another thread ended the process (1.72). Path resolution got `..` after links, trailing slashes and loops wrong. Also fixed: umask, `O_PATH`, and the `ppoll` and `pselect` masks. The cross-platform bundle passes on Windows and macOS.
+- **Proposed for the owner** in [decisions.md](decisions.md):
+  - System mode's native objects called without the GC transition (1.3, ADR-16; option 2 recommended).
+  - The ARM64 `*Unsafe` vector forms (2.5, ADR-16).
+  - A musl thread descriptor for the signal thread (1.73, ADR-07).
+  - Vector signatures in library exports, and the export-count limit (ADR-09).
+- **Not reproduced.** About 20 findings, each with its reason in its evidence file.
+- **Open.**
+  - Refactors with no failing case (2.4, typed LLVM enums, the three LLVM-C wrappers).
+  - Performance items that need A/B measurements first (5.2, 5.5, 5.7, 5.8, 5.12 to 5.14).
+  - Archive members extracted at each archive's place in the link (4.15).
+  - `/proc/self/fd` served from the descriptor table.
+  - TC-26's Windows checks that could not run.
+  - The self-hosted `LlvmNet.Llvm.dll`, which must be rebuilt for SA-14's imports before the next portable package.
+- **Merged tree.** The core and toolchain gate passes 125 of 125 tests and the unit tests 278 of 278; libc-test passes as on the branches (functional 59 of 67, regression 59 of 67, math 192 of 195, api 74 of 74), its failures those of earlier runs.
+
 ## Progress (2026-11-16, what a bootstrap build costs)
 
 The release workflow's first bootstrap run took 35 min 42 s and 2 h 25 min 21 s for the library's and the tools' steps, where the run before took 1 min 24 s and 8 min 11 s, and the owner asked how the pinned release's toolchain compares with the native one, where the gap comes from, and for fixes. Measurements and profiles are in [evidence/2026-11-16-bootstrap-performance.md](../evidence/2026-11-16-bootstrap-performance.md); the work was done on the branch `bootstrap-performance`, which also has the pin's move to v0.3.0-dev.5 (`9021c0c`), and merged into master (`0822a29`) and pushed on the owner's go.
