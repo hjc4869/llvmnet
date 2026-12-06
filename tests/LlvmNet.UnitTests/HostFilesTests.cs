@@ -62,6 +62,53 @@ public sealed unsafe partial class HostFilesTests
         }
     }
 
+    /// <summary>
+    /// Review 5.11: pipe operations skip the lock poll and select wait on when none waits, so a poll that starts while
+    /// the other side writes must still see the write. Two threads pass a byte back and forth through two pipes, each
+    /// waiting in poll without a timeout; a lost wakeup leaves both waiting.
+    /// </summary>
+    [Fact]
+    public void PollSeesEveryPipeChange()
+    {
+        const int Rounds = 20000;
+        int* ends = (int*)NativeMemory.AllocZeroed(8, sizeof(int));
+        try
+        {
+            Assert.Equal(0, HostSyscalls.Syscall(SysPipe2, (nint)ends, 0, 0, 0, 0, 0));
+            Assert.Equal(0, HostSyscalls.Syscall(SysPipe2, (nint)(ends + 2), 0, 0, 0, 0, 0));
+            int forward = ends[1], forwardRead = ends[0], back = ends[3], backRead = ends[2];
+            long Pass(int readEnd, int writeEnd, bool first)
+            {
+                long* entry = stackalloc long[1];
+                byte value = 0;
+                for (int round = 0; round < Rounds; round++)
+                {
+                    if (first && HostSyscalls.Syscall(SysWrite, writeEnd, (nint)(&value), 1, 0, 0, 0) != 1) return -1;
+                    *entry = 0;
+                    ((int*)entry)[0] = readEnd;
+                    ((short*)entry)[2] = PollIn;
+                    if (HostSyscalls.Syscall(SysPoll, (nint)entry, 1, -1, 0, 0, 0) != 1) return -2;
+                    if (HostSyscalls.Syscall(SysRead, readEnd, (nint)(&value), 1, 0, 0, 0) != 1) return -3;
+                    if (!first && HostSyscalls.Syscall(SysWrite, writeEnd, (nint)(&value), 1, 0, 0, 0) != 1) return -4;
+                }
+                return Rounds;
+            }
+            long echoed = 0, sent = 0;
+            var echo = new Thread(() => echoed = Pass(forwardRead, back, false)) { IsBackground = true };
+            var sender = new Thread(() => sent = Pass(backRead, forward, true)) { IsBackground = true };
+            echo.Start();
+            sender.Start();
+            Assert.True(sender.Join(TimeSpan.FromSeconds(60)) && echo.Join(TimeSpan.FromSeconds(5)), "a poll missed a pipe change");
+            Assert.Equal(Rounds, sent);
+            Assert.Equal(Rounds, echoed);
+        }
+        finally
+        {
+            for (int index = 0; index < 4; index++) HostSyscalls.Syscall(SysClose, ends[index], 0, 0, 0, 0, 0);
+            NativeMemory.Free(ends);
+        }
+    }
+
     /// <summary>Review 1.90: times before 1970 keep tv_nsec in [0, 10^9), as stat reports them and utimensat requires.</summary>
     [Theory]
     [InlineData(-1, -1, 999_999_900)]

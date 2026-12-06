@@ -872,9 +872,19 @@ public static unsafe partial class HostSyscalls
     /// <summary>Pulsed whenever a pipe changes state, so poll and select can wait for readiness.</summary>
     private static readonly object ioChanged = new();
 
+    /// <summary>The poll and select calls between counting themselves and returning, so a pipe operation with none
+    /// skips <see cref="ioChanged"/>.</summary>
+    private static int ioWaiters;
+
+    /// <summary>
+    /// Wakes poll and select after a pipe changed state, which it does under the pipe's lock. A waiter counts itself
+    /// before it takes that lock to read the pipe's state, so it either reads the change or is counted by the time
+    /// this runs after the change, and then waits on <see cref="ioChanged"/> before this can take it.
+    /// </summary>
     private static void SignalIo()
     {
-        lock (ioChanged) Monitor.PulseAll(ioChanged);
+        if (Volatile.Read(ref ioWaiters) != 0)
+            lock (ioChanged) Monitor.PulseAll(ioChanged);
     }
 
     /// <summary>Readiness of one descriptor: pipes report their state; files, devices and the console are always ready.</summary>
@@ -893,14 +903,21 @@ public static unsafe partial class HostSyscalls
         if (count < 0 || count > 1 << 20 || timeout == InvalidTimeout) return -EINVAL;
         long deadline = timeout < 0 ? long.MaxValue : Stopwatch.GetTimestamp() + timeout * Stopwatch.Frequency / 1000;
         lock (ioChanged)
-            while (true)
+        {
+            Interlocked.Increment(ref ioWaiters);
+            try
             {
-                int ready = 0;
-                for (int index = 0; index < count; index++)
-                    if ((entries[index].ReturnedEvents = Readiness(entries[index].Descriptor, entries[index].Events)) != 0) ready++;
-                if (ready > 0 || timeout == 0) return ready;
-                if (!WaitForIo(deadline)) return 0;
+                while (true)
+                {
+                    int ready = 0;
+                    for (int index = 0; index < count; index++)
+                        if ((entries[index].ReturnedEvents = Readiness(entries[index].Descriptor, entries[index].Events)) != 0) ready++;
+                    if (ready > 0 || timeout == 0) return ready;
+                    if (!WaitForIo(deadline)) return 0;
+                }
             }
+            finally { Interlocked.Decrement(ref ioWaiters); }
+        }
     }
 
     private static long Select(int count, ulong* read, ulong* write, ulong* exceptional, int timeout)
@@ -919,23 +936,30 @@ public static unsafe partial class HostSyscalls
         long deadline = timeout < 0 ? long.MaxValue : Stopwatch.GetTimestamp() + timeout * Stopwatch.Frequency / 1000;
         int ready;
         lock (ioChanged)
-            while (true)
+        {
+            Interlocked.Increment(ref ioWaiters);
+            try
             {
-                ready = 0;
-                canRead.Clear();
-                canWrite.Clear();
-                for (int descriptor = 0; descriptor < count; descriptor++)
+                while (true)
                 {
-                    int word = descriptor / 64;
-                    ulong bit = 1UL << (descriptor % 64);
-                    if ((wanted[word] & bit) == 0) continue;
-                    short state = Readiness(descriptor, POLLIN | POLLOUT);
-                    if (state == POLLNVAL) return -EBADF;
-                    if (read != null && (read[word] & bit) != 0 && (state & (POLLIN | POLLHUP | POLLERR)) != 0) { canRead[word] |= bit; ready++; }
-                    if (write != null && (write[word] & bit) != 0 && (state & (POLLOUT | POLLERR)) != 0) { canWrite[word] |= bit; ready++; }
+                    ready = 0;
+                    canRead.Clear();
+                    canWrite.Clear();
+                    for (int descriptor = 0; descriptor < count; descriptor++)
+                    {
+                        int word = descriptor / 64;
+                        ulong bit = 1UL << (descriptor % 64);
+                        if ((wanted[word] & bit) == 0) continue;
+                        short state = Readiness(descriptor, POLLIN | POLLOUT);
+                        if (state == POLLNVAL) return -EBADF;
+                        if (read != null && (read[word] & bit) != 0 && (state & (POLLIN | POLLHUP | POLLERR)) != 0) { canRead[word] |= bit; ready++; }
+                        if (write != null && (write[word] & bit) != 0 && (state & (POLLOUT | POLLERR)) != 0) { canWrite[word] |= bit; ready++; }
+                    }
+                    if (ready > 0 || timeout == 0 || !WaitForIo(deadline)) break;
                 }
-                if (ready > 0 || timeout == 0 || !WaitForIo(deadline)) break;
             }
+            finally { Interlocked.Decrement(ref ioWaiters); }
+        }
         // Each set keeps its ready descriptors; exceptional conditions (out-of-band data) never occur on host files and pipes.
         for (int word = 0; word < words; word++)
         {
