@@ -10,8 +10,8 @@ namespace LlvmNet.Runtime;
 /// Process services: exit, signals, child processes, identity and limits. Signals raised inside the process are
 /// delivered synchronously on the raising thread, honoring masks. Signals from outside honor the main thread's mask:
 /// one it blocks stays pending for the process, and the main thread runs its handler when it unblocks it; others reach
-/// installed handlers on a .NET signal thread, one handler at a time. posix_spawn, system and popen start host
-/// processes through __llvmnet_spawn.
+/// installed handlers on a .NET signal thread, one handler at a time, with the musl thread state of the program's signal
+/// thread. posix_spawn, system and popen start host processes through __llvmnet_spawn.
 /// </summary>
 public static unsafe partial class HostSyscalls
 {
@@ -26,8 +26,21 @@ public static unsafe partial class HostSyscalls
     private static ulong mainBlockedSignals;
     /// <summary>Signals from outside that arrived while the main thread blocked them.</summary>
     private static ulong processPendingSignals;
-    /// <summary>Handlers of signals from outside run one at a time, as they would on the one thread of a native program.</summary>
+    /// <summary>
+    /// Handlers of signals from outside run one at a time, on the .NET thread that reports the signal: a new thread each
+    /// time for SIGINT, SIGQUIT and SIGTERM, a thread-pool thread for the others. They run as the program's signal
+    /// thread (LC-36): each delivery borrows one musl descriptor and thread id, which the musl port makes
+    /// (<see cref="NativeCallbacks.AttachThread"/>), so a handler has an errno and thread-specific data of its own, and
+    /// the stdio locks it takes exclude the main thread, as on another thread of a native program. Running the handler
+    /// on the reporting thread, rather than handing it to a thread of the runtime's own, keeps it as prompt as .NET
+    /// reports it, and the descriptor is made in the background once the program installs a handler, because making it
+    /// costs about 2 ms under the JIT: either delay let the parent's pclose return before a child's kill reached its
+    /// handler, which natively runs first (libc-test's functional/popen).
+    /// </summary>
     private static readonly object externalGate = new();
+    private static nint signalThreadPointer;
+    private static int signalThreadId;
+    private static int signalThreadRequested;
     /// <summary>
     /// The signals from outside that every host can deliver. Blocking one on the main thread registers for it even with the
     /// default action, so it stays pending instead of ending the process at once.
@@ -102,12 +115,17 @@ public static unsafe partial class HostSyscalls
         if (signalRegistrations.Remove(signal, out PosixSignalRegistration? previous)) previous.Dispose();
         if (handler == SIG_DFL && (Volatile.Read(ref mainBlockedSignals) & Bit(signal) & HostSignals) == 0) return;
         signalRegistrations[signal] = PosixSignalRegistration.Create(external.Value, context => context.Cancel = DeliverExternal(signal));
+        if (handler > SIG_IGN && Interlocked.Exchange(ref signalThreadRequested, 1) == 0)
+            ThreadPool.UnsafeQueueUserWorkItem(static _ =>
+            {
+                lock (externalGate) MakeSignalThread();
+            }, null);
     }
 
     /// <summary>
     /// A signal from outside, on a .NET signal thread: pending for the process while the main thread blocks it, else
-    /// delivered here. Whichever of this thread and the main thread takes the pending bit delivers the signal. False
-    /// leaves the default action to .NET.
+    /// delivered here, as the program's signal thread. Whichever of this thread and the main thread takes the pending
+    /// bit delivers the signal. False leaves the default action to .NET.
     /// </summary>
     private static bool DeliverExternal(int signal)
     {
@@ -118,10 +136,42 @@ public static unsafe partial class HostSyscalls
         nint handler;
         lock (signalGate) handler = signalActions[signal].Handler;
         if (handler == SIG_DFL) return false;
-        // The handler runs on this thread, which borrows the main thread's musl thread descriptor.
-        if (threadPointer == 0) threadPointer = processThreadPointer;
-        lock (externalGate) Deliver(signal);
+        if (handler == SIG_IGN) return true;
+        lock (externalGate)
+        {
+            MakeSignalThread();
+            // A thread-pool thread may carry thread state of its own (a call into a library that embeds the C library).
+            nint savedPointer = threadPointer;
+            int savedId = threadId;
+            threadPointer = signalThreadPointer;
+            threadId = signalThreadId;
+            try { Deliver(signal); }
+            finally
+            {
+                threadPointer = savedPointer;
+                threadId = savedId;
+            }
+        }
         return true;
+    }
+
+    /// <summary>
+    /// Makes the signal thread's musl descriptor and thread id on the calling .NET thread, once, under
+    /// <see cref="externalGate"/>; the descriptor lasts as long as the process. An image that does not link the musl
+    /// port's thread attachment (it installs no handler through sigaction) lends the main thread's descriptor instead.
+    /// </summary>
+    private static void MakeSignalThread()
+    {
+        if (signalThreadPointer != 0) return;
+        nint savedPointer = threadPointer;
+        int savedId = threadId;
+        threadPointer = 0;
+        threadId = 0;
+        bool attached = NativeCallbacks.AttachThread() != 0;
+        signalThreadId = CurrentThreadId;
+        signalThreadPointer = attached ? threadPointer : processThreadPointer;
+        threadPointer = savedPointer;
+        threadId = savedId;
     }
 
     private static long SignalMask(int how, ulong* set, ulong* old)

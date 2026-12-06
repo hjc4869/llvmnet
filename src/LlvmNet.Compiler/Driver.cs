@@ -692,10 +692,11 @@ internal static class Driver
             if (!executable && bitcode.All(input => LinkerInputKind(input.Path) == ".a" && !input.WholeArchive))
                 throw new ArgumentException("Provide at least one explicit object or source as the link root, or -Wl,--whole-archive before an archive.");
             // An executable that uses a native extension also links the musl port's thread attachment, which the
-            // extensions' reverse thunks need on threads a host library started (NX-08).
-            // So does a library that embeds the C library, whose exports any .NET thread may call.
+            // extensions' reverse thunks need on threads a host library started (NX-08), and the constructor that turns
+            // on locking at start for them. So does a library that embeds the C library, whose exports any .NET thread
+            // may call. Other images link the attachment only through sigaction, for the signal thread's descriptor (LC-36).
             string[] threadAttachment = (executable && options.Extensions.Count != 0 || options.EmbedLibc) && options.Runtime == "portable" && invocation.DefaultLibraries
-                ? ["__llvmnet_attach_thread", "__llvmnet_detach_thread"] : [];
+                ? ["__llvmnet_attach_thread", "__llvmnet_detach_thread", "__llvmnet_host_threads"] : [];
             // Data a kernel package shares with the program stays in the link even when only the package's code reads it.
             string[] dataNames = invocation.KernelData is null ? [] : [.. File.ReadAllLines(invocation.KernelData).Select(line => line.Trim()).Where(line => line.Length != 0)];
             string[] kernelData = [.. options.KernelPackages.SelectMany(package => package.Data), .. dataNames];
@@ -755,8 +756,8 @@ internal static class Driver
                     .. options.KernelPackages.SelectMany(package => package.Data), .. nativeReferences]);
                 optimization.Add("--internalize-public-api-file=" + publicApi);
             }
-            if (!options.Library) optimization.Add("--internalize-public-api-list=main,_QQmain" + (options.Runtime == "portable" ? ",__llvmnet_libc_main,__llvmnet_register_finalizer,__llvmnet_cxx_can_catch" : "") +
-                (options.Extensions.Count != 0 && options.Runtime == "portable" ? ",__llvmnet_attach_thread,__llvmnet_detach_thread" : "") +
+            if (!options.Library) optimization.Add("--internalize-public-api-list=main,_QQmain" + (options.Runtime == "portable"
+                    ? ",__llvmnet_libc_main,__llvmnet_register_finalizer,__llvmnet_cxx_can_catch,__llvmnet_attach_thread,__llvmnet_detach_thread" : "") +
                 string.Concat(options.KernelPackages.SelectMany(package => package.Data).Concat(nativeReferences).Select(data => "," + data)));
             int optimizeResult = Toolchain.Run(Toolchain.Executable("opt-22", "LLVMNET_OPT"), optimization, verbose);
             if (optimizeResult != 0)

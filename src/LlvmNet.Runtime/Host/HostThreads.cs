@@ -30,7 +30,7 @@ public static unsafe partial class HostSyscalls
     private static long SetThreadPointer(nint pointer)
     {
         threadPointer = pointer;
-        // The first thread pointer is the main thread's; .NET signal threads borrow it to run handlers.
+        // The first thread pointer is the main thread's; the signal thread borrows it in an image without the attachment.
         if (Interlocked.CompareExchange(ref processThreadPointer, pointer, 0) == 0)
         {
             threads[CurrentThreadId] = Thread.CurrentThread;

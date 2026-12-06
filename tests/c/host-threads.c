@@ -621,6 +621,91 @@ static int spawnp_path(void)
     return 0;
 }
 
+/* LC-36 (review 1.73): the handler of a signal sent from outside has its own errno, thread-specific data and
+ * _Thread_local variables, and a stdio lock it holds keeps the main thread out, whether it interrupts the main thread
+ * (native) or runs on a thread of its own (portable). The handler holds stdout's lock and sleeps after writing errno, a
+ * key and a _Thread_local variable; once it has started, the main thread writes the same three and a line on stdout.
+ * Each side then reads back what it wrote, and the handler's two lines stay together. tests/host-threads.sh sends the
+ * first SIGTERM; the program sends the other signals through kill(1). .NET runs handlers of SIGTERM on a new thread each
+ * time and those of SIGHUP and SIGUSR1 on its thread pool. SIGINT is left out: a background job starts with it ignored,
+ * and .NET then never reports it. */
+static volatile sig_atomic_t state_started, state_finished;
+static volatile int state_handler_kept[3];
+static volatile pthread_t state_handler_self[4];
+static volatile int state_round;
+static pthread_key_t state_key;
+static _Thread_local int state_local;
+static int handler_marker, main_marker;
+
+static const char *state_signal_name(int signal)
+{
+    return signal == SIGTERM ? "SIGTERM" : signal == SIGHUP ? "SIGHUP" : "SIGUSR1";
+}
+
+static void state_handler(int signal)
+{
+    int saved_errno = errno, saved_local = state_local;
+    void *saved_key = pthread_getspecific(state_key);
+    flockfile(stdout);
+    printf("handler for %s begins\n", state_signal_name(signal));
+    errno = EDOM;
+    pthread_setspecific(state_key, &handler_marker);
+    state_local = 2;
+    state_handler_self[state_round] = pthread_self();
+    state_started = 1;
+    pause_ms(300);
+    state_handler_kept[0] = errno == EDOM;
+    state_handler_kept[1] = pthread_getspecific(state_key) == &handler_marker;
+    state_handler_kept[2] = state_local == 2;
+    printf("handler for %s ends\n", state_signal_name(signal));
+    funlockfile(stdout);
+    state_local = saved_local;
+    pthread_setspecific(state_key, saved_key);
+    errno = saved_errno;
+    state_finished = 1;
+}
+
+static const char *kept(int yes) { return yes ? "kept" : "lost"; }
+
+static int external_thread_state(void)
+{
+    static const int signals[] = {SIGTERM, SIGHUP, SIGUSR1, SIGTERM};
+    pthread_key_create(&state_key, 0);
+    struct sigaction action = {0};
+    action.sa_handler = state_handler;
+    for (int index = 0; index < 3; index++) sigaction(signals[index], &action, 0);
+    for (int round = 0; round < 4; round++) {
+        state_round = round;
+        state_started = state_finished = 0;
+        pid_t sender = -1;
+        if (round == 0) {
+            printf("ready\n");
+            fflush(stdout);
+        } else {
+            char pid[16];
+            snprintf(pid, sizeof pid, "%d", (int)getpid());
+            char *args[] = {"kill", "-s", (char *)state_signal_name(signals[round]) + 3, pid, 0};
+            if (posix_spawnp(&sender, "kill", 0, 0, args, environ)) printf("kill did not start\n");
+        }
+        for (int tick = 0; tick < 2000 && !state_started; tick++) pause_ms(5);
+        // While the handler sleeps holding stdout's lock, unless it interrupted this thread and has returned.
+        errno = ERANGE;
+        pthread_setspecific(state_key, &main_marker);
+        state_local = 1;
+        printf("main thread writes in round %d\n", round + 1);
+        for (int tick = 0; tick < 2000 && !state_finished; tick++) pause_ms(5);
+        int main_errno = errno == ERANGE, main_key = pthread_getspecific(state_key) == &main_marker;
+        printf("round %d: handler %s errno, key and _Thread_local %s, %s, %s; main thread %s, %s, %s\n", round + 1,
+            state_finished ? "finished" : "did not finish", kept(state_handler_kept[0]), kept(state_handler_kept[1]),
+            kept(state_handler_kept[2]), kept(main_errno), kept(main_key), kept(state_local == 1));
+        if (sender > 0) spawn_wait(sender);
+    }
+    int same = 1;
+    for (int round = 1; round < 4; round++) same &= pthread_equal(state_handler_self[round], state_handler_self[0]) != 0;
+    printf("every handler ran on the same thread: %s\n", same ? "yes" : "no");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) return 2;
@@ -631,6 +716,7 @@ int main(int argc, char **argv)
     if (!strcmp(name, "fast-formats")) return fast_formats();
     if (!strcmp(name, "external-mask")) return external_mask();
     if (!strcmp(name, "external-default")) return external_default();
+    if (!strcmp(name, "external-thread-state")) return external_thread_state();
     if (!strcmp(name, "tls-release")) return tls_release();
     if (!strcmp(name, "longjmp-mask")) return longjmp_mask();
     if (!strcmp(name, "spawn-stdin-pipe")) return spawn_stdin_pipe();
