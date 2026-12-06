@@ -979,6 +979,9 @@ internal sealed class CilCompiler(CompilerOptions options)
         else if (libcMain == 0) il.Emit(OpCodes.Call, constructors);
         il.Emit(OpCodes.Ret);
         ILGenerator lifecycle = constructors.GetILGenerator();
+        // A C++ exception that leaves a constructor calls std::terminate, as natively, where no handler is above the
+        // constructors (BE-49).
+        Label constructed = lifecycle.BeginExceptionBlock();
         foreach (nint function in LifecycleFunctions("llvm.global_dtors"))
         {
             MethodInfo destructor = ResolveFunction(function);
@@ -999,6 +1002,9 @@ internal sealed class CilCompiler(CompilerOptions options)
             lifecycle.Emit(OpCodes.Call, constructor);
             if (constructor.ReturnType != typeof(void)) lifecycle.Emit(OpCodes.Pop);
         }
+        lifecycle.Emit(OpCodes.Leave, constructed);
+        EmitUncaughtTerminate(lifecycle, constructed);
+        lifecycle.EndExceptionBlock();
         lifecycle.Emit(OpCodes.Ret);
 
         IEnumerable<nint> LifecycleFunctions(string name)
@@ -1007,16 +1013,20 @@ internal sealed class CilCompiler(CompilerOptions options)
             if (global == 0)
                 return [];
             nint initializer = Llvm.LLVMGetInitializer(global);
-            List<(long Priority, nint Function)> functions = [];
+            List<(ulong Priority, nint Function)> functions = [];
             for (uint index = 0; index < Types.ElementCount(Llvm.LLVMTypeOf(initializer)); index++)
             {
                 nint entry = Llvm.LLVMGetAggregateElement(initializer, index);
-                nint function = Llvm.LLVMGetAggregateElement(entry, 1);
-                if (Llvm.LLVMIsNull(function) != 0)
+                nint function = ResolveAlias(Llvm.LLVMGetAggregateElement(entry, 1));
+                // A null entry runs nothing, nor does an undefined one, whose call would be undefined behavior.
+                if (Llvm.LLVMIsNull(function) != 0 || Llvm.LLVMIsUndef(function) != 0 || Llvm.LLVMIsPoison(function) != 0)
                     continue;
-                if (Llvm.LLVMCountParams(function) != 0 || name == "llvm.global_dtors" && Types.Map(Llvm.LLVMGetReturnType(Llvm.LLVMGlobalGetValueType(function))) != typeof(void))
-                    throw new NotSupportedException($"Unsupported global constructor/destructor signature: {Llvm.Name(function)}");
-                functions.Add((Llvm.LLVMConstIntGetSExtValue(Llvm.LLVMGetAggregateElement(entry, 0)), function));
+                if (Llvm.LLVMIsAFunction(function) == 0 || Llvm.LLVMCountParams(function) != 0 ||
+                    name == "llvm.global_dtors" && Types.Map(Llvm.LLVMGetReturnType(Llvm.LLVMGlobalGetValueType(function))) != typeof(void))
+                    throw new NotSupportedException($"Unsupported global constructor/destructor: {Llvm.Print(Llvm.LLVMGetAggregateElement(entry, 1))}");
+                // An unsigned i32 priority, of which native code counts at most 65535, the default's (AsmPrinter's
+                // getLimitedValue): higher ones run among the default's entries, in their order (BE-49).
+                functions.Add((Math.Min(unchecked((uint)Llvm.LLVMConstIntGetSExtValue(Llvm.LLVMGetAggregateElement(entry, 0))), 65535UL), function));
             }
             return functions.OrderBy(item => item.Priority).Select(item => item.Function);
         }
