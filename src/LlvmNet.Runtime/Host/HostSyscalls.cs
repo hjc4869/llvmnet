@@ -104,7 +104,7 @@ public static unsafe partial class HostSyscalls
                 Linux.Syscall.Nanosleep => Sleep((Timespec*)a),
                 Linux.Syscall.Getpid => Environment.ProcessId,
                 Linux.Syscall.Exit => ExitThread((int)a),
-                Linux.Syscall.Wait4 => Wait((int)a, (int*)b, (int)c),
+                Linux.Syscall.Wait4 => Wait((int)a, (int*)b, (int)c, (long*)d),
                 Linux.Syscall.Kill => (int)a == Environment.ProcessId || (int)a == 0 || (int)a == -1 ? Raise((int)b) : -ESRCH,
                 Linux.Syscall.Tkill => SendSignal((int)a, (int)b),
                 Linux.Syscall.Tgkill => SendSignal((int)b, (int)c),

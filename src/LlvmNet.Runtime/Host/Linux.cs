@@ -63,7 +63,7 @@ internal static class Linux
     // poll(2) events.
     internal const short POLLIN = 1, POLLOUT = 4, POLLERR = 8, POLLHUP = 0x10, POLLNVAL = 0x20, POLLRDNORM = 0x40, POLLWRNORM = 0x100;
 
-    internal const int WNOHANG = 1;
+    internal const int WNOHANG = 1, WUNTRACED = 2, WCONTINUED = 8, WNOTHREAD = 0x20000000, WALL = 0x40000000, WCLONE = unchecked((int)0x80000000);
     internal const int RLIMIT_DATA = 2, RLIMIT_STACK = 3, RLIMIT_NOFILE = 7, RLIMIT_AS = 9, RLIMIT_COUNT = 16;
     internal const ulong RLIM_INFINITY = ulong.MaxValue;
     internal const int R_OK = 4, W_OK = 2, X_OK = 1;

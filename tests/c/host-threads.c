@@ -16,9 +16,12 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+extern char **environ;
 
 static void pause_ms(long milliseconds)
 {
@@ -229,6 +232,147 @@ static int longjmp_mask(void)
     return 0;
 }
 
+/* A file's contents on one line, or "missing". */
+static void show_file(const char *label, const char *path)
+{
+    char text[128] = {0};
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        printf("%s: missing\n", label);
+        return;
+    }
+    ssize_t length = read(fd, text, sizeof text - 1);
+    close(fd);
+    while (length > 0 && text[length - 1] == '\n') text[--length] = 0;
+    for (char *c = text; *c; c++)
+        if (*c == '\n') *c = '|';
+    printf("%s: %s\n", label, text);
+}
+
+static int spawn_wait(pid_t pid)
+{
+    int status = -1;
+    if (waitpid(pid, &status, 0) != pid) return -1;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+}
+
+/* Starts sh -c script with the file actions; the exit status, or 1000 + the error posix_spawn returned. */
+static int run_shell(const char *script, posix_spawn_file_actions_t *actions)
+{
+    char *args[] = {"sh", "-c", (char *)script, 0};
+    pid_t pid;
+    int error = posix_spawn(&pid, "/bin/sh", actions, 0, args, environ);
+    return error ? 1000 + error : spawn_wait(pid);
+}
+
+/* review 1.78: a child whose standard input is a pipe the parent keeps open is reaped when it exits. */
+static int spawn_stdin_pipe(void)
+{
+    int ends[2];
+    pipe(ends);
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions, ends[0], 0);
+    int status = run_shell("exit 3", &actions);
+    printf("child with an open input pipe: status %d\n", status);
+    close(ends[0]);
+    close(ends[1]);
+    return 0;
+}
+
+/* review 1.78: each child is reaped once, and waitpid(-1) returns the child that exits first, also one started later. */
+static pid_t waited[2];
+static int wait_errors[2];
+
+static void *wait_for(void *argument)
+{
+    long index = (long)argument;
+    int status;
+    pid_t pid = waitpid(index == 2 ? -1 : waited[0], &status, 0);
+    if (index == 2) {
+        waited[1] = pid;
+        wait_errors[1] = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    } else if (pid < 0) {
+        wait_errors[index] = errno;
+    }
+    return 0;
+}
+
+static int spawn_wait_test(void)
+{
+    char *quick[] = {"sh", "-c", "sleep 0.3", 0}, *slow[] = {"sh", "-c", "sleep 2", 0}, *late[] = {"sh", "-c", "exit 7", 0};
+    pthread_t threads[2];
+    posix_spawn(&waited[0], "/bin/sh", 0, 0, quick, environ);
+    pthread_create(&threads[0], 0, wait_for, (void *)0);
+    pthread_create(&threads[1], 0, wait_for, (void *)1);
+    pthread_join(threads[0], 0);
+    pthread_join(threads[1], 0);
+    printf("two waits for one child: %s\n", wait_errors[0] + wait_errors[1] == ECHILD ? "one reaped it, one ECHILD" : "wrong");
+    pid_t first, second;
+    posix_spawn(&first, "/bin/sh", 0, 0, slow, environ);
+    pthread_create(&threads[0], 0, wait_for, (void *)2);
+    pause_ms(300);
+    posix_spawn(&second, "/bin/sh", 0, 0, late, environ);
+    pthread_join(threads[0], 0);
+    printf("waitpid(-1) reaped the later child first: %s, status %d\n", waited[1] == second ? "yes" : "no", wait_errors[1]);
+    printf("the earlier child: status %d\n", spawn_wait(first));
+    int status;
+    printf("no children left: %s\n", waitpid(-1, &status, WNOHANG) < 0 && errno == ECHILD ? "ECHILD" : "wrong");
+    return 0;
+}
+
+/* review 1.78 and 1.79: file actions in order, against the child's view of its descriptors. */
+static int spawn_actions(void)
+{
+    posix_spawn_file_actions_t actions;
+    /* Standard error duplicated from the first file, then standard output replaced: the first file stays open. */
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addopen(&actions, 1, "first.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    posix_spawn_file_actions_adddup2(&actions, 1, 2);
+    posix_spawn_file_actions_addopen(&actions, 1, "second.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    printf("open, dup2, open: status %d\n", run_shell("echo out; echo err >&2", &actions));
+    posix_spawn_file_actions_destroy(&actions);
+    show_file("  first.txt", "first.txt");
+    show_file("  second.txt", "second.txt");
+    /* A relative path opens in the directory an earlier chdir action chose. */
+    mkdir("sub", 0755);
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addchdir_np(&actions, "sub");
+    posix_spawn_file_actions_addopen(&actions, 1, "inside.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    printf("chdir, open: status %d\n", run_shell("echo inside", &actions));
+    posix_spawn_file_actions_destroy(&actions);
+    show_file("  sub/inside.txt", "sub/inside.txt");
+    /* dup2 from a descriptor an earlier action closed fails with EBADF. */
+    int spare = open("/dev/null", O_RDONLY);
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addclose(&actions, spare);
+    posix_spawn_file_actions_adddup2(&actions, spare, 1);
+    printf("close, dup2 from it: status %d\n", run_shell("echo unreachable", &actions));
+    posix_spawn_file_actions_destroy(&actions);
+    close(spare);
+    /* Standard output on a read-only file: the child's write fails, the parent carries on. */
+    close(open("readonly.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644));
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addopen(&actions, 1, "readonly.txt", O_RDONLY, 0);
+    printf("output to a read-only file: status %d\n", run_shell("echo lost 2>/dev/null; exit 4", &actions));
+    posix_spawn_file_actions_destroy(&actions);
+    /* An empty argument vector. */
+    char *none[] = {0};
+    pid_t pid;
+    int error = posix_spawn(&pid, "/bin/true", 0, 0, none, environ);
+    printf("empty argv: %s\n", error ? strerror(error) : spawn_wait(pid) == 0 ? "status 0" : "failed");
+    /* With standard input closed: the child inherits it closed, and a file opened for standard output does not take its place. */
+    close(0);
+    printf("closed input: status %d\n", run_shell("exit 5", 0));
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addopen(&actions, 1, "third.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    printf("closed input, open output: status %d\n", run_shell("echo third", &actions));
+    posix_spawn_file_actions_destroy(&actions);
+    show_file("  third.txt", "third.txt");
+    printf("parent's input still closed: %s\n", fcntl(0, F_GETFD) < 0 ? "yes" : "no");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) return 2;
@@ -241,6 +385,9 @@ int main(int argc, char **argv)
     if (!strcmp(name, "external-default")) return external_default();
     if (!strcmp(name, "tls-release")) return tls_release();
     if (!strcmp(name, "longjmp-mask")) return longjmp_mask();
+    if (!strcmp(name, "spawn-stdin-pipe")) return spawn_stdin_pipe();
+    if (!strcmp(name, "spawn-wait")) return spawn_wait_test();
+    if (!strcmp(name, "spawn-actions")) return spawn_actions();
     fprintf(stderr, "unknown check %s\n", name);
     return 2;
 }
