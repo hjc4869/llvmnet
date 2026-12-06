@@ -118,6 +118,29 @@ public sealed class ToolchainTests
         finally { Directory.Delete(directory, true); }
     }
 
+    /// <summary>A pack the restore found in a NuGet fallback folder is taken from there, not looked for in the global
+    /// packages folder, which project.assets.json lists first (review 1.34, TC-26).</summary>
+    [Fact]
+    public void RestoredPacksAreFoundInEveryPackagesFolder()
+    {
+        string directory = Directory.CreateTempSubdirectory("llvmnet-unit-").FullName;
+        try
+        {
+            string global = Directory.CreateDirectory(Path.Combine(directory, "global")).FullName;
+            string fallback = Directory.CreateDirectory(Path.Combine(directory, "fallback")).FullName;
+            string pack = Directory.CreateDirectory(Path.Combine(fallback, "microsoft.netcore.app.crossgen2.linux-x64", "10.0.15")).FullName;
+            string json = System.Text.Json.JsonSerializer.Serialize(new Dictionary<string, object>
+            {
+                ["packageFolders"] = new Dictionary<string, object> { [global + Path.DirectorySeparatorChar] = new(), [fallback + Path.DirectorySeparatorChar] = new() },
+                ["project"] = new { frameworks = new Dictionary<string, object> { ["net10.0"] = new { downloadDependencies = new[] { new { name = "Microsoft.NETCore.App.Crossgen2.linux-x64", version = "[10.0.15, 10.0.15]" } } } } },
+            });
+            using var assets = System.Text.Json.JsonDocument.Parse(json);
+            Assert.Equal(Path.GetFullPath(pack), Path.GetFullPath(Toolchain.RestoredPack(assets.RootElement, "Microsoft.NETCore.App.Crossgen2.linux-x64")!));
+            Assert.Null(Toolchain.RestoredPack(assets.RootElement, "Microsoft.NETCore.App.Runtime.linux-x64"));
+        }
+        finally { Directory.Delete(directory, true); }
+    }
+
     /// <summary>`--aot-instruction-set x86-64-v3` (PF-08) becomes ILC's x86-64-v3 level for x64 targets only.</summary>
     [Fact]
     public void X86V3AppliesToX64Targets()

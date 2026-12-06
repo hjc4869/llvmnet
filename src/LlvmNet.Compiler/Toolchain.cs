@@ -367,18 +367,9 @@ internal static class Toolchain
                 new XElement("add", new XAttribute("key", "llvmnet"), new XAttribute("value", source))))).Save(Path.Combine(project, "nuget.config"));
         int restored = Run(Dotnet, ["restore", Path.Combine(project, "ReadyToRun.csproj"), "--nologo", "-v", verbose ? "normal" : "quiet"], verbose);
         if (restored != 0 || DryRun) return restored;
-        // The restore records the packs it downloaded and the packages folder it put them in.
+        // The restore records the packs it downloaded and the packages folders it found them in.
         using var assets = System.Text.Json.JsonDocument.Parse(File.ReadAllText(Path.Combine(project, "obj", "project.assets.json")));
-        string packages = assets.RootElement.GetProperty("packageFolders").EnumerateObject().First().Name;
-        string Pack(string id)
-        {
-            foreach (var framework in assets.RootElement.GetProperty("project").GetProperty("frameworks").EnumerateObject())
-                if (framework.Value.TryGetProperty("downloadDependencies", out var downloads))
-                    foreach (var download in downloads.EnumerateArray())
-                        if (string.Equals(download.GetProperty("name").GetString(), id, StringComparison.OrdinalIgnoreCase))
-                            return Path.Combine(packages, id.ToLowerInvariant(), download.GetProperty("version").GetString()!.Trim('[', ']').Split(',')[0].Trim());
-            throw new InvalidOperationException($"ReadyToRun prerequisite missing: the restore did not provide {id}.");
-        }
+        string Pack(string id) => RestoredPack(assets.RootElement, id) ?? throw new InvalidOperationException($"ReadyToRun prerequisite missing: the restore did not provide {id}.");
         string crossgen = Path.Combine(Pack($"Microsoft.NETCore.App.Crossgen2.{RuntimeInformation.RuntimeIdentifier}"), "tools", OperatingSystem.IsWindows() ? "crossgen2.exe" : "crossgen2");
         string framework = Path.Combine(Pack($"Microsoft.NETCore.App.Runtime.{rid}"), "runtimes", rid, "lib", "net10.0");
         string directory = Path.GetDirectoryName(Path.GetFullPath(assembly))!;
@@ -399,6 +390,25 @@ internal static class Toolchain
         foreach (string file in Directory.EnumerateFiles(compiled))
             File.Copy(file, Path.Combine(directory, Path.GetFileName(file)), true);
         return 0;
+    }
+
+    /// <summary>
+    /// The directory of a pack a restore downloaded (a downloadDependencies entry of project.assets.json): in the global
+    /// packages folder or in a fallback folder that already had it, which the restore lists after it (review 1.34, TC-26).
+    /// </summary>
+    internal static string? RestoredPack(System.Text.Json.JsonElement assets, string id)
+    {
+        foreach (var framework in assets.GetProperty("project").GetProperty("frameworks").EnumerateObject())
+            if (framework.Value.TryGetProperty("downloadDependencies", out var downloads))
+                foreach (var download in downloads.EnumerateArray())
+                    if (string.Equals(download.GetProperty("name").GetString(), id, StringComparison.OrdinalIgnoreCase))
+                    {
+                        string version = download.GetProperty("version").GetString()!.Trim('[', ']').Split(',')[0].Trim();
+                        foreach (var folder in assets.GetProperty("packageFolders").EnumerateObject())
+                            if (Path.Combine(folder.Name, id.ToLowerInvariant(), version) is var pack && Directory.Exists(pack))
+                                return pack;
+                    }
+        return null;
     }
 
     /// <summary>The .NET 10 SDK, which NativeAOT and ReadyToRun builds restore their packages with.</summary>
