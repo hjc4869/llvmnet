@@ -191,6 +191,44 @@ static int tls_release(void)
     return 0;
 }
 
+/* review 1.77: leaving a handler with siglongjmp restores the mask sigsetjmp saved; with longjmp, which saves none,
+ * the handler's mask stays. */
+static sigjmp_buf signal_jump;
+static jmp_buf plain_jump;
+static void signal_jump_handler(int signal) { siglongjmp(signal_jump, 1); }
+static void plain_jump_handler(int signal) { longjmp(plain_jump, 1); }
+
+static void show_mask(const char *when)
+{
+    sigset_t current;
+    sigprocmask(SIG_SETMASK, 0, &current);
+    printf("%s: SIGUSR1 %d, SIGUSR2 %d\n", when, sigismember(&current, SIGUSR1), sigismember(&current, SIGUSR2));
+}
+
+static int longjmp_mask(void)
+{
+    sigset_t none, usr2;
+    sigemptyset(&none);
+    sigemptyset(&usr2);
+    sigaddset(&usr2, SIGUSR2);
+    sigprocmask(SIG_SETMASK, &usr2, 0);
+    signal(SIGUSR1, signal_jump_handler);
+    if (!sigsetjmp(signal_jump, 1)) {
+        sigprocmask(SIG_SETMASK, &none, 0);
+        raise(SIGUSR1);
+        printf("not reached\n");
+    }
+    show_mask("after siglongjmp");
+    sigprocmask(SIG_SETMASK, &none, 0);
+    signal(SIGUSR1, plain_jump_handler);
+    if (!_setjmp(plain_jump)) {
+        raise(SIGUSR1);
+        printf("not reached\n");
+    }
+    show_mask("after longjmp");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) return 2;
@@ -202,6 +240,7 @@ int main(int argc, char **argv)
     if (!strcmp(name, "external-mask")) return external_mask();
     if (!strcmp(name, "external-default")) return external_default();
     if (!strcmp(name, "tls-release")) return tls_release();
+    if (!strcmp(name, "longjmp-mask")) return longjmp_mask();
     fprintf(stderr, "unknown check %s\n", name);
     return 2;
 }

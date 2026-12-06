@@ -205,6 +205,9 @@ public static unsafe partial class HostSyscalls
         }
         ulong saved = blockedSignals;
         SetBlockedSignals(blockedSignals | action.Mask | ((action.Flags & NoDefer) == 0 ? Bit(signal) : 0));
+        // The mask is restored when the handler returns, as sigreturn does. A handler that leaves another way keeps its
+        // mask, or the one siglongjmp restored, as natively.
+        bool returned = false;
         try
         {
             if ((action.Flags & SA_SIGINFO) == 0)
@@ -222,8 +225,12 @@ public static unsafe partial class HostSyscalls
                 ((int*)information)[5] = UserId;
                 ((delegate* managed<int, nint, nint, void>)action.Handler)(signal, (nint)information, (nint)context);
             }
+            returned = true;
         }
-        finally { SetBlockedSignals(saved); }
+        finally
+        {
+            if (returned) SetBlockedSignals(saved);
+        }
         DeliverPending();
     }
 
