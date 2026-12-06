@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Runtime.InteropServices;
 using LlvmNet.Runtime;
 
@@ -87,6 +88,26 @@ public sealed unsafe partial class HostFilesTests
     {
         var time = new Linux.Timespec { Seconds = seconds, Nanoseconds = nanoseconds };
         Assert.Equal(TimeSpan.FromTicks(ticks), time.Duration);
+    }
+
+    /// <summary>Review 2.8: one failed read of /dev/urandom turned the device off for good, so every later call needed OpenSSL.</summary>
+    [Fact]
+    public void RandomDeviceSurvivesAPassingError()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        const BindingFlags Private = BindingFlags.NonPublic | BindingFlags.Static;
+        FieldInfo device = typeof(HostRandom).GetField("device", Private)!, unavailable = typeof(HostRandom).GetField("deviceUnavailable", Private)!;
+        object gate = typeof(HostRandom).GetField("gate", Private)!.GetValue(null)!;
+        lock (gate)
+        {
+            // Reading /proc/self/mem at address 0 fails with EIO, as a device read can for a moment.
+            (device.GetValue(null) as FileStream)?.Dispose();
+            device.SetValue(null, new FileStream("/proc/self/mem", FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 0));
+            HostRandom.Fill(new byte[16]);
+            Assert.False((bool)unavailable.GetValue(null)!);
+            HostRandom.Fill(new byte[16]);
+            Assert.Equal("/dev/urandom", (device.GetValue(null) as FileStream)?.Name);
+        }
     }
 
     [Theory]

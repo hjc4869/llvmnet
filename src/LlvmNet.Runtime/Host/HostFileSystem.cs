@@ -246,6 +246,12 @@ public static unsafe partial class HostSyscalls
         OpenFile? file = Lookup(descriptor);
         if (file is null || file.PathOnly) return -EBADF;
         if (file.Kind != FileKind.Directory) return -ENOTDIR;
+        // One listing and position per open directory, which threads reading or rewinding it at once share.
+        lock (file) return DirectoryEntries(file, buffer, count);
+    }
+
+    private static long DirectoryEntries(OpenFile file, byte* buffer, int count)
+    {
         if (file.Entries is null)
         {
             // Types come from the directory entries themselves, as readdir reports them, so listing a directory the

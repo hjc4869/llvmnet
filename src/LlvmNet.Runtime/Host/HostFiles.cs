@@ -18,11 +18,11 @@ public static unsafe partial class HostSyscalls
         internal readonly FileKind Kind = kind;
         internal readonly Stream? Stream = stream;
         internal readonly string? Path = path;
-        internal int Flags = flags;                 // access mode and status flags (O_APPEND, O_NONBLOCK)
+        internal int Flags = flags;                 // access mode and status flags (O_APPEND, O_NONBLOCK); changed under lock (this)
         internal Pipe? Pipe;                        // FileKind.Pipe: the buffer, and which end this is
         internal bool PipeWriter;
         internal int Console = -1;                  // FileKind.Console: 0, 1 or 2
-        internal List<(string Name, byte Type)>? Entries;
+        internal List<(string Name, byte Type)>? Entries;   // FileKind.Directory: the listing and position, under lock (this)
         internal int EntryIndex;
         internal int References = 1;
         internal bool CanRead => !PathOnly && (Flags & O_ACCMODE) != O_WRONLY;
@@ -342,11 +342,14 @@ public static unsafe partial class HostSyscalls
         if (file.Kind == FileKind.Directory)
         {
             // Directory offsets are entry positions, as getdents64 reports them in d_off (rewinddir, seekdir, telldir).
-            long entry = whence switch { SeekSet => offset, SeekCurrent => file.EntryIndex + offset, _ => -1 };
-            if (entry < 0) return -EINVAL;
-            if (entry == 0) file.Entries = null;
-            file.EntryIndex = (int)Math.Min(entry, int.MaxValue);
-            return entry;
+            lock (file)
+            {
+                long entry = whence switch { SeekSet => offset, SeekCurrent => file.EntryIndex + offset, _ => -1 };
+                if (entry < 0) return -EINVAL;
+                if (entry == 0) file.Entries = null;
+                file.EntryIndex = (int)Math.Min(entry, int.MaxValue);
+                return entry;
+            }
         }
         using FileStream? redirected = RedirectedFile(file);
         if ((redirected ?? file.Stream) is not { CanSeek: true } stream) return -ESPIPE;
@@ -452,7 +455,7 @@ public static unsafe partial class HostSyscalls
                 return file.Flags & ~O_CLOEXEC;
             case F_SETFL:
                 const int changeable = O_APPEND | O_NONBLOCK;
-                file.Flags = file.Flags & ~changeable | (int)argument & changeable;
+                lock (file) file.Flags = file.Flags & ~changeable | (int)argument & changeable;
                 return 0;
             case F_GETLK or F_OFD_GETLK:
                 *(short*)argument = Unlocked;                        // struct flock l_type: one process holds every lock
@@ -537,7 +540,8 @@ public static unsafe partial class HostSyscalls
                     : file.Stream is { CanSeek: true } stream ? (int)Math.Clamp(stream.Length - stream.Position, 0, int.MaxValue) : 0;
                 return 0;
             case FIONBIO:
-                file.Flags = *(int*)argument != 0 ? file.Flags | O_NONBLOCK : file.Flags & ~O_NONBLOCK;
+                bool nonBlocking = *(int*)argument != 0;
+                lock (file) file.Flags = nonBlocking ? file.Flags | O_NONBLOCK : file.Flags & ~O_NONBLOCK;
                 return 0;
             default:
                 return -ENOTTY;
@@ -819,39 +823,97 @@ public static unsafe partial class HostSyscalls
     {
         if (count is < 0 or > 1024 || timeout == InvalidTimeout) return -EINVAL;
         int words = (count + 63) / 64;
-        Span<ulong> wantRead = stackalloc ulong[words], wantWrite = stackalloc ulong[words];
+        Span<ulong> wanted = stackalloc ulong[words], canRead = stackalloc ulong[words], canWrite = stackalloc ulong[words];
         for (int word = 0; word < words; word++)
         {
-            wantRead[word] = read == null ? 0 : read[word];
-            wantWrite[word] = write == null ? 0 : write[word];
+            ulong inRange = count - word * 64 >= 64 ? ulong.MaxValue : (1UL << (count - word * 64)) - 1;
+            wanted[word] = ((read == null ? 0 : read[word]) | (write == null ? 0 : write[word]) | (exceptional == null ? 0 : exceptional[word])) & inRange;
         }
+        // Linux checks every descriptor in the sets before it waits and fails with EBADF, leaving the sets as they were.
+        for (int descriptor = 0; descriptor < count; descriptor++)
+            if ((wanted[descriptor / 64] & 1UL << (descriptor % 64)) != 0 && Lookup(descriptor) is null) return -EBADF;
         long deadline = timeout < 0 ? long.MaxValue : Stopwatch.GetTimestamp() + timeout * Stopwatch.Frequency / 1000;
+        int ready;
         lock (ioChanged)
             while (true)
             {
-                int ready = 0;
+                ready = 0;
+                canRead.Clear();
+                canWrite.Clear();
                 for (int descriptor = 0; descriptor < count; descriptor++)
                 {
+                    int word = descriptor / 64;
                     ulong bit = 1UL << (descriptor % 64);
-                    bool wantsRead = (wantRead[descriptor / 64] & bit) != 0, wantsWrite = (wantWrite[descriptor / 64] & bit) != 0;
-                    bool wantsException = exceptional != null && (exceptional[descriptor / 64] & bit) != 0;
-                    if (!wantsRead && !wantsWrite && !wantsException) continue;
+                    if ((wanted[word] & bit) == 0) continue;
                     short state = Readiness(descriptor, POLLIN | POLLOUT);
                     if (state == POLLNVAL) return -EBADF;
-                    bool canRead = wantsRead && (state & (POLLIN | POLLHUP | POLLERR)) != 0, canWrite = wantsWrite && (state & (POLLOUT | POLLERR)) != 0;
-                    if (read != null) read[descriptor / 64] = canRead ? read[descriptor / 64] | bit : read[descriptor / 64] & ~bit;
-                    if (write != null) write[descriptor / 64] = canWrite ? write[descriptor / 64] | bit : write[descriptor / 64] & ~bit;
-                    if (exceptional != null) exceptional[descriptor / 64] &= ~bit;
-                    ready += (canRead ? 1 : 0) + (canWrite ? 1 : 0);
+                    if (read != null && (read[word] & bit) != 0 && (state & (POLLIN | POLLHUP | POLLERR)) != 0) { canRead[word] |= bit; ready++; }
+                    if (write != null && (write[word] & bit) != 0 && (state & (POLLOUT | POLLERR)) != 0) { canWrite[word] |= bit; ready++; }
                 }
-                if (ready > 0 || timeout == 0) return ready;
-                if (!WaitForIo(deadline)) return 0;
-                for (int word = 0; word < words; word++)
-                {
-                    if (read != null) read[word] = wantRead[word];
-                    if (write != null) write[word] = wantWrite[word];
-                }
+                if (ready > 0 || timeout == 0 || !WaitForIo(deadline)) break;
             }
+        // Each set keeps its ready descriptors; exceptional conditions (out-of-band data) never occur on host files and pipes.
+        for (int word = 0; word < words; word++)
+        {
+            if (read != null) read[word] = canRead[word];
+            if (write != null) write[word] = canWrite[word];
+            if (exceptional != null) exceptional[word] = 0;
+        }
+        return ready;
+    }
+
+    // ppoll and pselect6 take a signal mask that holds during the wait. A pending signal it unblocks ends the call with
+    // EINTR after its handler ran, unless a descriptor is ready at once, as on Linux. Signals raised in the process are
+    // delivered on the raising thread, so none arrives during the wait itself.
+
+    private static long Ppoll(PollDescriptor* entries, int count, Timespec* timeout, ulong* mask, long maskSize)
+    {
+        int milliseconds = timeout == null ? -1 : MillisecondsFromTimespec(timeout);
+        if (mask == null || milliseconds == InvalidTimeout) return Poll(entries, count, milliseconds);
+        if (maskSize != sizeof(ulong)) return -EINVAL;
+        if (UnblocksPending(*mask))
+        {
+            long ready = Poll(entries, count, 0);
+            return ready != 0 ? ready : Interrupted(*mask);
+        }
+        ulong saved = BlockedSignals;
+        BlockedSignals = *mask;
+        try { return Poll(entries, count, milliseconds); }
+        finally { BlockedSignals = saved; }
+    }
+
+    /// <summary>pselect6; its sixth argument points to { const sigset_t *mask; size_t size; }.</summary>
+    private static long Pselect(int count, ulong* read, ulong* write, ulong* exceptional, Timespec* timeout, long* maskArgument)
+    {
+        int milliseconds = timeout == null ? -1 : MillisecondsFromTimespec(timeout);
+        ulong* mask = maskArgument == null ? null : (ulong*)maskArgument[0];
+        if (mask == null || milliseconds == InvalidTimeout) return Select(count, read, write, exceptional, milliseconds);
+        if (maskArgument[1] != sizeof(ulong)) return -EINVAL;
+        if (UnblocksPending(*mask))
+        {
+            long ready = Select(count, read, write, exceptional, 0);
+            return ready != 0 ? ready : Interrupted(*mask);
+        }
+        ulong saved = BlockedSignals;
+        BlockedSignals = *mask;
+        try { return Select(count, read, write, exceptional, milliseconds); }
+        finally { BlockedSignals = saved; }
+    }
+
+    private static bool UnblocksPending(ulong mask)
+    {
+        ulong pending;
+        PendingSignals(&pending);
+        return (pending & ~mask) != 0;
+    }
+
+    /// <summary>Runs the handlers of the pending signals <paramref name="mask"/> unblocks, with that mask in place, then restores the thread's mask.</summary>
+    private static long Interrupted(ulong mask)
+    {
+        ulong saved = BlockedSignals;
+        BlockedSignals = mask;
+        BlockedSignals = saved;
+        return -EINTR;
     }
 
     /// <summary>Waits on <see cref="ioChanged"/> (which the caller holds) until a change or the deadline; false at the deadline.</summary>

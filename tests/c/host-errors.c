@@ -820,6 +820,102 @@ static void process(void)
     CHECK("getrandom", getrandom(random, sizeof random, 0));
 }
 
+/* ppoll and pselect wait with the signal mask they are given: a pending signal it unblocks ends the call with EINTR after
+ * its handler ran, unless a descriptor is ready, and the thread's own mask is back afterwards. select checks every
+ * descriptor before it changes the sets. */
+static void masked_waits(void)
+{
+    int ends[2], other[2];
+    pipe(ends);
+    pipe(other);
+    struct sigaction action = {0};
+    action.sa_handler = handler;
+    sigaction(SIGUSR1, &action, 0);
+    sigset_t blocked, empty, current, pending;
+    sigemptyset(&blocked);
+    sigaddset(&blocked, SIGUSR1);
+    sigemptyset(&empty);
+    sigprocmask(SIG_BLOCK, &blocked, 0);
+    received = 0;
+    raise(SIGUSR1);
+    struct timespec zero = {0, 0};
+    struct pollfd entry = { .fd = ends[0], .events = POLLIN };
+    CHECK("ppoll with a mask that blocks the pending signal", ppoll(&entry, 1, &zero, &blocked));
+    CHECK("its handler has not run", received);
+    write(other[1], "x", 1);
+    struct pollfd ready = { .fd = other[0], .events = POLLIN };
+    CHECK("ppoll unblocking it with a ready descriptor", ppoll(&ready, 1, &zero, &empty));
+    sigpending(&pending);
+    FACT("the signal is still pending", sigismember(&pending, SIGUSR1));
+    CHECK("ppoll unblocking it", ppoll(&entry, 1, &zero, &empty));
+    CHECK("its handler ran", received);
+    sigprocmask(SIG_SETMASK, 0, &current);
+    FACT("SIGUSR1 is blocked again after ppoll", sigismember(&current, SIGUSR1));
+    CHECK("ppoll with a 4-byte mask", syscall(SYS_ppoll, &entry, 1, &zero, &empty, 4));
+    received = 0;
+    raise(SIGUSR1);
+    fd_set readable;
+    FD_ZERO(&readable);
+    FD_SET(ends[0], &readable);
+    CHECK("pselect unblocking a pending signal", pselect(ends[0] + 1, &readable, 0, 0, &zero, &empty));
+    CHECK("its handler ran", received);
+    sigprocmask(SIG_SETMASK, 0, &current);
+    FACT("SIGUSR1 is blocked again after pselect", sigismember(&current, SIGUSR1));
+    sigprocmask(SIG_UNBLOCK, &blocked, 0);
+    signal(SIGUSR1, SIG_DFL);
+    /* A closed descriptor after an open one: EBADF, and the open one stays in the set. */
+    int closed = other[1] + 1;
+    close(dup2(ends[0], closed));
+    fd_set readers, writers, exceptions;
+    FD_ZERO(&readers);
+    FD_ZERO(&writers);
+    FD_ZERO(&exceptions);
+    FD_SET(ends[0], &readers);
+    FD_SET(closed, &readers);
+    FD_SET(ends[1], &writers);
+    FD_SET(ends[0], &exceptions);
+    struct timeval none = {0, 0};
+    CHECK("select with a closed descriptor", select(closed + 1, &readers, &writers, &exceptions, &none));
+    FACT("the sets are unchanged", FD_ISSET(ends[0], &readers) && FD_ISSET(closed, &readers) && FD_ISSET(ends[1], &writers) && FD_ISSET(ends[0], &exceptions));
+    FD_CLR(closed, &readers);
+    CHECK("select on a writable pipe", select(closed + 1, &readers, &writers, &exceptions, &none));
+    FACT("only the writer is set", !FD_ISSET(ends[0], &readers) && FD_ISSET(ends[1], &writers) && !FD_ISSET(ends[0], &exceptions));
+    close(ends[0]);
+    close(ends[1]);
+    close(other[0]);
+    close(other[1]);
+}
+
+/* getdents64 and lseek on one directory descriptor from two threads at once. */
+static volatile int listing_over;
+static int listed_directory;
+
+static void *rewind_listing(void *argument)
+{
+    (void)argument;
+    while (!listing_over) lseek(listed_directory, 0, SEEK_SET);
+    return 0;
+}
+
+static void shared_listing(void)
+{
+    char entry[32], buffer[256];
+    mkdir("listed", 0755);
+    for (int index = 0; index < 100; index++) {
+        snprintf(entry, sizeof entry, "listed/f%03d", index);
+        close(open(entry, O_CREAT | O_WRONLY, 0644));
+    }
+    listed_directory = open("listed", O_RDONLY | O_DIRECTORY);
+    pthread_t thread;
+    pthread_create(&thread, 0, rewind_listing, 0);
+    long failures = 0;
+    for (int round = 0; round < 50000; round++) failures += syscall(SYS_getdents64, listed_directory, buffer, sizeof buffer) < 0;
+    listing_over = 1;
+    pthread_join(thread, 0);
+    close(listed_directory);
+    CHECK("getdents64 while another thread rewinds", failures);
+}
+
 static long long nanoseconds(void)
 {
     struct timespec now;
@@ -941,6 +1037,8 @@ int main(void)
     creation_modes();
     memory();
     process();
+    masked_waits();
+    shared_listing();
     clocks();
     loading();
     return 0;
