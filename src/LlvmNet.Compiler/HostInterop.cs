@@ -58,8 +58,9 @@ internal sealed class HostInterop : IDisposable
     /// What the native objects define and reference (SV-15). Their functions are called through thunks in the image's
     /// native library, which links them. Variables they read that the program defines, and variables they define that the
     /// program uses, live in that library, as for a kernel package (Driver.KernelDataSource), so that both use one copy.
-    /// A reference to a function of the program is an error: native code calls back only through function pointers. A
-    /// weak reference that nothing defines stays null, as the system linker leaves it (review 1.37).
+    /// A reference to a function of the program is an error: native code calls back only through function pointers, and
+    /// only from functions that keep the GC transition (--native-not-leaf, SA-15). A weak reference that nothing defines
+    /// stays null, as the system linker leaves it (review 1.37).
     /// </summary>
     private void ClassifyObjects()
     {
@@ -83,6 +84,10 @@ internal sealed class HostInterop : IDisposable
         }
         if (missing.Count != 0)
             throw new NotSupportedException($"native objects reference {string.Join(", ", missing.Take(8))}{(missing.Count > 8 ? $" and {missing.Count - 8} more" : "")}, which neither they, the program nor a system library defines.");
+        // A name the objects do not define is most likely misspelled; a link without native objects ignores the option,
+        // as build systems pass one set of link options to every program and configure probe (SA-15).
+        foreach (string name in options.NativeNotLeaf.Where(name => !objectFunctions.Contains(name)).Order(StringComparer.Ordinal))
+            compiler.Warning($"--native-not-leaf={name} names no function of the native objects; it has no effect.");
         for (nint global = Llvm.LLVMGetFirstGlobal(module); global != 0; global = Llvm.LLVMGetNextGlobal(global))
             if (Llvm.LLVMGetInitializer(global) == 0 && objectData.Contains(Llvm.Name(global))) sharedData.Add(Llvm.Name(global));
     }
@@ -155,10 +160,12 @@ internal sealed class HostInterop : IDisposable
             ? Enumerable.Range(0, (int)Llvm.LLVMCountParams(function)).Select(index => Llvm.LLVMTypeOf(Llvm.LLVMGetParam(function, (uint)index))).ToArray()
             : Enumerable.Range(0, (int)Llvm.LLVMGetNumArgOperands(call)).Select(index => Llvm.LLVMTypeOf(Llvm.LLVMGetOperand(call, (uint)index))).ToArray();
         if (indirect && !assembly) parameters = [.. parameters, Llvm.LLVMTypeOf(Llvm.LLVMGetCalledValue(call))];
+        bool direct = !indirect && objectFunctions.Contains(symbol) && Forwardable(function, call, signature, parameters);
+        // Every call site is checked, before the cache: each may pass a function of its own (SA-15).
+        if (direct && call != 0 && !options.NativeNotLeaf.Contains(symbol)) RejectCallbacks(symbol, call);
         string key = symbol + ":" + Llvm.PrintType(signature) + ":" + string.Join(",", parameters.Select(Llvm.PrintType)) + ":" + CallAbi(function, call);
         if (wrappers.TryGetValue(key, out MethodInfo? cached)) return cached;
-        if (!indirect && objectFunctions.Contains(symbol) && Direct(function, call, signature, parameters) is MethodInfo direct)
-            return wrappers[key] = direct;
+        if (direct) return wrappers[key] = Direct(function, signature, parameters);
         string exportName = "llvmnet_host_" + wrappers.Count;
         Llvm.AddNativeThunk(shim, function, call, exportName);
         Type returnType = compiler.Types.Return(Llvm.LLVMGetReturnType(signature));
@@ -230,12 +237,11 @@ internal sealed class HostInterop : IDisposable
     }
 
     /// <summary>
-    /// A direct call of a native object's function whose parameters and result are 32- or 64-bit integers, pointers, float
-    /// or double (SV-15): a forwarder in the native library that tail-calls it, and a P/Invoke of the forwarder without
-    /// the GC transition, as kernels are leaf functions (docs/user/native-kernels.md). Other signatures, calls whose type
-    /// differs from the function's and calling conventions other than C's go through a thunk (review 1.28).
+    /// Whether a call of a native object's function, or its address, goes through a forwarder (<see cref="Direct"/>): its
+    /// parameters and result are 32- or 64-bit integers, pointers, float or double (SV-15). Other signatures, calls whose
+    /// type differs from the function's and calling conventions other than C's go through a thunk (review 1.28).
     /// </summary>
-    private MethodInfo? Direct(nint function, nint call, nint signature, nint[] parameters)
+    private static bool Forwardable(nint function, nint call, nint signature, nint[] parameters)
     {
         static bool Scalar(nint type, bool result) => TypeSystem.Kind(type) switch
         {
@@ -245,16 +251,60 @@ internal sealed class HostInterop : IDisposable
             _ => false
         };
         if (Llvm.LLVMIsFunctionVarArg(signature) != 0 || !Scalar(Llvm.LLVMGetReturnType(signature), true) || !parameters.All(type => Scalar(type, false)))
-            return null;
+            return false;
         if (call != 0 && (Llvm.LLVMGetCalledFunctionType(call) != signature || Llvm.LLVMGetInstructionCallConv(call) != 0) || Llvm.LLVMGetFunctionCallConv(function) != 0)
-            return null;
+            return false;
         for (uint index = 0; index <= parameters.Length; index++)
             foreach (string memory in MemoryAttributes)
             {
                 uint kind = Llvm.LLVMGetEnumAttributeKindForName(memory, (nuint)memory.Length);
                 if (Llvm.LLVMGetEnumAttributeAtIndex(function, index, kind) != 0 || call != 0 && Llvm.LLVMGetCallSiteEnumAttribute(call, index, kind) != 0)
-                    return null;
+                    return false;
             }
+        return true;
+    }
+
+    /// <summary>
+    /// Rejects a call that passes a function to a leaf, a native object's function called without the GC transition
+    /// (SA-15): native code that calls the function back enters the program in cooperative mode, which aborts the process
+    /// ("attempted to call a UnmanagedCallersOnly method from managed code"). --native-not-leaf keeps the transition for
+    /// the functions it names. A function stored for a later call, or passed through memory, is not seen here.
+    /// </summary>
+    private void RejectCallbacks(string symbol, nint call)
+    {
+        for (uint index = 0; index < Llvm.LLVMGetNumArgOperands(call); index++)
+        {
+            nint callback = PassedFunction(Llvm.LLVMGetOperand(call, index));
+            if (callback == 0) continue;
+            string source = options.NativeObjects.First(native => native.Functions.Contains(symbol)).Source, name = Llvm.Demangle(Llvm.Name(callback));
+            string passed = Llvm.LLVMIsDeclaration(callback) == 0 ? $"{name}, a function of the program" : $"a pointer to {name}, which native code calls through the program";
+            throw new NotSupportedException($"{symbol}, a function of native object {source}, is passed {passed}: native objects' functions are called without .NET's GC transition, and one that calls back into the program aborts the process. Link with --native-not-leaf={symbol} to keep the transition for {symbol}.");
+        }
+    }
+
+    /// <summary>
+    /// The function a call argument points to, through aliases and constant expressions, when translated code gives native
+    /// code its address as a callback into the program (<see cref="ValueEmitter"/>): any function but an undefined weak one
+    /// (null) and a system library's variadic one (its native address); otherwise 0.
+    /// </summary>
+    private nint PassedFunction(nint value)
+    {
+        if (Llvm.LLVMIsAGlobalAlias(value) != 0) return PassedFunction(Llvm.LLVMAliasGetAliasee(value));
+        if (Llvm.LLVMIsAFunction(value) != 0)
+            return compiler.IsUndefinedWeak(value) || IsSystem(value) && Llvm.LLVMIsFunctionVarArg(Llvm.LLVMGlobalGetValueType(value)) != 0 ? 0 : value;
+        if (Llvm.LLVMIsAConstantExpr(value) != 0)
+            for (int index = 0; index < Llvm.LLVMGetNumOperands(value); index++)
+                if (PassedFunction(Llvm.LLVMGetOperand(value, (uint)index)) is nint function and not 0) return function;
+        return 0;
+    }
+
+    /// <summary>
+    /// A call of a native object's function that <see cref="Forwardable"/> accepts: a forwarder in the native library that
+    /// tail-calls it, and a P/Invoke of the forwarder without the GC transition, as kernels are leaf functions
+    /// (docs/user/native-kernels.md), unless --native-not-leaf names it (SA-15).
+    /// </summary>
+    private MethodInfo Direct(nint function, nint signature, nint[] parameters)
+    {
         string symbol = Llvm.Name(function), forwarder = "llvmnet_object_" + symbol;
         if (directs.TryGetValue(symbol, out MethodInfo? existing)) return existing;
         Llvm.AddNativeForwarder(shim, function, forwarder);
@@ -264,7 +314,8 @@ internal sealed class HostInterop : IDisposable
         MethodBuilder native = holder.DefinePInvokeMethod(forwarder, LibraryName, forwarder,
             MethodAttributes.Private | MethodAttributes.Static | MethodAttributes.PinvokeImpl, CallingConventions.Standard, result, types, CallingConvention.Cdecl, CharSet.Ansi);
         native.SetImplementationFlags(MethodImplAttributes.PreserveSig);
-        native.SetCustomAttribute(new CustomAttributeBuilder(typeof(SuppressGCTransitionAttribute).GetConstructor(Type.EmptyTypes)!, []));
+        if (!options.NativeNotLeaf.Contains(symbol))
+            native.SetCustomAttribute(new CustomAttributeBuilder(typeof(SuppressGCTransitionAttribute).GetConstructor(Type.EmptyTypes)!, []));
         // A function pointer to the kernel is the wrapper's, as for other native functions.
         MethodBuilder wrapper = holder.DefineMethod("__object_" + symbol, MethodAttributes.Assembly | MethodAttributes.Static, result, types);
         wrapper.SetImplementationFlags(MethodImplAttributes.AggressiveInlining);

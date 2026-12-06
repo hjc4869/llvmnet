@@ -8,6 +8,8 @@ public sealed class DriverTests
     [InlineData("--aot-debug", "input.c")]
     [InlineData("--runtime=invalid", "input.c")]
     [InlineData("--runtime=portable", "--system-library", "libc.so.6", "input.c")]
+    [InlineData("--runtime=portable", "--native-not-leaf=call_cb", "input.c")]
+    [InlineData("--runtime=system", "--native-not-leaf=", "input.c")]
     [InlineData("--runtime=system", "--nativeaot", "--runtime-id", "win-x64", "input.c")]
     [InlineData("--aot-instruction-set", "fastest", "input.c")]
     public void InvalidCombinationsAreRejected(params string[] arguments) =>
@@ -176,6 +178,15 @@ public sealed class DriverTests
     {
         var invocation = new Invocation(DriverOptions.Parse(["--runtime=system", "--system-library", library, "input.c"]), "clang");
         Assert.Equal(path ? Path.GetFullPath(library) : library, Assert.Single(invocation.Options.SystemLibraries));
+    }
+
+    /// <summary>--native-not-leaf names native objects' functions that keep the GC transition, in either spelling and
+    /// as often as given (SA-15).</summary>
+    [Fact]
+    public void NativeNotLeafCollectsItsSymbols()
+    {
+        var invocation = new Invocation(DriverOptions.Parse(["--runtime=system", "--native-not-leaf=call_cb", "--native-not-leaf", "dsp_wait", "--native-not-leaf=call_cb", "input.c"]), "clang");
+        Assert.Equal(["call_cb", "dsp_wait"], invocation.Options.NativeNotLeaf.Order(StringComparer.Ordinal));
     }
 
     /// <summary>A joined-and-separate option reaches the frontend as the two arguments it was given (review 1.11, TC-26).</summary>
