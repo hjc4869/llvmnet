@@ -17,7 +17,7 @@ namespace LlvmNet;
 /// libllvmnet-llvm, or unset for LlvmNet.Llvm.dll beside the compiler when it is there and the native libraries
 /// otherwise. scripts/selfhost/build-library.sh builds the library; `llvmnet --print-llvm-imports` names its roots.
 /// </remarks>
-internal static unsafe partial class LlvmManaged
+internal static unsafe class LlvmManaged
 {
     internal const string LibraryFileName = "LlvmNet.Llvm.dll";
 
@@ -219,7 +219,6 @@ internal static unsafe partial class LlvmManaged
     internal static nint LLVMGetInlineAsmConstraintString;
     internal static nint LLVMIsAFunction;
     internal static nint LLVMGetConstOpcode;
-    internal static nint LLVMConstRealGetDouble;
     internal static nint LLVMGetAggregateElement;
     internal static nint LLVMCountIncoming;
     internal static nint LLVMGetIncomingValue;

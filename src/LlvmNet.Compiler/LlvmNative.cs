@@ -110,7 +110,6 @@ internal static unsafe class LlvmNative
     [DllImport(Llvm.Library, EntryPoint = "LLVMGetInlineAsmConstraintString")] internal static extern nint LLVMGetInlineAsmConstraintString(nint value, out nuint length);
     [DllImport(Llvm.Library, EntryPoint = "LLVMIsAFunction")] internal static extern nint LLVMIsAFunction(nint value);
     [DllImport(Llvm.Library, EntryPoint = "LLVMGetConstOpcode")] internal static extern int LLVMGetConstOpcode(nint value);
-    [DllImport(Llvm.Library, EntryPoint = "LLVMConstRealGetDouble")] internal static extern double LLVMConstRealGetDouble(nint value, out int losesInfo);
     [DllImport(Llvm.Library, EntryPoint = "LLVMGetAggregateElement")] internal static extern nint LLVMGetAggregateElement(nint value, uint index);
     [DllImport(Llvm.Library, EntryPoint = "LLVMCountIncoming")] internal static extern uint LLVMCountIncoming(nint phi);
     [DllImport(Llvm.Library, EntryPoint = "LLVMGetIncomingValue")] internal static extern nint LLVMGetIncomingValue(nint phi, uint index);

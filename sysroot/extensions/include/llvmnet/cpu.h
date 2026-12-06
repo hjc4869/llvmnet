@@ -47,8 +47,8 @@ extern "C" {
  * say so and as compositions elsewhere. */
 uint64_t llvmnet_cpu_features(void);
 
-/* 1 when the running host has a library of the native kernel package NAME, 0 otherwise; kernel packages are not
- * implemented yet, so 0 for every name. */
+/* 1 when the program links the native kernel package NAME and it has a library for the running host, 0 otherwise
+ * (docs/user/native-kernels.md). */
 int llvmnet_native_kernels(const char *name);
 
 #ifdef __cplusplus

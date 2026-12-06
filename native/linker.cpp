@@ -89,11 +89,10 @@ extern "C" unsigned llvmnet_lower_constrained_fp(LLVMModuleRef handle);
 // so system links keep their fork calls as they are (review 1.2).
 static void wrapLargeMicrotasks(llvm::Module &module)
 {
-    static const struct { const char *name; unsigned firstArgument; } forks[] = {
-        {"__kmpc_fork_call", 3}, {"__kmpc_fork_call_if", 4}, {"__kmpc_fork_teams", 3}};
+    static const char *const forks[] = {"__kmpc_fork_call", "__kmpc_fork_call_if", "__kmpc_fork_teams"};
     llvm::Type *pointer = llvm::PointerType::getUnqual(module.getContext());
-    for (const auto &fork : forks) {
-        llvm::Function *entry = module.getFunction(fork.name);
+    for (const char *fork : forks) {
+        llvm::Function *entry = module.getFunction(fork);
         if (!entry)
             continue;
         std::vector<llvm::CallBase *> calls;

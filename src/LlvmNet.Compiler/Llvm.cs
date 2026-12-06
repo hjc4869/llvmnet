@@ -346,13 +346,6 @@ internal static unsafe class Llvm
     }
     internal static nint LLVMIsAFunction(nint value) => LlvmManaged.Active ? ((delegate*<nint, nint>)LlvmManaged.LLVMIsAFunction)(value) : LlvmNative.LLVMIsAFunction(value);
     internal static int LLVMGetConstOpcode(nint value) => LlvmManaged.Active ? ((delegate*<nint, int>)LlvmManaged.LLVMGetConstOpcode)(value) : LlvmNative.LLVMGetConstOpcode(value);
-    internal static double LLVMConstRealGetDouble(nint value, out int losesInfo)
-    {
-        if (!LlvmManaged.Active) return LlvmNative.LLVMConstRealGetDouble(value, out losesInfo);
-        losesInfo = default;
-        fixed (int* losesInfoPointer = &losesInfo)
-            return ((delegate*<nint, nint, double>)LlvmManaged.LLVMConstRealGetDouble)(value, (nint)losesInfoPointer);
-    }
     internal static nint LLVMGetAggregateElement(nint value, uint index) => LlvmManaged.Active ? ((delegate*<nint, uint, nint>)LlvmManaged.LLVMGetAggregateElement)(value, index) : LlvmNative.LLVMGetAggregateElement(value, index);
     internal static uint LLVMCountIncoming(nint phi) => LlvmManaged.Active ? ((delegate*<nint, uint>)LlvmManaged.LLVMCountIncoming)(phi) : LlvmNative.LLVMCountIncoming(phi);
     internal static nint LLVMGetIncomingValue(nint phi, uint index) => LlvmManaged.Active ? ((delegate*<nint, uint, nint>)LlvmManaged.LLVMGetIncomingValue)(phi, index) : LlvmNative.LLVMGetIncomingValue(phi, index);
