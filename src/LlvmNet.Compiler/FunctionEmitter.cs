@@ -1214,31 +1214,48 @@ internal sealed class FunctionEmitter : ValueEmitter
         Il.Emit(OpCodes.Ldloca, result);
         Il.Emit(OpCodes.Conv_I);
         Offset(Types.Offset(type, 1));
+        // The clauses in their order, as the personality tries them (review 1.41): a run of catch clauses is one
+        // Selector call, the type id of the first that matches; a filter is a Filter call, negative when the exception
+        // violates it. The first nonzero result is the selector; with none, it is 0 (a cleanup).
         uint count = Llvm.LLVMGetNumClauses(instruction);
         nint[] clauses = Enumerable.Range(0, checked((int)count)).Select(index => Llvm.LLVMGetClause(instruction, (uint)index)).ToArray();
-        nint[] catches = clauses.Where(clause => TypeSystem.Kind(Llvm.LLVMTypeOf(clause)) == 12).ToArray();
-        Il.Emit(OpCodes.Ldloc, currentException);
-        Il.Emit(OpCodes.Ldc_I4, catches.Length);
-        Il.Emit(OpCodes.Newarr, typeof(nint));
-        for (int index = 0; index < catches.Length; index++)
-        {
-            Il.Emit(OpCodes.Dup);
-            Il.Emit(OpCodes.Ldc_I4, index);
-            Load(catches[index]);
-            Il.Emit(OpCodes.Stelem_I);
-        }
-        Il.Emit(OpCodes.Call, typeof(Cxx).GetMethod(nameof(Cxx.Selector))!);
         LocalBuilder selector = Il.DeclareLocal(typeof(int));
-        Il.Emit(OpCodes.Stloc, selector);
         Label selected = Il.DefineLabel();
-        foreach (nint clause in clauses.Where(clause => TypeSystem.Kind(Llvm.LLVMTypeOf(clause)) != 12))
+        if (clauses.Length == 0)
         {
+            Il.Emit(OpCodes.Ldc_I4_0);
+            Il.Emit(OpCodes.Stloc, selector);
+        }
+        for (int start = 0; start < clauses.Length;)
+        {
+            if (start > 0)
+            {
+                Il.Emit(OpCodes.Ldloc, selector);
+                Il.Emit(OpCodes.Brtrue, selected);
+            }
+            Il.Emit(OpCodes.Ldloc, currentException);
+            if (TypeSystem.Kind(Llvm.LLVMTypeOf(clauses[start])) == 12)
+            {
+                int end = start;
+                while (end < clauses.Length && TypeSystem.Kind(Llvm.LLVMTypeOf(clauses[end])) == 12) end++;
+                Il.Emit(OpCodes.Ldc_I4, end - start);
+                Il.Emit(OpCodes.Newarr, typeof(nint));
+                for (int index = start; index < end; index++)
+                {
+                    Il.Emit(OpCodes.Dup);
+                    Il.Emit(OpCodes.Ldc_I4, index - start);
+                    Load(clauses[index]);
+                    Il.Emit(OpCodes.Stelem_I);
+                }
+                Il.Emit(OpCodes.Call, typeof(Cxx).GetMethod(nameof(Cxx.Selector))!);
+                Il.Emit(OpCodes.Stloc, selector);
+                start = end;
+                continue;
+            }
+            nint clause = clauses[start++];
             nint filterType = Llvm.LLVMTypeOf(clause);
             if (TypeSystem.Kind(filterType) != 11 || TypeSystem.Kind(Llvm.LLVMGetElementType(filterType)) != 12)
                 throw new NotSupportedException($"Unsupported C++ exception filter: {Llvm.Print(clause)}");
-            Il.Emit(OpCodes.Ldloc, selector);
-            Il.Emit(OpCodes.Brtrue, selected);
-            Il.Emit(OpCodes.Ldloc, currentException);
             int length = checked((int)Llvm.LLVMGetArrayLength2(filterType));
             Il.Emit(OpCodes.Ldc_I4, length);
             Il.Emit(OpCodes.Newarr, typeof(nint));
