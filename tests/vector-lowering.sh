@@ -103,10 +103,10 @@ fi
 # vectorizer's loops (masks built by insertelement chains, early exits) as native computes them.
 "$llvmnet" --runtime=portable --vector-lowering=scalar "$test_output/shifts.bc" -o "$test_output/shifts-scalar.dll"
 dotnet "$test_output/shifts-scalar.dll"
-# Element accesses at variable indices out of range and of i128, and loads and stores of vectors with padding (BE-49):
-# with the scalar lowering they go through the vector's memory and must stay inside it.
+# Element accesses at variable indices out of range and of i128, loads and stores of vectors with padding, and vector
+# constants that global initializers read (BE-49): with the scalar lowering they go through the vector's memory.
 for runtime in portable system; do
-    for name in vector-element-index vector-padded-memory; do
+    for name in vector-element-index vector-padded-memory global-vector-bitcast; do
         tag_ir "$runtime" "$root/tests/ir/$name.ll" "$test_output/$name-$runtime.bc"
         "$llvmnet" --runtime="$runtime" --vector-lowering=scalar "$test_output/$name-$runtime.bc" -o "$test_output/$name-$runtime.dll"
         dotnet "$test_output/$name-$runtime.dll"

@@ -49,6 +49,7 @@ internal sealed class CilCompiler(CompilerOptions options)
     internal static string CilSignature(Type returnType, IEnumerable<Type> parameters) =>
         $"{returnType.Name}({string.Join(",", parameters.Select(parameter => parameter.Name))})";
     private readonly Dictionary<nint, FieldBuilder> constants = [];
+    private ILGenerator? constantInitializer;
     private readonly List<(MethodBuilder Method, int Offset, Type ReturnType, Type[] Parameters)> indirectCalls = [];
     private TypeBuilder? calliHelper;
     private readonly Dictionary<string, MethodBuilder> calliStubs = [];
@@ -630,6 +631,14 @@ internal sealed class CilCompiler(CompilerOptions options)
         {
             field = AddressField($"__constant{constants.Count}", threadLocal: false);
             constants[value] = field;
+            // Registered while the initializer fills the globals: a relocation that reads an aggregate constant from
+            // memory, as a bitcast of a vector constant does under the scalar lowering. The constant is allocated and
+            // filled there, before the relocation reads it; both leave the evaluation stack as they found it (BE-49).
+            if (constantInitializer is ILGenerator il)
+            {
+                AllocateGlobal(il, Llvm.LLVMTypeOf(value), field, 0);
+                InitializeGlobal(il, value, field);
+            }
         }
         return field;
     }
@@ -894,18 +903,21 @@ internal sealed class CilCompiler(CompilerOptions options)
                 il.Emit(OpCodes.Stsfld, field);
             }
             else
-                Allocate(Llvm.LLVMGlobalGetValueType(global), field, checked((int)Llvm.LLVMGetAlignment(global)));
+                AllocateGlobal(il, Llvm.LLVMGlobalGetValueType(global), field, checked((int)Llvm.LLVMGetAlignment(global)));
         }
-        foreach ((nint value, FieldBuilder field) in constants)
-            Allocate(Llvm.LLVMTypeOf(value), field, 0);
+        nint[] registered = [.. constants.Keys];
+        foreach (nint value in registered)
+            AllocateGlobal(il, Llvm.LLVMTypeOf(value), constants[value], 0);
+        constantInitializer = il;
         foreach ((nint global, FieldBuilder field) in Globals)
             if (Llvm.LLVMGetInitializer(global) != 0 && !ThreadGlobals.ContainsKey(global))
             {
                 try { InitializeGlobal(il, Llvm.LLVMGetInitializer(global), field); }
                 catch (Exception error) { throw CompilationError.InGlobal(error, global); }
             }
-        foreach ((nint value, FieldBuilder field) in constants)
-            InitializeGlobal(il, value, field);
+        foreach (nint value in registered)
+            InitializeGlobal(il, value, constants[value]);
+        constantInitializer = null;
         // Before any translated code runs, so pointers taken anywhere resolve to their methods (PF-13).
         foreach ((nint function, (MethodInfo identity, MethodInfo target)) in AddressTaken)
         {
@@ -971,14 +983,14 @@ internal sealed class CilCompiler(CompilerOptions options)
             }
             return functions.OrderBy(item => item.Priority).Select(item => item.Function);
         }
+    }
 
-        void Allocate(nint type, FieldBuilder field, int alignment)
-        {
-            il.Emit(OpCodes.Ldc_I8, Types.Size(type));
-            il.Emit(OpCodes.Ldc_I4, Math.Max(alignment, Types.Alignment(type)));
-            il.Emit(OpCodes.Call, typeof(Memory).GetMethod(nameof(Memory.AllocateGlobal))!);
-            il.Emit(OpCodes.Stsfld, field);
-        }
+    private void AllocateGlobal(ILGenerator il, nint type, FieldBuilder field, int alignment)
+    {
+        il.Emit(OpCodes.Ldc_I8, Types.Size(type));
+        il.Emit(OpCodes.Ldc_I4, Math.Max(alignment, Types.Alignment(type)));
+        il.Emit(OpCodes.Call, typeof(Memory).GetMethod(nameof(Memory.AllocateGlobal))!);
+        il.Emit(OpCodes.Stsfld, field);
     }
 
     private void InitializeGlobal(ILGenerator il, nint value, FieldBuilder field)
