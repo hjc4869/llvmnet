@@ -474,17 +474,28 @@ public static unsafe class Cxx
         if (handle == 0) throw new InvalidOperationException("Cannot rethrow an empty C++ exception_ptr.");
         throw new CxxException((CxxException)GCHandle.FromIntPtr(handle).Target!);
     }
+    /// <summary>The type of an exception_ptr's exception, or null for an empty one (which libstdc++ does not check).</summary>
     [CExport("_ZNKSt15__exception_ptr13exception_ptr20__cxa_exception_typeEv")]
-    public static nint ExceptionPointerType(nint pointer) => ((CxxException)GCHandle.FromIntPtr(*(nint*)pointer).Target!).TypeInfo;
+    public static nint ExceptionPointerType(nint pointer)
+    {
+        nint handle = *(nint*)pointer;
+        return handle == 0 ? 0 : ((CxxException)GCHandle.FromIntPtr(handle).Target!).TypeInfo;
+    }
 
     private static void ReleaseException(CxxException exception)
     {
         CxxException primary = exception.Primary;
         if (Interlocked.Decrement(ref primary.References) != 0) return;
         primaries.TryRemove(primary.Object, out _);
-        if (primary.Destructor != 0) InvokeDestructor(primary.Destructor, primary.Object);
-        FreeException(primary.Object);
-        GCHandle.FromIntPtr(primary.Handle).Free();
+        try
+        {
+            if (primary.Destructor != 0) InvokeDestructor(primary.Destructor, primary.Object);
+        }
+        finally
+        {
+            FreeException(primary.Object);
+            GCHandle.FromIntPtr(primary.Handle).Free();
+        }
     }
 
     [CExport("__cxa_begin_catch")]

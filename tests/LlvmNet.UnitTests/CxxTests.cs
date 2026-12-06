@@ -54,6 +54,48 @@ public sealed unsafe class CxxTests
     }
 
     [Fact]
+    public void EmptyExceptionPointerHasNoType()
+    {
+        // Review 1.67: libstdc++'s exception_ptr::__cxa_exception_type() on a default-constructed exception_ptr.
+        nint empty = 0;
+        Assert.Equal(0, Cxx.ExceptionPointerType((nint)(&empty)));
+    }
+
+    [Fact]
+    public void ThrowingExceptionDestructorStillFreesTheException()
+    {
+        // Review 1.67: the exception's memory and GC handle are released even when its destructor throws.
+        nint identity = (nint)NativeMemory.Alloc(1);
+        nint slot = (nint)NativeMemory.AllocZeroed(8);
+        try
+        {
+            SystemAbi.RegisterCallback(identity, (nint)(delegate* managed<nint, void>)&ThrowingDestructor);
+            WeakReference exception = Raise(identity, slot);
+            Assert.Throws<InvalidOperationException>(() => Cxx.ExceptionPointerRelease(slot));
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+            Assert.False(exception.IsAlive);
+        }
+        finally
+        {
+            NativeMemory.Free((void*)identity);
+            NativeMemory.Free((void*)slot);
+        }
+    }
+
+    private static void ThrowingDestructor(nint value) => throw new InvalidOperationException("destructor");
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static WeakReference Raise(nint destructor, nint slot)
+    {
+        nint value = Cxx.AllocateException(8);
+        nint handle = Cxx.InitializePrimaryException(value, Cxx.Global("_ZTIi"), destructor);
+        Cxx.ConstructExceptionPointer(slot, value);
+        return new WeakReference(GCHandle.FromIntPtr(handle).Target);
+    }
+
+    [Fact]
     public void AbortedGuardLetsTheNextCallerInitialize()
     {
         nint guard = (nint)NativeMemory.AllocZeroed(8);
