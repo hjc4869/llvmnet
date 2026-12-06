@@ -185,15 +185,17 @@ internal sealed class TypeSystem : IDisposable
     }
 
     /// <summary>A value type of <paramref name="size"/> bytes, rounded up to 16, for a block of memory in a method's frame:
-    /// a local whose address the method takes (PF-24).</summary>
+    /// a local whose address the method takes (PF-24). Its 8-byte field gives it the 8-byte alignment that frame slots
+    /// count on (FunctionEmitter.SlotAddress), which RyuJIT gives every local of 8 bytes or more on 64-bit targets anyway,
+    /// but ECMA-335 promises only a type's own alignment (BE-49).</summary>
     internal Type Block(int size)
     {
         size = checked((size + 15) & -16);
         if (!blocks.TryGetValue(size, out Type? block))
         {
             TypeBuilder builder = module.DefineType($"__Block{size}", TypeAttributes.Public | TypeAttributes.Sealed | TypeAttributes.ExplicitLayout,
-                typeof(ValueType), PackingSize.Size1, size);
-            builder.DefineField("Data", typeof(byte), FieldAttributes.Public).SetOffset(0);
+                typeof(ValueType), PackingSize.Size8, size);
+            builder.DefineField("Data", typeof(long), FieldAttributes.Public).SetOffset(0);
             blocks[size] = block = builder.CreateType()!;
         }
         return block;
