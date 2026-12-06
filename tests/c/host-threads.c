@@ -408,6 +408,31 @@ static int cancel_disabled(void)
     return 0;
 }
 
+/* review 1.94: C++ thread_local destructors run at thread exit even when every pthread key is taken. */
+extern int __cxa_thread_atexit_impl(void (*)(void *), void *, void *);
+extern void *__dso_handle __attribute__((weak));
+static int destructor_ran;
+static void thread_destructor(void *object) { destructor_ran = *(int *)object; }
+
+static void *register_destructor(void *unused)
+{
+    static int value = 42;
+    __cxa_thread_atexit_impl(thread_destructor, &value, &__dso_handle);
+    return 0;
+}
+
+static int thread_atexit_keys(void)
+{
+    pthread_key_t key;
+    int keys = 0;
+    while (keys < 4096 && pthread_key_create(&key, 0) == 0) keys++;
+    pthread_t thread;
+    pthread_create(&thread, 0, register_destructor, 0);
+    pthread_join(thread, 0);
+    printf("thread_local destructor with every key taken: %d\n", destructor_ran);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) return 2;
@@ -424,6 +449,7 @@ int main(int argc, char **argv)
     if (!strcmp(name, "spawn-wait")) return spawn_wait_test();
     if (!strcmp(name, "spawn-actions")) return spawn_actions();
     if (!strcmp(name, "cancel-disabled")) return cancel_disabled();
+    if (!strcmp(name, "thread-atexit-keys")) return thread_atexit_keys();
     fprintf(stderr, "unknown check %s\n", name);
     return 2;
 }
