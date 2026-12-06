@@ -79,7 +79,8 @@ extern "C" __attribute__((visibility("default"))) unsigned llvmnet_narrow_vector
             if (!truncation && instruction->getOpcode() == llvm::Instruction::LShr && instruction->getOperand(0) == cast &&
                 llvm::isa<llvm::ConstantInt>(instruction->getOperand(1)) && instruction->hasOneUse() &&
                 llvm::isa<llvm::TruncInst>(*instruction->user_begin())) {
-                shift = llvm::cast<llvm::ConstantInt>(instruction->getOperand(1))->getZExtValue();
+                // A shift of 2^64 or more saturates and is skipped below, as is any shift past the vector (review 1.13).
+                shift = llvm::cast<llvm::ConstantInt>(instruction->getOperand(1))->getValue().getLimitedValue();
                 truncation = llvm::cast<llvm::TruncInst>(*instruction->user_begin());
             }
             if (truncation) {
@@ -149,6 +150,28 @@ extern "C" __attribute__((visibility("default"))) unsigned llvmnet_fuse_multiply
     return fused;
 }
 
+// A struct index of a GEP as a number: a constant, or a vector splatting one; null otherwise.
+static llvm::ConstantInt *fieldNumber(llvm::Value *operand)
+{
+    auto *field = llvm::dyn_cast<llvm::Constant>(operand);
+    if (field != nullptr && field->getType()->isVectorTy())
+        field = field->getSplatValue();
+    return llvm::dyn_cast_or_null<llvm::ConstantInt>(field);
+}
+
+// Whether a GEP is a fixed-width vector GEP whose struct indices are numbers (review 1.12): a scalable vector GEP is left
+// for the translator to reject.
+static bool expandable(llvm::GetElementPtrInst *gep)
+{
+    if (!llvm::isa<llvm::FixedVectorType>(gep->getType()))
+        return false;
+    auto step = llvm::gep_type_begin(gep);
+    for (auto index = gep->idx_begin(); index != gep->idx_end(); ++index, ++step)
+        if (step.getStructTypeOrNull() != nullptr && fieldNumber(*index) == nullptr)
+            return false;
+    return true;
+}
+
 // Vector getelementptrs, which the loop vectorizer's runtime alias checks and gathers make (getelementptr i8, <2 x ptr>
 // %bounds, i64 1), as integer arithmetic on the addresses: ptrtoint of the base (a scalar base splatted), plus each
 // index sign-extended to 64 bits and scaled by its element size (a shift for a power of two), plus the field offsets of
@@ -163,7 +186,7 @@ extern "C" __attribute__((visibility("default"))) unsigned llvmnet_expand_vector
     for (auto &function : *module)
         for (auto &block : function)
             for (auto &instruction : block)
-                if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(&instruction); gep != nullptr && gep->getType()->isVectorTy())
+                if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(&instruction); gep != nullptr && expandable(gep))
                     geps.push_back(gep);
     for (auto *gep : geps) {
         llvm::IRBuilder<> builder(gep);
@@ -177,15 +200,14 @@ extern "C" __attribute__((visibility("default"))) unsigned llvmnet_expand_vector
         for (auto index = gep->idx_begin(); index != gep->idx_end(); ++index, ++step) {
             llvm::Value *operand = *index;
             if (llvm::StructType *structure = step.getStructTypeOrNull()) {
-                auto *field = llvm::cast<llvm::Constant>(operand);
-                if (field->getType()->isVectorTy()) field = field->getSplatValue();
-                constant += layout.getStructLayout(structure)->getElementOffset(llvm::cast<llvm::ConstantInt>(field)->getZExtValue());
+                constant += layout.getStructLayout(structure)->getElementOffset(fieldNumber(operand)->getZExtValue());
                 continue;
             }
             uint64_t stride = step.getSequentialElementStride(layout).getFixedValue();
             if (stride == 0) continue;
             if (auto *number = llvm::dyn_cast<llvm::ConstantInt>(operand)) {
-                constant += number->getSExtValue() * stride;
+                // An index is sign-extended or truncated to the 64 bits of an address, as in a GEP (review 1.12).
+                constant += static_cast<uint64_t>(number->getValue().sextOrTrunc(64).getSExtValue()) * stride;
                 continue;
             }
             llvm::Value *offset = builder.CreateSExtOrTrunc(splat(operand), addresses);
