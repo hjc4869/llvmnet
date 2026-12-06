@@ -7,9 +7,55 @@ namespace LlvmNet.Runtime;
 /// <summary>Paths, metadata, directories and links.</summary>
 public static unsafe partial class HostSyscalls
 {
-    private static int fileCreationMask = 0x12;        // umask 022
+    private static int fileCreationMask = -1;          // the program's umask; until it sets one, the host process's
 
-    private static long SetFileCreationMask(int mask) => Interlocked.Exchange(ref fileCreationMask, mask & 0x1ff);
+    /// <summary>
+    /// The umask the host process runs with, which the host's kernel applies to every file and directory the layer
+    /// creates. Linux reports it in /proc/self/status; elsewhere it is unknown (null).
+    /// </summary>
+    private static class HostFileCreationMask
+    {
+        internal static readonly int? Value = Read();
+
+        private static int? Read()
+        {
+            if (!OperatingSystem.IsLinux()) return null;
+            try
+            {
+                foreach (string line in File.ReadLines("/proc/self/status"))
+                    if (line.StartsWith("Umask:", StringComparison.Ordinal)) return Convert.ToInt32(line[6..].Trim(), 8) & 0x1ff;
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or FormatException) { }
+            return null;
+        }
+    }
+
+    /// <summary>The program's umask: the host process's until the program sets one, as a native program inherits it (022 where unknown).</summary>
+    private static int FileCreationMask
+    {
+        get
+        {
+            int mask = Volatile.Read(ref fileCreationMask);
+            if (mask >= 0) return mask;
+            Interlocked.CompareExchange(ref fileCreationMask, HostFileCreationMask.Value ?? 0x12, -1);
+            return Volatile.Read(ref fileCreationMask);
+        }
+    }
+
+    private static long SetFileCreationMask(int mask)
+    {
+        _ = FileCreationMask;
+        return Interlocked.Exchange(ref fileCreationMask, mask & 0x1ff);
+    }
+
+    /// <summary>The mode bits a file or directory the program creates with <paramref name="mode"/> gets.</summary>
+    private static UnixFileMode CreationMode(int mode) => (UnixFileMode)(mode & 0x1ff & ~FileCreationMask);
+
+    /// <summary>
+    /// Whether a file or directory just created with <paramref name="mode"/> lost bits to the host's umask on top of the
+    /// program's, so the layer must set its mode again (review 1.87: umask(0) then open 0666 made 0644).
+    /// </summary>
+    private static bool HostUmaskCut(UnixFileMode mode) => HostFileCreationMask.Value is not int host || ((int)mode & host) != 0;
 
     /// <summary>The entry itself when <paramref name="path"/> is a symbolic link (dangling or not), otherwise null.</summary>
     private static FileSystemInfo? SymbolicLinkAt(string path)
@@ -138,7 +184,12 @@ public static unsafe partial class HostSyscalls
                 stat->Modification = stat->Change = Timespec.From(File.GetLastWriteTimeUtc(stream.SafeFileHandle));
                 return 0;
             }
-            else path = file.Path;
+            else
+            {
+                path = file.Path;
+                // O_PATH with O_NOFOLLOW opens a symbolic link itself, which fstat describes.
+                if ((file.Flags & (O_PATH | O_NOFOLLOW)) == (O_PATH | O_NOFOLLOW)) flags |= AT_SYMLINK_NOFOLLOW;
+            }
         }
         else path = Resolve(directory, pathPointer);
         if (OpenDevice(path, O_RDONLY) is OpenFile device)
@@ -193,7 +244,7 @@ public static unsafe partial class HostSyscalls
     private static long DirectoryEntries(int descriptor, byte* buffer, int count)
     {
         OpenFile? file = Lookup(descriptor);
-        if (file is null) return -EBADF;
+        if (file is null || file.PathOnly) return -EBADF;
         if (file.Kind != FileKind.Directory) return -ENOTDIR;
         if (file.Entries is null)
         {
@@ -238,7 +289,12 @@ public static unsafe partial class HostSyscalls
         if (end is PathEnd.Dot or PathEnd.DotDot || File.Exists(path) || Directory.Exists(path) || SymbolicLinkAt(path) is not null) return -EEXIST;
         if (!Directory.Exists(Path.GetDirectoryName(path))) return Missing(path);
         if (OperatingSystem.IsWindows()) Directory.CreateDirectory(path);
-        else Directory.CreateDirectory(path, (UnixFileMode)(mode & 0x1ff & ~fileCreationMask));
+        else
+        {
+            UnixFileMode created = CreationMode(mode);
+            Directory.CreateDirectory(path, created);
+            if (HostUmaskCut(created)) File.SetUnixFileMode(path, created);
+        }
         return 0;
     }
 
@@ -337,14 +393,23 @@ public static unsafe partial class HostSyscalls
         return length;
     }
 
-    /// <summary>The path behind a descriptor (null path) or a path argument; null with <paramref name="error"/> set otherwise.</summary>
-    private static string? PathOf(int directory, nint pathPointer, out long error)
+    /// <summary>
+    /// The path behind a descriptor (null path) or a path argument; null with <paramref name="error"/> set otherwise. An
+    /// O_PATH descriptor serves only the calls that take one (<paramref name="pathOnly"/>); futimens fails on it with EBADF.
+    /// </summary>
+    /// <remarks>
+    /// fchmod and fchown take O_PATH descriptors although Linux refuses them with EBADF: musl retries them through
+    /// /proc/self/fd/N, which succeeds on Linux, but in portable mode that path names a descriptor of the .NET process,
+    /// not the program's. Acting on the descriptor's file gives what a musl program on Linux gets.
+    /// </remarks>
+    private static string? PathOf(int directory, nint pathPointer, out long error, bool pathOnly = false)
     {
         error = 0;
         if (pathPointer != 0) return Resolve(directory, pathPointer);
         OpenFile? file = Lookup(directory);
-        if (file?.Path is null) error = file is null ? -EBADF : -EINVAL;
-        return file?.Path;
+        if (file is null || file.PathOnly && !pathOnly) error = -EBADF;
+        else if (file.Path is null) error = -EINVAL;
+        return error == 0 ? file!.Path : null;
     }
 
     private static long ChangeMode(int directory, nint pathPointer, int mode)
@@ -355,7 +420,7 @@ public static unsafe partial class HostSyscalls
                 File.SetUnixFileMode(stream.SafeFileHandle, (UnixFileMode)(mode & 0xfff));
                 return 0;
             }
-        string? path = PathOf(directory, pathPointer, out long error);
+        string? path = PathOf(directory, pathPointer, out long error, pathOnly: true);
         if (path is null) return error;
         if (Target(path) is not FileSystemInfo info) return Unreachable(path);
         if (OperatingSystem.IsWindows())
@@ -367,7 +432,7 @@ public static unsafe partial class HostSyscalls
     /// <summary>Ownership cannot change: every file belongs to the one user and group.</summary>
     private static long ChangeOwner(int directory, nint pathPointer, int user, int group)
     {
-        string? path = PathOf(directory, pathPointer, out long error);
+        string? path = PathOf(directory, pathPointer, out long error, pathOnly: true);
         if (path is null) return error;
         if (Target(path) is null && SymbolicLinkAt(path) is null) return Missing(path);
         return user is -1 or UserId && group is -1 or GroupId ? 0 : -EPERM;
@@ -444,7 +509,7 @@ public static unsafe partial class HostSyscalls
     /// <summary>statfs and fstatfs from the .NET drive that holds the path; the file-system type is reported as 0 (unknown).</summary>
     private static long FileSystemStatusOf(int directory, nint pathPointer, FileSystemStatus* status)
     {
-        string? path = PathOf(directory, pathPointer, out long error);
+        string? path = PathOf(directory, pathPointer, out long error, pathOnly: true);
         if (path is null) return error == -EINVAL ? FillUnknown(status) : error;
         if (Target(path) is null) return Unreachable(path);
         DriveInfo? drive = DriveInfo.GetDrives().Where(candidate => path.StartsWith(candidate.RootDirectory.FullName, StringComparison.Ordinal))

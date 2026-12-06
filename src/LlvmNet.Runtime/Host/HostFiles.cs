@@ -25,8 +25,11 @@ public static unsafe partial class HostSyscalls
         internal List<(string Name, byte Type)>? Entries;
         internal int EntryIndex;
         internal int References = 1;
-        internal bool CanRead => (Flags & O_PATH) == 0 && (Flags & O_ACCMODE) != O_WRONLY;
-        internal bool CanWrite => (Flags & O_PATH) == 0 && (Flags & O_ACCMODE) != O_RDONLY;
+        internal bool CanRead => !PathOnly && (Flags & O_ACCMODE) != O_WRONLY;
+        internal bool CanWrite => !PathOnly && (Flags & O_ACCMODE) != O_RDONLY;
+        // An O_PATH descriptor serves only fstat, fstatfs, fchdir, the *at calls, dup, close and fcntl's descriptor
+        // flags; every other call fails on it with EBADF, as on Linux.
+        internal bool PathOnly => (Flags & O_PATH) != 0;
         internal bool NonBlocking => (Flags & O_NONBLOCK) != 0;
         internal bool Terminal => Console switch
         {
@@ -335,7 +338,7 @@ public static unsafe partial class HostSyscalls
         const int SeekSet = 0, SeekCurrent = 1, SeekEnd = 2, SeekData = 3, SeekHole = 4;
         using FileHold held = Hold(descriptor);
         OpenFile? file = held.File;
-        if (file is null) return -EBADF;
+        if (file is null || file.PathOnly) return -EBADF;
         if (file.Kind == FileKind.Directory)
         {
             // Directory offsets are entry positions, as getdents64 reports them in d_off (rewinddir, seekdir, telldir).
@@ -431,6 +434,7 @@ public static unsafe partial class HostSyscalls
         lock (gate) entry = descriptors.GetValueOrDefault(descriptor);
         if (entry is null) return -EBADF;
         OpenFile file = entry.File;
+        if (file.PathOnly && command is not (F_DUPFD or F_DUPFD_CLOEXEC or F_GETFD or F_SETFD or F_GETFL)) return -EBADF;
         switch (command)
         {
             case F_DUPFD or F_DUPFD_CLOEXEC:
@@ -468,7 +472,7 @@ public static unsafe partial class HostSyscalls
     {
         using FileHold held = Hold(descriptor);
         OpenFile? file = held.File;
-        if (file is null) return -EBADF;
+        if (file is null || file.PathOnly) return -EBADF;
         if (file.Stream is FileStream stream) stream.Flush(true);
         else if (file.Kind is FileKind.Pipe or FileKind.Console) return -EINVAL;
         return 0;
@@ -478,7 +482,7 @@ public static unsafe partial class HostSyscalls
     {
         using FileHold held = Hold(descriptor);
         OpenFile? file = held.File;
-        if (file is null) return -EBADF;
+        if (file is null || file.PathOnly) return -EBADF;
         if (file.Stream is not FileStream stream || !file.CanWrite || length < 0) return -EINVAL;
         lock (stream)
         {
@@ -507,7 +511,7 @@ public static unsafe partial class HostSyscalls
     {
         using FileHold held = Hold(descriptor);
         OpenFile? file = held.File;
-        if (file is null) return -EBADF;
+        if (file is null || file.PathOnly) return -EBADF;
         switch (request)
         {
             case TIOCGWINSZ:
@@ -564,9 +568,11 @@ public static unsafe partial class HostSyscalls
         if (SymbolicLinkAt(path) is not null)
         {
             if (create && exclusive) return -EEXIST;
-            if ((flags & O_NOFOLLOW) != 0 && (flags & O_PATH) == 0) return -ELOOP;
+            // O_NOFOLLOW refuses a final link, except that O_PATH opens the link itself.
+            if ((flags & O_NOFOLLOW) != 0)
+                return (flags & O_PATH) == 0 ? -ELOOP : (flags & O_DIRECTORY) != 0 ? -ENOTDIR : Install(new OpenFile(FileKind.Regular, null, path, flags), closeOnExec);
             // Everything below looks at what the link leads to (a file it creates, ELOOP for a loop).
-            if ((flags & O_NOFOLLOW) == 0) path = FinalPath(path);
+            path = FinalPath(path);
         }
         if (Directory.Exists(path))
         {
@@ -592,8 +598,11 @@ public static unsafe partial class HostSyscalls
         // .NET refuses to create or truncate a file it opens only for reading; POSIX allows it, so open the stream for
         // reading and writing. The descriptor still reads only: OpenFile checks reads and writes against flags.
         if (options.Access == FileAccess.Read && options.Mode is FileMode.Create or FileMode.CreateNew or FileMode.Truncate) options.Access = FileAccess.ReadWrite;
-        if (create && !OperatingSystem.IsWindows()) options.UnixCreateMode = (UnixFileMode)(mode & 0x1ff & ~fileCreationMask);
-        return Install(new OpenFile(FileKind.Regular, new FileStream(path, options), path, flags & ~O_CREAT & ~O_EXCL & ~O_TRUNC), closeOnExec);
+        if (create && !OperatingSystem.IsWindows()) options.UnixCreateMode = CreationMode(mode);
+        var stream = new FileStream(path, options);
+        if (!OperatingSystem.IsWindows() && !exists && options.UnixCreateMode is UnixFileMode created && HostUmaskCut(created))
+            File.SetUnixFileMode(stream.SafeFileHandle, created);
+        return Install(new OpenFile(FileKind.Regular, stream, path, flags & ~O_CREAT & ~O_EXCL & ~O_TRUNC), closeOnExec);
     }
 
     /// <summary>

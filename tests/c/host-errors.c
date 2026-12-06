@@ -16,12 +16,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/random.h>
 #include <sys/resource.h>
 #include <sys/select.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
@@ -85,8 +87,14 @@ static void write_file(const char *path, const char *text)
 static void files(void)
 {
     char buffer[64];
+    struct stat metadata;
     write_file("file", "abcdef");
     mkdir("dir", 0755);
+    /* Both runs inherit one umask from the shell. */
+    stat("file", &metadata);
+    printf("%-44s %o\n", "fopen mode under the inherited umask", (unsigned)(metadata.st_mode & 07777));
+    stat("dir", &metadata);
+    printf("%-44s %o\n", "mkdir 0755 under the inherited umask", (unsigned)(metadata.st_mode & 07777));
     CHECK("open missing", open("missing", O_RDONLY));
     CHECK("open directory for writing", open("dir", O_WRONLY));
     CHECK("open below a file", open("file/x", O_RDONLY));
@@ -151,7 +159,6 @@ static void files(void)
     CHECK("ftruncate negative", ftruncate(updater, -1));
     close(updater);
     CHECK("truncate path to 3", truncate("file", 3));
-    struct stat metadata;
     stat("file", &metadata);
     CHECK("size after truncate", metadata.st_size);
     /* sendfile and copy_file_range, which std::filesystem::copy_file uses. */
@@ -648,6 +655,79 @@ static void paths(void)
     chdir("..");
 }
 
+/* An O_PATH descriptor names a file without opening it: fstat, fstatfs, fchdir, dup and fcntl's descriptor flags take it,
+ * every other call fails with EBADF. With O_NOFOLLOW it names a symbolic link itself. (fchmod and fchown are left out:
+ * musl retries them through /proc/self/fd and succeeds, glibc fails with EBADF.) */
+static void path_descriptors(void)
+{
+    struct stat metadata;
+    struct statfs volume;
+    char buffer[64];
+    int count, descriptor;
+    mkdir("opath", 0755);
+    write_file("opath/file", "abc");
+    symlink("file", "opath/link");
+    symlink("dir", "opath/dirlink");
+    symlink("nowhere", "opath/dangling");
+    mkdir("opath/dir", 0755);
+    descriptor = open("opath/dangling", O_PATH | O_NOFOLLOW);
+    CHECK("O_PATH|O_NOFOLLOW on a dangling link", descriptor >= 0 ? close(descriptor) : -1);
+    CHECK("O_PATH|O_NOFOLLOW|O_DIRECTORY on a link", open("opath/dirlink", O_PATH | O_NOFOLLOW | O_DIRECTORY));
+    descriptor = open("opath/dirlink", O_PATH | O_NOFOLLOW);
+    CHECK("fstat of an O_PATH link is the link", fstat(descriptor, &metadata) == 0 ? (long)S_ISLNK(metadata.st_mode) : -1);
+    CHECK("fchdir to an O_PATH link", fchdir(descriptor));
+    close(descriptor);
+    descriptor = open("opath/dir", O_PATH);
+    CHECK("getdents64 on an O_PATH directory", syscall(SYS_getdents64, descriptor, buffer, sizeof buffer));
+    CHECK("fstatfs on an O_PATH directory", fstatfs(descriptor, &volume));
+    CHECK("fchdir to an O_PATH directory", fchdir(descriptor));
+    chdir("../..");
+    close(descriptor);
+    descriptor = open("opath/file", O_PATH);
+    CHECK("fstat on O_PATH", fstat(descriptor, &metadata) == 0 ? (long)metadata.st_size : -1);
+    CHECK("read on O_PATH", read(descriptor, buffer, 1));
+    CHECK("write on O_PATH", write(descriptor, "x", 1));
+    CHECK("lseek on O_PATH", lseek(descriptor, 0, SEEK_SET));
+    CHECK("futimens on O_PATH", futimens(descriptor, 0));
+    CHECK("fsync on O_PATH", fsync(descriptor));
+    CHECK("syncfs on O_PATH", syncfs(descriptor));
+    CHECK("ioctl FIONREAD on O_PATH", ioctl(descriptor, FIONREAD, &count));
+    CHECK("ftruncate on O_PATH", ftruncate(descriptor, 0));
+    CHECK("fallocate on O_PATH", fallocate(descriptor, 0, 0, 10));
+    CHECK("flock on O_PATH", flock(descriptor, LOCK_SH));
+    CHECK("posix_fadvise on O_PATH", -posix_fadvise(descriptor, 0, 0, POSIX_FADV_NORMAL));
+    CHECK("fcntl F_GETFL on O_PATH has O_PATH", (fcntl(descriptor, F_GETFL) & O_PATH) != 0);
+    CHECK("fcntl F_SETFD on O_PATH", fcntl(descriptor, F_SETFD, FD_CLOEXEC));
+    CHECK("fcntl F_SETFL on O_PATH", fcntl(descriptor, F_SETFL, O_NONBLOCK));
+    CHECK("fcntl F_SETLK on O_PATH", fcntl(descriptor, F_SETLK, &(struct flock){ .l_type = F_RDLCK }));
+    count = dup(descriptor);
+    CHECK("dup on O_PATH", count >= 0 ? close(count) : -1);
+    close(descriptor);
+    CHECK("syncfs on a closed descriptor", syncfs(descriptor));
+}
+
+/* A created file or directory gets the requested mode less the program's umask, whatever the host's own umask is. */
+static void creation_modes(void)
+{
+    struct stat metadata;
+    mode_t inherited = umask(0);
+    close(open("mode-0666", O_WRONLY | O_CREAT, 0666));
+    mkdir("mode-0777", 0777);
+    umask(077);
+    close(open("mode-077", O_WRONLY | O_CREAT, 0666));
+    umask(022);
+    close(open("mode-022", O_WRONLY | O_CREAT, 0666));
+    stat("mode-0666", &metadata);
+    printf("%-44s %o\n", "umask 0: open 0666", (unsigned)(metadata.st_mode & 07777));
+    stat("mode-0777", &metadata);
+    printf("%-44s %o\n", "umask 0: mkdir 0777", (unsigned)(metadata.st_mode & 07777));
+    stat("mode-077", &metadata);
+    printf("%-44s %o\n", "umask 077: open 0666", (unsigned)(metadata.st_mode & 07777));
+    stat("mode-022", &metadata);
+    printf("%-44s %o\n", "umask 022: open 0666", (unsigned)(metadata.st_mode & 07777));
+    CHECK("umask returns the previous mask", umask(inherited));
+}
+
 static void memory(void)
 {
     char *anonymous = mmap(0, 1 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -857,6 +937,8 @@ int main(void)
     concurrent_descriptors();
     filesystem();
     paths();
+    path_descriptors();
+    creation_modes();
     memory();
     process();
     clocks();

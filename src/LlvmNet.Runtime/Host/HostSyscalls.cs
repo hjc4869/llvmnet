@@ -113,13 +113,14 @@ public static unsafe partial class HostSyscalls
                 Linux.Syscall.Tgkill => SendSignal((int)b, (int)c),
                 Linux.Syscall.Uname => Name((byte*)a),
                 Linux.Syscall.Fcntl => FileControl((int)a, (int)b, c),
-                Linux.Syscall.Flock => Lookup((int)a) is null ? -EBADF : 0,   // advisory locks always succeed in one process
+                Linux.Syscall.Flock => Lookup((int)a) is { PathOnly: false } ? 0 : -EBADF,   // advisory locks always succeed in one process
                 Linux.Syscall.Fsync or Linux.Syscall.Fdatasync => Flush((int)a),
-                Linux.Syscall.Sync or Linux.Syscall.Syncfs => 0,
+                Linux.Syscall.Sync => 0,
+                Linux.Syscall.Syncfs => Lookup((int)a) is { PathOnly: false } ? 0 : -EBADF,
                 Linux.Syscall.Truncate => TruncatePath((nint)a, b),
                 Linux.Syscall.Ftruncate => Truncate((int)a, b),
                 Linux.Syscall.Fallocate => Allocate((int)a, (int)b, c, d),
-                Linux.Syscall.Fadvise64 => Lookup((int)a) is null ? -EBADF : 0,
+                Linux.Syscall.Fadvise64 => Lookup((int)a) is { PathOnly: false } ? 0 : -EBADF,
                 Linux.Syscall.Getcwd => CurrentDirectory((byte*)a, b),
                 Linux.Syscall.Chdir => ChangeDirectory((nint)a),
                 Linux.Syscall.Fchdir => ChangeDirectory((int)a),
