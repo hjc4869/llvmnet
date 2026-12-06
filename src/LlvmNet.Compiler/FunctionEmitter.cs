@@ -773,10 +773,24 @@ internal sealed class FunctionEmitter : ValueEmitter
         Il.Emit(OpCodes.Stloc, copy);
         Il.Emit(OpCodes.Ldloca, copy);
         Il.Emit(OpCodes.Conv_I);
-        Load(Llvm.LLVMGetOperand(value, insert ? 2u : 1u));
+        // The lane index, of any width, unsigned; one out of range gives poison (LangRef), and lane 0 keeps the access
+        // inside the copy, as native code clamps the index (review 1.44). Clang marks every function optnone at -O0,
+        // which the scalarizer leaves alone, so variable indices reach here with --vector-lowering=scalar.
+        nint position = Llvm.LLVMGetOperand(value, insert ? 2u : 1u);
+        Load(position);
+        if (TypeSystem.Width(Llvm.LLVMTypeOf(position)) > 64) Il.Emit(OpCodes.Call, typeof(WideInteger).GetMethod(nameof(WideInteger.Low))!);
+        Il.Emit(OpCodes.Conv_U8);
+        LocalBuilder index = Scratch(typeof(ulong));
+        Il.Emit(OpCodes.Stloc, index);
+        Il.Emit(OpCodes.Ldloc, index);
+        Il.Emit(OpCodes.Ldloc, index);
+        Il.Emit(OpCodes.Ldc_I8, (long)Llvm.LLVMGetVectorSize(vectorType));
+        Il.Emit(OpCodes.Clt_Un);
+        Il.Emit(OpCodes.Conv_U8);
+        Il.Emit(OpCodes.Neg);
+        Il.Emit(OpCodes.And);
         if (width > 0 && width is not (8 or 16 or 32 or 64 or 128))
         {
-            Il.Emit(OpCodes.Conv_I8);
             if (insert)
             {
                 Load(Llvm.LLVMGetOperand(value, 1));

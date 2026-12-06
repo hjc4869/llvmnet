@@ -103,6 +103,13 @@ fi
 # vectorizer's loops (masks built by insertelement chains, early exits) as native computes them.
 "$llvmnet" --runtime=portable --vector-lowering=scalar "$test_output/shifts.bc" -o "$test_output/shifts-scalar.dll"
 dotnet "$test_output/shifts-scalar.dll"
+# Element accesses at variable indices out of range and of i128 (BE-49): with the scalar lowering they go through the
+# vector's memory and must stay inside it.
+for runtime in portable system; do
+    tag_ir "$runtime" "$root/tests/ir/vector-element-index.ll" "$test_output/element-index-$runtime.bc"
+    "$llvmnet" --runtime="$runtime" --vector-lowering=scalar "$test_output/element-index-$runtime.bc" -o "$test_output/element-index-$runtime.dll"
+    dotnet "$test_output/element-index-$runtime.dll"
+done
 clang-22 -O3 "$root/tests/c/vector-loops.c" -o "$test_output/loops-native"
 "$llvmnet" --runtime=portable -O3 --vector-lowering=scalar "$root/tests/c/vector-loops.c" -o "$test_output/loops-scalar.dll"
 dotnet "$test_output/loops-scalar.dll" | diff -u <("$test_output/loops-native") -
