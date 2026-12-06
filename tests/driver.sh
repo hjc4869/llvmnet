@@ -76,6 +76,13 @@ result=0
 env -u LLVMNET_DOTNET DOTNET_ROOT="$output/no-runtime" "$root/bin/llvmnet" --version >/dev/null 2>"$output/no-runtime.txt" || result=$?
 test "$result" -eq 150
 grep -q 'no-runtime/dotnet has no runtime$' "$output/no-runtime.txt"
+# With -v anywhere, an option without effect gets a note, also linker options read before -v (TC-26, review 1.37).
+"$root/bin/llvmnet" -Wl,--enable-new-dtags "$root/tests/c/link-library.c" -v -fsyntax-only 2>"$output/notes.txt"
+grep -q "^llvmnet: note: option '-Wl,--enable-new-dtags' has no effect" "$output/notes.txt"
+# The color options are read from response files too (TC-26, review 1.37).
+printf -- '-fcolor-diagnostics\n' >"$output/colors.rsp"
+"$root/bin/llvmnet" @"$output/colors.rsp" -rdynamic "$root/tests/c/link-library.c" 2>"$output/colors.txt" || true
+grep -q $'^\e\[1mllvmnet: \e\[0;1;31merror: ' "$output/colors.txt"
 # An @ argument that names no file stays as it is, as for Clang and GCC (TC-26, review 4.13).
 rm -f "$output/@out.o"
 "$root/bin/llvmnet" -c "$root/tests/c/link-library.c" -o "$output/@out.o"

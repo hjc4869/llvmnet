@@ -101,6 +101,8 @@ internal sealed class Invocation
     internal bool VectorWidthGiven { get; private set; }
     /// <summary>The highest level an x86 feature flag names in portable mode, and the flag, applied after the parse.</summary>
     private (string Level, string Flag)? isaAlias;
+    /// <summary>Where the notes on options without effect go: with -v only.</summary>
+    private readonly Diagnostics? notes;
     /// <summary>The hidden --print-kernel-data: a file of the data names a kernel package shares with the program.</summary>
     internal string? KernelData { get; private set; }
     internal bool ListExtensions { get; private set; }
@@ -126,6 +128,9 @@ internal sealed class Invocation
         if (Options.Runtime == "managed-host")
             throw new ArgumentException("--runtime=managed-host was removed (ADR-04); use --runtime=portable for a platform-neutral .NET ABI or --runtime=system for the native Linux ABI.");
         if (Options.Runtime is not ("system" or "portable")) throw new ArgumentException("--runtime requires portable or system.");
+        // With -v, wherever it is, an option without effect gets a note, in the colors the command line asks for (review
+        // 1.37 and 2.9, TC-26).
+        if (arguments.Any(other => other.Is("-v"))) notes = new Diagnostics([.. arguments.SelectMany(argument => argument.AsGiven)]);
         List<string> linker = [];
         string? language = null;
         bool wholeArchive = false;
@@ -149,7 +154,7 @@ internal sealed class Invocation
                         continue;
                     throw new ArgumentException(DriverOptions.RejectionMessage(spec, argument.Text, Options.Runtime));
                 case Handling.Ignored:
-                    if (Options.Verbose || arguments.Any(other => other.Is("-v"))) Console.Error.WriteLine("llvmnet: note: " + DriverOptions.IgnoredNote(spec, argument.Text, Options.Runtime));
+                    notes?.Note(null, DriverOptions.IgnoredNote(spec, argument.Text, Options.Runtime));
                     continue;
                 case Handling.Forwarded:
                     Frontend.AddRange(argument.AsGiven);
@@ -284,7 +289,7 @@ internal sealed class Invocation
                 case Handling.Rejected:
                     throw new ArgumentException(DriverOptions.RejectionMessage(spec, "-Wl," + argument.Text, Options.Runtime));
                 case Handling.Ignored:
-                    if (Options.Verbose) Console.Error.WriteLine("llvmnet: note: " + DriverOptions.IgnoredNote(spec, "-Wl," + argument.Text, Options.Runtime));
+                    notes?.Note(null, DriverOptions.IgnoredNote(spec, "-Wl," + argument.Text, Options.Runtime));
                     continue;
             }
             switch (spec.Name)
@@ -513,8 +518,10 @@ internal static class Driver
                 // A linker input is what its content says, as for a native linker: an archive named .so or .lib, say.
                 if (input.Language is null && !SourceExtensions.Contains(extension) && !IsFortran(input))
                     extension = LinkerInputKind(input.Path) ?? extension;
-                bool ir = input.Language == "ir" || input.Language is null && extension is ".bc" or ".ll";
-                if (extension is ".o" or ".a" && input.Language is null || ir && !invocation.CompileOnly)
+                // -S on an object writes its textual IR, as for a .bc input: the object is LLVM IR (review 1.37, TC-26).
+                bool objectAsIr = invocation.Textual && extension == ".o" && input.Language is null;
+                bool ir = input.Language == "ir" || input.Language is null && extension is ".bc" or ".ll" || objectAsIr;
+                if (extension is ".o" or ".a" && input.Language is null && !objectAsIr || ir && !invocation.CompileOnly)
                 {
                     if (invocation.CompileOnly)
                     {
@@ -529,7 +536,7 @@ internal static class Driver
                 }
                 bool fortran = driver == "flang" || IsFortran(input);
                 bool cpp = driver == "clang++" || IsCpp(input);
-                if (!fortran && input.Language is null && !SourceExtensions.Contains(extension))
+                if (!fortran && input.Language is null && !SourceExtensions.Contains(extension) && !objectAsIr)
                     throw new NotSupportedException($"Unsupported input kind: {input.Path} (name the language with -x)");
                 string destination = invocation.CompileOnly ? invocation.Output ?? Path.GetFileNameWithoutExtension(input.Path) + (invocation.Textual ? ".ll" : ".o") : Path.Combine(temporary, $"input{bitcode.Count}.bc");
                 // -O1 unless the command line gives a level (ADR-11). The frontend then decides the vectorizers by the level,
@@ -557,6 +564,7 @@ internal static class Driver
                 string? stamp = options.Runtime == "portable" && !fortran && !ir && !invocation.Textual ? PortableAbi.AbiStamp(options.Isa) : null;
                 if (stamp is not null) command.AddRange(["-Xclang", "-mlink-builtin-bitcode", "-Xclang", stamp]);
                 if (input.Language is not null) command.AddRange(["-x", input.Language]);
+                else if (objectAsIr) command.AddRange(["-x", "ir"]);
                 command.AddRange([input.Path, "-o", destination]);
                 int result = Toolchain.Run(fortran ? flang : clang, command, verbose, options.Runtime == "portable");
                 if (result != 0)
@@ -574,7 +582,7 @@ internal static class Driver
                         throw new InvalidOperationException($"the frontend's output {destination} is not LLVM {(invocation.Textual ? "IR" : "bitcode")} ({error.Message}); an option such as --analyze, -emit-ast or --precompile changes what the frontend writes.");
                     }
                 }
-                if (warn) WarnX86Intrinsics(destination, written, options.Runtime == "system", new Diagnostics(arguments));
+                if (warn) WarnX86Intrinsics(destination, written, options.Runtime == "system", options.Warnings ?? new Diagnostics(arguments));
                 bitcode.Add((destination, false));
             }
             if (invocation.CompileOnly || invocation.DryRun)
@@ -908,9 +916,11 @@ internal static class Driver
         }
         catch (IOException) { return false; }
         catch (UnauthorizedAccessException) { return false; }
-        // ELF: the relocatable type (1) at offset 16; Mach-O's 64- and 32-bit magic; COFF objects for x64 and ARM64.
+        // ELF: the relocatable type (1) at offset 16; Mach-O's 64- and 32-bit magic with the object type (MH_OBJECT, 1) at
+        // offset 12, not a library or an executable (review 1.37, TC-26); COFF objects for x64 and ARM64.
         if (read >= 18 && magic[..4].SequenceEqual((ReadOnlySpan<byte>)[0x7F, (byte)'E', (byte)'L', (byte)'F'])) return magic[16] == 1 && magic[17] == 0;
-        if (read >= 4 && (magic[..4].SequenceEqual((ReadOnlySpan<byte>)[0xCF, 0xFA, 0xED, 0xFE]) || magic[..4].SequenceEqual((ReadOnlySpan<byte>)[0xCE, 0xFA, 0xED, 0xFE]))) return true;
+        if (read >= 4 && (magic[..4].SequenceEqual((ReadOnlySpan<byte>)[0xCF, 0xFA, 0xED, 0xFE]) || magic[..4].SequenceEqual((ReadOnlySpan<byte>)[0xCE, 0xFA, 0xED, 0xFE])))
+            return read >= 16 && magic[12..16].SequenceEqual((ReadOnlySpan<byte>)[1, 0, 0, 0]);
         return read >= 2 && (magic[..2].SequenceEqual((ReadOnlySpan<byte>)[0x64, 0x86]) || magic[..2].SequenceEqual((ReadOnlySpan<byte>)[0x64, 0xAA]));
     }
 

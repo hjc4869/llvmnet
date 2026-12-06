@@ -47,6 +47,9 @@ for runtime in system portable; do
         "${compiler[@]}" "$out/main.o" "$out/$input" -o "$out/by-content.dll"
         dotnet "$out/by-content.dll"
     done
+    # -S on an object writes its textual IR, as for a .bc input (TC-26, review 1.37).
+    "${compiler[@]}" -S "$out/library.o" -o "$out/library-text.ll"
+    grep -q '^define ' "$out/library-text.ll"
     "${compiler[@]}" "$out/main.o" -L"$out" -l:libexample.so -o "$out/exact-so.dll"
     dotnet "$out/exact-so.dll"
     # -l<name> takes lib<name>.so when it is an archive of bitcode, as llvmnet's CMake platform builds a SHARED library,

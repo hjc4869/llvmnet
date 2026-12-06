@@ -5,7 +5,11 @@ using LlvmNet.Runtime;
 // 3 internal compiler error. Messages follow Clang's form ("file:line:col: error: ..." or "llvmnet: error: ...", then
 // notes) and its colors, and a stack trace is printed only with LLVMNET_TRACE=1 (docs/user/driver.md).
 bool trace = Environment.GetEnvironmentVariable("LLVMNET_TRACE") == "1";
-var diagnostics = new Diagnostics(args);
+// A response file can hold the color options too (review 1.37, TC-26); one that cannot be read is the driver's to report.
+string[] expanded;
+try { expanded = Toolchain.ExpandResponseFiles(args); }
+catch (Exception error) when (error is ArgumentException or IOException or UnauthorizedAccessException) { expanded = args; }
+var diagnostics = new Diagnostics(expanded);
 try
 {
     return Driver.Run(args);

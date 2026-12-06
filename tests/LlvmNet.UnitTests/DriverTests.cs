@@ -106,6 +106,25 @@ public sealed class DriverTests
         finally { Directory.Delete(directory, true); }
     }
 
+    /// <summary>A native object is an ELF or Mach-O relocatable object or a COFF object: a Mach-O library or executable is
+    /// not one (review 1.37, TC-26).</summary>
+    [Theory]
+    [InlineData(new byte[] { 0xCF, 0xFA, 0xED, 0xFE, 0x0C, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0 }, true)]
+    [InlineData(new byte[] { 0xCF, 0xFA, 0xED, 0xFE, 0x0C, 0, 0, 1, 0, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0 }, false)]
+    [InlineData(new byte[] { 0xCF, 0xFA, 0xED, 0xFE, 0x0C, 0, 0, 1, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0 }, false)]
+    [InlineData(new byte[] { 0x7F, (byte)'E', (byte)'L', (byte)'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0x3E, 0 }, true)]
+    [InlineData(new byte[] { 0x7F, (byte)'E', (byte)'L', (byte)'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0x3E, 0 }, false)]
+    public void NativeObjectsAreRelocatable(byte[] header, bool native)
+    {
+        string path = Path.GetTempFileName();
+        try
+        {
+            File.WriteAllBytes(path, header);
+            Assert.Equal(native, Driver.IsNativeObject(path));
+        }
+        finally { File.Delete(path); }
+    }
+
     [Theory]
     [InlineData("-o", "x", new[] { "-o" }, new[] { "x" })]
     [InlineData("-ox", "x", new[] { "-o" }, new[] { "x" })]
@@ -145,6 +164,7 @@ public sealed class DriverTests
         }
         Assert.Equal(level, new Invocation(DriverOptions.Parse(arguments), "clang").Options.Isa);
     }
+
     /// <summary>A --system-library value with a directory names a file, which the bridge's link and the NativeAOT project
     /// get as a full path; a bare name stays for the loader to find (review 1.19, TC-26).</summary>
     [Theory]
