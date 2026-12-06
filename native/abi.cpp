@@ -114,8 +114,9 @@ extern "C" __attribute__((visibility("default"))) unsigned llvmnet_wrap_vector_i
     return invokes.size();
 }
 
-// A forwarder for a native object's function (SV-15): an exported function of the same signature and attributes that
-// tail-calls it, so that translated code can call a function the object keeps hidden directly, without a thunk's buffer.
+// A forwarder for a native object's function (SV-15): an exported function of the same signature, attributes and
+// calling convention that tail-calls it, so that translated code can call a function the object keeps hidden directly,
+// without a thunk's buffer.
 extern "C" __attribute__((visibility("default"))) void llvmnet_add_native_forwarder(LLVMModuleRef shimRef, LLVMValueRef functionRef, const char *exportName)
 {
     auto *module = llvm::unwrap(shimRef);
@@ -123,14 +124,27 @@ extern "C" __attribute__((visibility("default"))) void llvmnet_add_native_forwar
     llvm::FunctionCallee target = module->getOrInsertFunction(source->getName(), source->getFunctionType());
     auto *forwarder = llvm::Function::Create(source->getFunctionType(), llvm::GlobalValue::ExternalLinkage, exportName, module);
     forwarder->setAttributes(source->getAttributes());
+    forwarder->setCallingConv(source->getCallingConv());
     llvm::IRBuilder<> builder(llvm::BasicBlock::Create(module->getContext(), "entry", forwarder));
     std::vector<llvm::Value *> arguments;
     for (auto &argument : forwarder->args()) arguments.push_back(&argument);
     auto *call = builder.CreateCall(target, arguments);
     call->setAttributes(source->getAttributes());
+    call->setCallingConv(source->getCallingConv());
     call->setTailCallKind(llvm::CallInst::TCK_MustTail);
     if (call->getType()->isVoidTy()) builder.CreateRetVoid();
     else builder.CreateRet(call);
+}
+
+// Whether a call's arguments fit a function type: its parameters' types first, and any more only if it is variadic.
+static bool fits(llvm::FunctionType *type, llvm::ArrayRef<llvm::Value *> arguments)
+{
+    if (arguments.size() < type->getNumParams() || (arguments.size() > type->getNumParams() && !type->isVarArg()))
+        return false;
+    for (unsigned index = 0; index < type->getNumParams(); ++index)
+        if (arguments[index]->getType() != type->getParamType(index))
+            return false;
+    return true;
 }
 
 extern "C" __attribute__((visibility("default"))) void llvmnet_add_native_thunk(LLVMModuleRef shimRef, LLVMValueRef functionRef,
@@ -166,7 +180,13 @@ extern "C" __attribute__((visibility("default"))) void llvmnet_add_native_thunk(
     }
     llvm::FunctionCallee target;
     if (source) {
-        target = module->getOrInsertFunction(source->getName(), source->getFunctionType());
+        // The declaration's type, unless the call passes what does not fit it (a call through a cast function pointer, or
+        // through another prototype than the definition's): then the call site's parameters with the declaration's result,
+        // which the wrapper returns (review 1.28).
+        llvm::FunctionType *type = source->getFunctionType();
+        if (callSource && !fits(type, arguments))
+            type = llvm::FunctionType::get(type->getReturnType(), callSource->getFunctionType()->params(), callSource->getFunctionType()->isVarArg());
+        target = module->getOrInsertFunction(source->getName(), type);
     } else if (assembly) {
         target = llvm::FunctionCallee(callSource->getFunctionType(), assembly);
     } else {
@@ -175,7 +195,10 @@ extern "C" __attribute__((visibility("default"))) void llvmnet_add_native_thunk(
     }
     auto *call = builder.CreateCall(target, arguments);
     call->setCallingConv(callSource ? callSource->getCallingConv() : source->getCallingConv());
-    call->setAttributes(callSource ? callSource->getAttributes() : source->getAttributes());
+    llvm::AttributeList attributes = callSource ? callSource->getAttributes() : source->getAttributes();
+    if (callSource && callSource->getType() != call->getType())
+        attributes = attributes.removeAttributesAtIndex(context, llvm::AttributeList::ReturnIndex);
+    call->setAttributes(attributes);
     if (!call->getType()->isVoidTy())
         builder.CreateStore(call, thunk->getArg(0))->setAlignment(llvm::Align(1));
     builder.CreateRetVoid();

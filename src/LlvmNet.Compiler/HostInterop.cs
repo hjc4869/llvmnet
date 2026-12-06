@@ -19,6 +19,8 @@ internal sealed class HostInterop : IDisposable
     // Native objects (SV-15): the functions and data they define, and the variables they share with the program, by name.
     private readonly HashSet<string> objectFunctions = [], objectData = [], sharedData = [];
     private readonly Dictionary<string, MethodInfo> accessors = [];
+    // The forwarder of each native object function called directly, by name: one export per function (review 1.28).
+    private readonly Dictionary<string, MethodInfo> directs = [];
     internal string LibraryName { get; }
 
     internal HostInterop(CilCompiler compiler, nint module, string output, CompilerOptions options)
@@ -142,9 +144,9 @@ internal sealed class HostInterop : IDisposable
             ? Enumerable.Range(0, (int)Llvm.LLVMCountParams(function)).Select(index => Llvm.LLVMTypeOf(Llvm.LLVMGetParam(function, (uint)index))).ToArray()
             : Enumerable.Range(0, (int)Llvm.LLVMGetNumArgOperands(call)).Select(index => Llvm.LLVMTypeOf(Llvm.LLVMGetOperand(call, (uint)index))).ToArray();
         if (indirect && !assembly) parameters = [.. parameters, Llvm.LLVMTypeOf(Llvm.LLVMGetCalledValue(call))];
-        string key = symbol + ":" + Llvm.PrintType(signature) + ":" + string.Join(",", parameters.Select(Llvm.PrintType));
+        string key = symbol + ":" + Llvm.PrintType(signature) + ":" + string.Join(",", parameters.Select(Llvm.PrintType)) + ":" + CallAbi(function, call);
         if (wrappers.TryGetValue(key, out MethodInfo? cached)) return cached;
-        if (!indirect && objectFunctions.Contains(symbol) && Direct(function, signature, parameters) is MethodInfo direct)
+        if (!indirect && objectFunctions.Contains(symbol) && Direct(function, call, signature, parameters) is MethodInfo direct)
             return wrappers[key] = direct;
         string exportName = "llvmnet_host_" + wrappers.Count;
         Llvm.AddNativeThunk(shim, function, call, exportName);
@@ -191,12 +193,38 @@ internal sealed class HostInterop : IDisposable
         return wrapper;
     }
 
+    private static readonly string[] AbiAttributes = ["byval", "sret", "inalloca", "preallocated", "byref", "signext", "zeroext", "inreg", "nest", "align"];
+    private static readonly string[] MemoryAttributes = ["byval", "sret", "inalloca", "preallocated", "byref"];
+
+    /// <summary>
+    /// What decides how a call passes its arguments and result besides their types (review 1.4): the calling convention
+    /// and the ABI attributes of the call site, or of the function whose address is taken. With opaque pointers an int*
+    /// and a structure passed by value are both ptr, so two calls share a thunk only when these agree too.
+    /// </summary>
+    private static string CallAbi(nint function, nint call)
+    {
+        var abi = new System.Text.StringBuilder().Append(call != 0 ? Llvm.LLVMGetInstructionCallConv(call) : Llvm.LLVMGetFunctionCallConv(function));
+        uint count = call != 0 ? Llvm.LLVMGetNumArgOperands(call) : Llvm.LLVMCountParams(function);
+        for (uint index = 0; index <= count; index++)
+            foreach (string name in AbiAttributes)
+            {
+                uint kind = Llvm.LLVMGetEnumAttributeKindForName(name, (nuint)name.Length);
+                nint attribute = call != 0 ? Llvm.LLVMGetCallSiteEnumAttribute(call, index, kind) : Llvm.LLVMGetEnumAttributeAtIndex(function, index, kind);
+                if (attribute == 0) continue;
+                abi.Append(';').Append(index).Append(name);
+                if (name == "align") abi.Append(Llvm.LLVMGetEnumAttributeValue(attribute));
+                else if (MemoryAttributes.Contains(name)) abi.Append('(').Append(Llvm.PrintType(Llvm.LLVMGetTypeAttributeValue(attribute))).Append(')');
+            }
+        return abi.ToString();
+    }
+
     /// <summary>
     /// A direct call of a native object's function whose parameters and result are 32- or 64-bit integers, pointers, float
     /// or double (SV-15): a forwarder in the native library that tail-calls it, and a P/Invoke of the forwarder without
-    /// the GC transition, as kernels are leaf functions (docs/user/native-kernels.md). Other signatures go through a thunk.
+    /// the GC transition, as kernels are leaf functions (docs/user/native-kernels.md). Other signatures, calls whose type
+    /// differs from the function's and calling conventions other than C's go through a thunk (review 1.28).
     /// </summary>
-    private MethodInfo? Direct(nint function, nint signature, nint[] parameters)
+    private MethodInfo? Direct(nint function, nint call, nint signature, nint[] parameters)
     {
         static bool Scalar(nint type, bool result) => TypeSystem.Kind(type) switch
         {
@@ -207,11 +235,17 @@ internal sealed class HostInterop : IDisposable
         };
         if (Llvm.LLVMIsFunctionVarArg(signature) != 0 || !Scalar(Llvm.LLVMGetReturnType(signature), true) || !parameters.All(type => Scalar(type, false)))
             return null;
+        if (call != 0 && (Llvm.LLVMGetCalledFunctionType(call) != signature || Llvm.LLVMGetInstructionCallConv(call) != 0) || Llvm.LLVMGetFunctionCallConv(function) != 0)
+            return null;
         for (uint index = 0; index <= parameters.Length; index++)
-            foreach (string memory in new[] { "byval", "sret", "inalloca", "preallocated", "byref" })
-                if (Llvm.LLVMGetEnumAttributeAtIndex(function, index, Llvm.LLVMGetEnumAttributeKindForName(memory, (nuint)memory.Length)) != 0)
+            foreach (string memory in MemoryAttributes)
+            {
+                uint kind = Llvm.LLVMGetEnumAttributeKindForName(memory, (nuint)memory.Length);
+                if (Llvm.LLVMGetEnumAttributeAtIndex(function, index, kind) != 0 || call != 0 && Llvm.LLVMGetCallSiteEnumAttribute(call, index, kind) != 0)
                     return null;
+            }
         string symbol = Llvm.Name(function), forwarder = "llvmnet_object_" + symbol;
+        if (directs.TryGetValue(symbol, out MethodInfo? existing)) return existing;
         Llvm.AddNativeForwarder(shim, function, forwarder);
         Type result = compiler.Types.Return(Llvm.LLVMGetReturnType(signature));
         Type[] types = [.. parameters.Select(compiler.Types.Map)];
@@ -227,7 +261,7 @@ internal sealed class HostInterop : IDisposable
         for (int index = 0; index < types.Length; index++) il.Emit(OpCodes.Ldarg, checked((short)index));
         il.Emit(OpCodes.Call, native);
         il.Emit(OpCodes.Ret);
-        return wrapper;
+        return directs[symbol] = wrapper;
     }
 
     internal MethodInfo Callback(nint function, MethodInfo target)

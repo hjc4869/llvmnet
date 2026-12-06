@@ -51,3 +51,10 @@ grep -q 'x86_64.S is assembly, which llvmnet does not translate; portable mode c
 "$llvmnet" -O1 "$kernels/program.c" kernels.o -o portable-object.dll 2>portable-object.err || true
 grep -q 'kernels.o is a native object file, such as assembled code' portable-object.err
 printf 'PASS: callbacks into the program, undefined symbols and portable-mode assembly are rejected with their reasons\n'
+# A function with another calling convention than C's (here Microsoft x64) is called through a thunk that uses it, not
+# through the C forwarder (review 1.28).
+printf '    .text\n    .globl msabi_add\nmsabi_add:\n    lea (%%rcx,%%rdx), %%eax\n    ret\n    .section .note.GNU-stack,"",@progbits\n' >msabi.S
+printf '__attribute__((ms_abi)) int msabi_add(int, int);\nint main(void) { return msabi_add(40, 2) == 42 ? 0 : 1; }\n' >msabi.c
+"$llvmnet" --runtime=system msabi.c msabi.S -o msabi/msabi.dll
+dotnet msabi/msabi.dll
+printf 'PASS: a native object function with the Microsoft x64 calling convention\n'
