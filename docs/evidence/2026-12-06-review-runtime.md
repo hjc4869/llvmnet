@@ -212,7 +212,8 @@ performance choice; it is put to the owner under [ADR-16](../plan/decisions.md#a
 - `tests/wasm-simd128.sh` (optional): the JIT and software comparisons pass; its NativeAOT publish of
   `tests/LlvmNet.Checks` fails on master `c965333` as here, with IL2026/IL2075 trimming errors at `Program.cs:229-234`
   (`Assembly.LoadFrom`, added in `11c8875`).
-- PR gate (`tests/run.sh --tag core --tag toolchain --exclude-tag slow`): see the plan item.
+- PR gate (`tests/run.sh --tag core --tag toolchain --exclude-tag slow`, under the same cap) at `fba9eae`: 123 passed,
+  0 failed, 0 timed out, in 738 s; `dotnet test tests/LlvmNet.UnitTests -c Release`: 181 of 181.
 
 ## For other sessions
 
