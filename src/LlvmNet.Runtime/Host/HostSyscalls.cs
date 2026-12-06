@@ -169,7 +169,7 @@ public static unsafe partial class HostSyscalls
                 Linux.Syscall.SchedGetaffinity => Affinity((byte*)c, b),
                 Linux.Syscall.SetThreadArea => SetThreadPointer((nint)a),
                 Linux.Syscall.Getdents64 => DirectoryEntries((int)a, (byte*)b, (int)c),
-                Linux.Syscall.SetTidAddress => CurrentThreadId,
+                Linux.Syscall.SetTidAddress => SetTidAddress((nint)a),
                 Linux.Syscall.ClockGettime => ClockTime((int)a, (Timespec*)b),
                 Linux.Syscall.ClockGetres => ClockResolution((int)a, (Timespec*)b),
                 Linux.Syscall.ClockNanosleep => ClockSleep((int)a, (int)b, (Timespec*)c),

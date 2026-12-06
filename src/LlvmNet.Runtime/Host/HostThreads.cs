@@ -16,6 +16,8 @@ public static unsafe partial class HostSyscalls
     private static bool priorityFutexesUsed;
     private static readonly ConcurrentDictionary<int, Thread> threads = new();
     [ThreadStatic] private static nint robustList;
+    /// <summary>The word set_tid_address named (CLONE_CHILD_CLEARTID's for a new thread): cleared and woken when the thread exits.</summary>
+    [ThreadStatic] private static nint clearChildTid;
 
     [CExport("__llvmnet_get_tp")]
     public static long GetThreadPointer() => threadPointer;
@@ -44,6 +46,27 @@ public static unsafe partial class HostSyscalls
         if (!threads.TryGetValue(thread, out Thread? target)) return -ESRCH;
         target.Interrupt();
         return 0;
+    }
+
+    /// <summary>
+    /// set_tid_address: the word the kernel clears and wakes when the calling thread exits. musl names its thread-list
+    /// lock on the main thread, which pthread_exit leaves held for the exit to release, and a start-up control word when
+    /// explicit scheduling fails, so the creating thread stops waiting.
+    /// </summary>
+    private static long SetTidAddress(nint address)
+    {
+        clearChildTid = address;
+        return CurrentThreadId;
+    }
+
+    /// <summary>Clears the calling thread's set_tid_address word and wakes a waiter, as the kernel does when a thread exits.</summary>
+    private static void ClearChildTid()
+    {
+        nint address = clearChildTid;
+        if (address == 0) return;
+        clearChildTid = 0;
+        Volatile.Write(ref *(int*)address, 0);
+        FutexWake(address, 1, uint.MaxValue);
     }
 
     /// <summary>set_robust_list: musl releases a dead thread's robust mutexes itself, so the head is only remembered.</summary>
@@ -421,8 +444,8 @@ public static unsafe partial class HostSyscalls
     /// <summary>
     /// musl's __clone for pthread_create: runs <paramref name="function"/>(<paramref name="argument"/>) on a new
     /// managed thread with CLONE_SETTLS, CLONE_PARENT_SETTID and CLONE_CHILD_CLEARTID semantics, with a stack sized
-    /// by <see cref="StackSizeFor"/>. SYS_exit on that thread unwinds to here, then the child-tid word is cleared and
-    /// its futex woken, as the kernel does.
+    /// by <see cref="StackSizeFor"/>. SYS_exit on that thread unwinds to here, then the child-tid word (or the one a
+    /// later set_tid_address named) is cleared and its futex woken, as the kernel does.
     /// </summary>
     [CExport("__llvmnet_clone")]
     public static int Clone(nint function, nint argument, int flags, nint parentTid, nint tls, nint childTid, nint stack)
@@ -435,16 +458,13 @@ public static unsafe partial class HostSyscalls
             threadId = tid;
             clonedThread = true;
             if ((flags & CLONE_SETTLS) != 0) threadPointer = tls;
+            if ((flags & CLONE_CHILD_CLEARTID) != 0) clearChildTid = childTid;
             try { ((delegate* managed<nint, int>)function)(argument); }
             catch (ThreadExit) { }
             catch (CxxException exception) { Cxx.CallTerminate(exception.Handle); }
             finally
             {
-                if ((flags & CLONE_CHILD_CLEARTID) != 0)
-                {
-                    Volatile.Write(ref *(int*)childTid, 0);
-                    Futex(childTid, FUTEX_WAKE, 1, null, 0, 0);
-                }
+                ClearChildTid();
                 threads.TryRemove(tid, out _);
                 StackMemory.ReleaseThread();
                 Interlocked.Decrement(ref clonedThreads);
@@ -460,7 +480,9 @@ public static unsafe partial class HostSyscalls
     private static long ExitThread(int status)
     {
         if (clonedThread) throw new ThreadExit();
-        // pthread_exit on the main thread: the process ends once every other thread has exited.
+        // pthread_exit on the main thread: musl holds its thread-list lock for the exit to release, as the kernel does
+        // through set_tid_address, and the process ends once every other thread has exited.
+        ClearChildTid();
         SpinWait.SpinUntil(() => Volatile.Read(ref clonedThreads) == 0);
         return ExitProcess(status);
     }
