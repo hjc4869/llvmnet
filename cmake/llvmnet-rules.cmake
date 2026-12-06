@@ -2,10 +2,11 @@
 #
 #   cmake -DLLVMNET_ARCHIVE=<library> -DLLVMNET_AR=<ar> -DLLVMNET_RANLIB=<ranlib> -P llvmnet-rules.cmake -- <inputs>
 #     Archives a SHARED or MODULE target from the inputs of its link rule: its objects, then every member of the static
-#     libraries it links, named by path or as -l<name> found as lib<name>.a in the -L directories. A native shared
-#     library contains the code of those static libraries, and CMake does not name them again where the library is
-#     linked. Shared libraries (linked again by CMake where the library is used), the C runtime's libraries, which need
-#     no archive, and other options are left out.
+#     libraries it links, named by path or as -l<name> found as lib<name>.a in the -L directories (-l:<file> names the
+#     file). A native shared library contains the code of those static libraries, and CMake does not name them again
+#     where the library is linked. Shared libraries (linked again by CMake where the library is used), the C runtime's
+#     libraries, which need no archive, and other options, with the value of those that take the next argument
+#     (-z relro, -Xlinker <option>), are left out.
 #
 #   cmake -DLLVMNET_LAUNCHER=<program> -P llvmnet-rules.cmake
 #     Copies the INFO:... strings of a try_compile program's managed image into its launcher, after the command it runs.
@@ -27,6 +28,8 @@ set(_llvmnet_archives "")
 set(_llvmnet_names "")
 set(_llvmnet_directories "")
 set(_llvmnet_inputs FALSE)
+# The option whose value is the next argument, while that argument is read.
+set(_llvmnet_option "")
 math(EXPR _llvmnet_last "${CMAKE_ARGC} - 1")
 foreach(_llvmnet_index RANGE ${_llvmnet_last})
     set(_llvmnet_argument "${CMAKE_ARGV${_llvmnet_index}}")
@@ -34,6 +37,15 @@ foreach(_llvmnet_index RANGE ${_llvmnet_last})
         if(_llvmnet_argument STREQUAL "--")
             set(_llvmnet_inputs TRUE)
         endif()
+    elseif(_llvmnet_option)
+        if(_llvmnet_option STREQUAL "-L")
+            list(APPEND _llvmnet_directories "${_llvmnet_argument}")
+        elseif(_llvmnet_option STREQUAL "-l")
+            list(APPEND _llvmnet_names "${_llvmnet_argument}")
+        endif()
+        set(_llvmnet_option "")
+    elseif(_llvmnet_argument MATCHES "^(-[LlzuehoTx]|-Xlinker|-Xclang|-mllvm|-soname|-rpath|-rpath-link|-Map|--version-script|--dynamic-list|--exclude-libs|--defsym|-framework|-target|-arch|--sysroot|-isysroot|-include)$")
+        set(_llvmnet_option "${_llvmnet_argument}")
     elseif(_llvmnet_argument MATCHES "^-L(.+)$")
         list(APPEND _llvmnet_directories "${CMAKE_MATCH_1}")
     elseif(_llvmnet_argument MATCHES "^-l(.+)$")
@@ -47,9 +59,18 @@ foreach(_llvmnet_index RANGE ${_llvmnet_last})
     endif()
 endforeach()
 foreach(_llvmnet_name IN LISTS _llvmnet_names)
+    if(_llvmnet_name MATCHES "^:(.+)$")
+        set(_llvmnet_file "${CMAKE_MATCH_1}")
+        # -l:<file> of a shared library is left out, as a shared library named by path is.
+        if(_llvmnet_file MATCHES "\\.so(\\.[0-9]+)*$")
+            continue()
+        endif()
+    else()
+        set(_llvmnet_file "lib${_llvmnet_name}.a")
+    endif()
     foreach(_llvmnet_directory IN LISTS _llvmnet_directories)
-        if(EXISTS "${_llvmnet_directory}/lib${_llvmnet_name}.a")
-            list(APPEND _llvmnet_archives "${_llvmnet_directory}/lib${_llvmnet_name}.a")
+        if(EXISTS "${_llvmnet_directory}/${_llvmnet_file}")
+            list(APPEND _llvmnet_archives "${_llvmnet_directory}/${_llvmnet_file}")
             break()
         endif()
     endforeach()

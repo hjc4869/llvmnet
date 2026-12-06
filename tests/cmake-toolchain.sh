@@ -112,3 +112,57 @@ for runtime in portable system; do
         "$(sed -n 's/^set(CMAKE_C_COMPILER_VERSION "\(.*\)")$/\1/p' "$build"/CMakeFiles/*/CMakeCCompiler.cmake)" \
         "$(wc -l <"$build/probes.txt")" "$languages" "$runtime"
 done
+# The SHARED-library rule (llvmnet-rules.cmake) reads the link line as a linker does: the separate value of an option is
+# not an object, -L and -l take theirs, and -l:<file> names the archive exactly (TC-26, review 1.24).
+rules="$test_output/rules"
+mkdir -p "$rules/lib"
+for name in own dependency exact; do
+    printf 'int %s(void) { return 1; }\n' "$name" >"$rules/$name.c"
+    clang-22 -c -emit-llvm "$rules/$name.c" -o "$rules/$name.o"
+done
+llvm-ar-22 qc "$rules/lib/libdependency.a" "$rules/dependency.o"
+llvm-ar-22 qc "$rules/lib/exact.a" "$rules/exact.o"
+cmake -DLLVMNET_ARCHIVE="$rules/libown.so" -DLLVMNET_AR=llvm-ar-22 -DLLVMNET_RANLIB=llvm-ranlib-22 -P "$root/cmake/llvmnet-rules.cmake" -- \
+    "$rules/own.o" -z relro -Xlinker --version-script -Xlinker "$rules/exports.map" -L "$rules/lib" -l dependency -l:exact.a -lc
+test "$(llvm-ar-22 t "$rules/libown.so" | LC_ALL=C sort | tr '\n' ' ')" == "dependency.o exact.o own.o "
+printf 'PASS: the SHARED-library rule skips the values of two-argument options and finds -l and -l:<file> archives\n'
+# Without the aliases (a Windows source checkout has bin/llvmnet.cmd alone), the toolchain file runs the driver itself,
+# in C++ mode for C++ (TC-26, review 1.23).
+fake="$test_output/fake-checkout"
+mkdir -p "$fake/bin"
+cp -r "$root/cmake" "$fake/cmake"
+printf '#!/bin/sh\necho "llvmnet 0 (LLVM 22.1.8)"\n' >"$fake/bin/llvmnet"
+chmod +x "$fake/bin/llvmnet"
+printf 'include("%s/cmake/llvmnet.cmake")\nmessage("${CMAKE_C_COMPILER}|${CMAKE_CXX_COMPILER}")\n' "$fake" >"$fake/probe.cmake"
+compilers="$(cmake -P "$fake/probe.cmake" 2>&1)"
+test "$compilers" == "$fake/bin/llvmnet;--runtime=portable|$fake/bin/llvmnet;--driver-mode=g++;--runtime=portable" ||
+    { printf 'FAIL: the toolchain file chose %s\n' "$compilers" >&2; exit 1; }
+printf 'PASS: without the aliases the toolchain file runs the driver, in C++ mode for C++\n'
+# The Meson cross file (meson/llvmnet.ini), where meson is installed: the build type sets the level of C and C++ alike,
+# with nothing after Meson's own flags, and C++ compiles and links in C++ mode (TC-26, review 1.25).
+if command -v meson >/dev/null 2>&1; then
+    project="$test_output/meson"
+    mkdir -p "$project/source"
+    printf "project('probe', 'c', 'cpp')\nexecutable('c_probe', 'probe.c')\nexecutable('cxx_probe', 'probe.cpp')\nmessage('host zlib: ' + dependency('zlib', method: 'pkg-config', required: false).found().to_string())\n" >"$project/source/meson.build"
+    printf '#include <stdio.h>\nint main(void) { printf("C %%ld\\n", __STDC_VERSION__); return 0; }\n' >"$project/source/probe.c"
+    printf '#include <cstdio>\n#include <vector>\nint main() { std::vector<int> v{1, 2, 3}; std::printf("C++ %%zu\\n", v.size()); }\n' >"$project/source/probe.cpp"
+    PATH="$root/bin:$PATH" meson setup --cross-file "$root/meson/llvmnet.ini" --buildtype release "$project/build" "$project/source" >"$project/setup.log" 2>&1 ||
+        { cat "$project/setup.log" >&2; exit 1; }
+    python3 - "$project/build/compile_commands.json" <<'PYTHON'
+import json, sys
+for command in json.load(open(sys.argv[1])):
+    levels = [argument for argument in command["command"].split() if argument.startswith("-O")]
+    if levels != ["-O3"]:
+        sys.exit(f"FAIL: {command['file']} compiles with {levels}, not the release level alone")
+    if command["file"].endswith(".cpp") and "llvmnet-clang++" not in command["command"].split()[0]:
+        sys.exit(f"FAIL: {command['file']} is not compiled by llvmnet-clang++")
+PYTHON
+    # pkg-config does not offer the host's native libraries (TC-26, review 4.15).
+    grep -q 'host zlib: false' "$project/setup.log"
+    PATH="$root/bin:$PATH" meson compile -C "$project/build" >"$project/compile.log" 2>&1 || { cat "$project/compile.log" >&2; exit 1; }
+    test "$("$project/build/c_probe")" == "C 201710"
+    test "$("$project/build/cxx_probe")" == "C++ 3"
+    printf 'PASS: the Meson cross file builds C and C++ at the release level and offers no host pkg-config library\n'
+else
+    printf 'NOTE: meson is not installed; the Meson cross file was not checked\n'
+fi

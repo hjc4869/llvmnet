@@ -22,10 +22,12 @@ printf 'PASS: a NativeAOT publish restores from the offline feed alone (%s packa
 # The relocatable project records the feed too.
 LLVMNET_NUGET_FEED="$test_output/feed" "$llvmnet" --runtime=portable "$root/tests/c/core.c" --aot-project project
 grep -q '<clear />' project/nuget.config && grep -q "$test_output/feed" project/nuget.config
+# expect <message> [VAR=value...]: the publish (with the options in $publish_options) fails with the message.
+publish_options=()
 expect() {
     local pattern="$1"
     shift
-    if env "$@" "$llvmnet" --runtime=portable --nativeaot "$root/tests/c/smoke.c" -o never >expect.log 2>&1; then
+    if env "$@" "$llvmnet" --runtime=portable --nativeaot ${publish_options[@]+"${publish_options[@]}"} "$root/tests/c/smoke.c" -o never >expect.log 2>&1; then
         printf 'FAIL: the publish ran although a prerequisite was missing (%s)\n' "$*" >&2
         exit 1
     fi
@@ -45,6 +47,17 @@ expect "the offline feed $test_output/empty-feed has no microsoft.dotnet.ilcompi
 # PATH without a C compiler: the frontend and dotnet are still reachable through their variables.
 for utility in bash sh dirname basename readlink realpath env; do ln -sfn "$(command -v "$utility")" "bin/$utility"; done
 expect "a C compiler and linker for $rid. Install clang" PATH="$test_output/bin" LLVMNET_DOTNET="$(command -v dotnet)" LLVMNET_CLANG="$(command -v "${LLVMNET_CLANG:-clang-22}")" LLVMNET_OPT="$(command -v "${LLVMNET_OPT:-opt-22}")"
+# A linker that cannot be run is named; a linux-arm64 cross build needs clang, as the SDK links it with --target=, which
+# gcc does not accept (TC-26, review 1.35).
+expect "a C compiler and linker for $rid. 'no-such-cc', which CppCompilerAndLinker names, cannot be run" CppCompilerAndLinker=no-such-cc
+if [[ "$rid" == linux-x64 ]] && command -v gcc >/dev/null; then
+    publish_options=(--runtime-id linux-arm64)
+    ln -sfn "$(command -v gcc)" bin/gcc
+    expect "clang, which links linux-arm64 executables on this host" PATH="$test_output/bin" LLVMNET_DOTNET="$(command -v dotnet)" LLVMNET_CLANG="$(command -v "${LLVMNET_CLANG:-clang-22}")" LLVMNET_OPT="$(command -v "${LLVMNET_OPT:-opt-22}")"
+    if command -v aarch64-linux-gnu-objcopy >/dev/null; then expect "'gcc' does not accept --target=aarch64-linux-gnu" CppCompilerAndLinker=gcc; fi
+    publish_options=()
+    rm bin/gcc
+fi
 if ! env "$llvmnet" --runtime=portable --nativeaot --runtime-id win-x64 "$root/tests/c/smoke.c" -o never >cross.log 2>&1; then
     grep -q 'NativeAOT prerequisite missing: win-x64 executables cannot be published from' cross.log
 else

@@ -39,7 +39,12 @@ internal static class Toolchain
         List<string> expanded = [];
         foreach (string argument in arguments)
         {
-            if (!argument.StartsWith('@')) { expanded.Add(argument); continue; }
+            // As Clang and GCC do, an @ argument that names no file stays as it is: -o @out.o, or a bare @ (review 4.13).
+            if (!argument.StartsWith('@') || argument.Length == 1 || !File.Exists(Path.GetFullPath(argument[1..], directory)))
+            {
+                expanded.Add(argument);
+                continue;
+            }
             string path = Path.GetFullPath(argument[1..], directory);
             if (!active.Add(path)) throw new ArgumentException($"Recursive response file: {path}");
             if (active.Count > 32) throw new ArgumentException("Response file nesting exceeds 32 levels.");
@@ -93,9 +98,13 @@ internal static class Toolchain
     /// </summary>
     internal static void Launcher(string output, string assembly, bool windows = false)
     {
-        string relative = Path.GetRelativePath(Path.GetDirectoryName(output)!, assembly).Replace('\\', '/');
+        string relative = Path.GetRelativePath(Path.GetDirectoryName(output)!, assembly);
+        // A payload on another drive than the launcher (on Windows, through --write-launcher) has no relative path: the
+        // launchers name its full path (review 1.37, TC-26).
+        bool rooted = Path.IsPathRooted(relative);
+        relative = relative.Replace('\\', '/');
         if (relative.Contains('\n') || relative.Contains('\r')) throw new ArgumentException("Newlines are not supported in executable output paths.");
-        string quoted = relative.Replace("'", "'\"'\"'", StringComparison.Ordinal);
+        string quoted = (rooted ? "" : "\"$root\"/") + "'" + relative.Replace("'", "'\"'\"'", StringComparison.Ordinal) + "'";
         bool image = assembly.EndsWith(".dll", StringComparison.OrdinalIgnoreCase);
         File.WriteAllText(output, $$"""
             #!/bin/sh
@@ -108,7 +117,7 @@ internal static class Toolchain
             case $self in */*) directory=${self%/*} ;; *) directory=. ;; esac
             root=$(CDPATH= cd -P -- "${directory:-/}" && pwd -P) || exit 1
             export LLVMNET_ARGV0="$0" LLVMNET_EXE="${root%/}/${self##*/}"
-            exec {{(image ? "\"${LLVMNET_DOTNET:-dotnet}\" " : "")}}"$root"/'{{quoted}}' "$@"
+            exec {{(image ? "\"${LLVMNET_DOTNET:-dotnet}\" " : "")}}{{quoted}} "$@"
 
             """);
         if (!OperatingSystem.IsWindows())
@@ -116,12 +125,12 @@ internal static class Toolchain
         if (!windows && !OperatingSystem.IsWindows()) return;
         // %~dpn0 is the launcher's path without .cmd, the script's path beside it: the name Clang and llvm-ar read their mode
         // from, as from a native program's file name.
-        string payload = relative.Replace('/', '\\').Replace("%", "%%", StringComparison.Ordinal);
+        string payload = (rooted ? "" : "%~dp0") + relative.Replace('/', '\\').Replace("%", "%%", StringComparison.Ordinal);
         // CRLF line endings: cmd.exe misreads labels in batch files with LF alone. The status is passed on explicitly:
         // "cmd /c launcher.cmd" reports 0 after a bare "exit /b".
         string[] run = image
-            ? ["if defined LLVMNET_DOTNET goto configured", $"dotnet \"%~dp0{payload}\" %*", "exit /b %ERRORLEVEL%", ":configured", $"\"%LLVMNET_DOTNET%\" \"%~dp0{payload}\" %*"]
-            : [$"\"%~dp0{payload}\" %*"];
+            ? ["if defined LLVMNET_DOTNET goto configured", $"dotnet \"{payload}\" %*", "exit /b %ERRORLEVEL%", ":configured", $"\"%LLVMNET_DOTNET%\" \"{payload}\" %*"]
+            : [$"\"{payload}\" %*"];
         File.WriteAllText(output + ".cmd", string.Join("\r\n", [
             "@echo off",
             $"rem {Launchers.Marker}{relative}",
@@ -154,14 +163,14 @@ internal static class Toolchain
         {
             if (Path.GetFullPath(dependency) == Path.GetFullPath(assembly)) continue;
             Copy(dependency);
-            references.Add(new XElement("Reference", new XAttribute("Include", Path.GetFileNameWithoutExtension(dependency)),
-                new XElement("HintPath", "$(MSBuildThisFileDirectory)" + Path.GetFileName(dependency))));
+            references.Add(new XElement("Reference", new XAttribute("Include", MSBuildEscape(Path.GetFileNameWithoutExtension(dependency))),
+                new XElement("HintPath", "$(MSBuildThisFileDirectory)" + MSBuildEscape(Path.GetFileName(dependency)))));
         }
         foreach (string archive in Directory.EnumerateFiles(sourceDirectory, "*.llvmnet-host.a"))
         {
             Copy(archive);
-            references.Add(new XElement("NativeLibrary", new XAttribute("Include", "$(MSBuildThisFileDirectory)" + Path.GetFileName(archive))));
-            references.Add(new XElement("DirectPInvoke", new XAttribute("Include", Path.GetFileNameWithoutExtension(archive) + ".so")));
+            references.Add(new XElement("NativeLibrary", new XAttribute("Include", "$(MSBuildThisFileDirectory)" + MSBuildEscape(Path.GetFileName(archive)))));
+            references.Add(new XElement("DirectPInvoke", new XAttribute("Include", MSBuildEscape(Path.GetFileNameWithoutExtension(archive) + ".so"))));
         }
         // Native kernel packages (SV-13): each identifier's static library, linked when the project is published for it,
         // and its P/Invoke stubs bound directly to it.
@@ -173,17 +182,17 @@ internal static class Toolchain
                 Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(projectDirectory, copied))!);
                 File.Copy(archive, Path.Combine(projectDirectory, copied), true);
                 string condition = $"'$(RuntimeIdentifier)' == '{identifier}'";
-                references.Add(new XElement("NativeLibrary", new XAttribute("Include", "$(MSBuildThisFileDirectory)" + copied.Replace('\\', '/')), new XAttribute("Condition", condition)));
+                references.Add(new XElement("NativeLibrary", new XAttribute("Include", "$(MSBuildThisFileDirectory)" + MSBuildEscape(copied.Replace('\\', '/'))), new XAttribute("Condition", condition)));
                 references.Add(new XElement("DirectPInvoke", new XAttribute("Include", package.Library), new XAttribute("Condition", condition)));
             }
         foreach (string library in systemLibraries)
             references.Add(Path.IsPathRooted(library)
-                ? new XElement("NativeLibrary", new XAttribute("Include", library))
-                : new XElement("LinkerArg", new XAttribute("Include", "-l:" + library)));
+                ? new XElement("NativeLibrary", new XAttribute("Include", MSBuildEscape(library)))
+                : new XElement("LinkerArg", new XAttribute("Include", MSBuildEscape("-l:" + library))));
         var project = new XDocument(new XElement("Project", new XAttribute("Sdk", "Microsoft.NET.Sdk"),
             new XElement("PropertyGroup",
                 new XElement("TargetFramework", "net10.0"), new XElement("OutputType", "Exe"),
-                new XElement("AssemblyName", assemblyName), new XElement("PublishAot", "true"),
+                new XElement("AssemblyName", MSBuildEscape(assemblyName)), new XElement("PublishAot", "true"),
                 new XElement("AllowUnsafeBlocks", "true"), new XElement("StripSymbols", debug ? "false" : "true"),
                 new XElement("DebugType", debug ? "portable" : "none"),
                 new XElement("IlcGenerateMapFile", debug ? "true" : "false"),
@@ -201,7 +210,7 @@ internal static class Toolchain
                 new XElement("ObjCopyName", new XAttribute("Condition", "'$(RuntimeIdentifier)' == 'linux-arm64' and '$(NETCoreSdkRuntimeIdentifier)' == 'linux-x64'"), "aarch64-linux-gnu-objcopy")),
             new XElement("ItemGroup", new XElement("Compile", new XAttribute("Include", "NativeHost.cs"))), references,
             new XElement("Target", new XAttribute("Name", "UseEmittedCil"), new XAttribute("AfterTargets", "CoreCompile"),
-                new XElement("Copy", new XAttribute("SourceFiles", "$(MSBuildThisFileDirectory)" + image), new XAttribute("DestinationFiles", "@(IntermediateAssembly)")))));
+                new XElement("Copy", new XAttribute("SourceFiles", "$(MSBuildThisFileDirectory)" + MSBuildEscape(image)), new XAttribute("DestinationFiles", "@(IntermediateAssembly)")))));
         project.Save(projectPath);
         File.WriteAllText(Path.Combine(projectDirectory, "NativeHost.cs"), "internal static class NativeHost\n{\n    private static int Main(string[] args) => 0;\n}\n");
         // The project must build the same wherever it is placed: stop MSBuild from importing a Directory.Build.props or
@@ -219,6 +228,20 @@ internal static class Toolchain
             string destination = Path.Combine(projectDirectory, Path.GetFileName(file));
             if (Path.GetFullPath(file) != Path.GetFullPath(destination)) File.Copy(file, destination, true);
         }
+    }
+
+    /// <summary>
+    /// A name as MSBuild reads it literally (review 2.2, TC-26): the project's values are XML-escaped by XElement, but MSBuild
+    /// also expands $(...), @(...) and %(...), splits items at ';' and globs '*' and '?', so a file or library name that
+    /// holds them is written with MSBuild's %XX escapes, which it undoes where it uses the value.
+    /// </summary>
+    internal static string MSBuildEscape(string value)
+    {
+        var escaped = new StringBuilder(value.Length);
+        foreach (char character in value)
+            if (character is '%' or '$' or '@' or '\'' or ';' or '?' or '*' or '(' or ')') escaped.Append('%').Append(((int)character).ToString("X2"));
+            else escaped.Append(character);
+        return escaped.ToString();
     }
 
     /// <summary>LLVMNET_NUGET_FEED: a folder feed or URL that the NativeAOT project restores from instead of the configured sources.</summary>
@@ -244,22 +267,34 @@ internal static class Toolchain
                     throw new InvalidOperationException($"NativeAOT prerequisite missing: the offline feed {feed} has no {package} package; fill it with \"scripts/nativeaot-feed.sh {feed} {rid}\" on a host with access to NuGet.");
         }
         if (!OperatingSystem.IsLinux()) return;
-        string? compiler = Environment.GetEnvironmentVariable("CppCompilerAndLinker") is { Length: > 0 } configured ? configured : new[] { "clang", "gcc" }.FirstOrDefault(name => OnPath(name));
+        bool cross = rid != host;
+        if (cross && rid != "linux-arm64") throw new InvalidOperationException($"NativeAOT prerequisite missing: cross-publishing to {rid} from {host} is not supported; linux-arm64 is the only cross target (docs/user/deployment.md).");
+        // A cross build links with --target=, which gcc does not accept: the SDK's gcc fallback cannot cross-link (review
+        // 1.35, TC-26).
+        string? configured = Environment.GetEnvironmentVariable("CppCompilerAndLinker") is { Length: > 0 } name ? name : null;
+        string? compiler = configured ?? (cross ? new[] { "clang" } : ["clang", "gcc"]).FirstOrDefault(OnPath);
+        if (compiler is null && cross)
+            throw new InvalidOperationException($"NativeAOT prerequisite missing: clang, which links {rid} executables on this host (the SDK passes it --target=aarch64-linux-gnu, which gcc does not accept). Install clang (Debian and Ubuntu: apt-get install clang zlib1g-dev), or name it with CppCompilerAndLinker.");
         if (compiler is null)
             throw new InvalidOperationException($"NativeAOT prerequisite missing: a C compiler and linker for {rid}. Install clang (Debian and Ubuntu: apt-get install clang zlib1g-dev); the SDK runs 'clang' or 'gcc' from PATH, or the one named by CppCompilerAndLinker.");
-        bool cross = rid != host;
-        List<string> probe = ["-x", "c", "-", "-o", OperatingSystem.IsWindows() ? "NUL" : "/dev/null", "-lz"];
+        List<string> probe = ["-x", "c", "-", "-o", "/dev/null", "-lz"];
         if (cross)
         {
-            if (rid != "linux-arm64") throw new InvalidOperationException($"NativeAOT prerequisite missing: cross-publishing to {rid} from {host} is not supported; linux-arm64 is the only cross target (docs/user/deployment.md).");
             probe.InsertRange(0, ["--target=aarch64-linux-gnu"]);
             if (!OnPath("aarch64-linux-gnu-objcopy"))
                 throw new InvalidOperationException("NativeAOT prerequisite missing: aarch64-linux-gnu-objcopy, which strips the cross-published executable (Debian: apt-get install binutils-aarch64-linux-gnu).");
         }
-        string linkerOutput = Capture(compiler, probe, verbose, "int main(void) { return 0; }\n", out int linkerStatus);
+        string linkerOutput;
+        int linkerStatus;
+        try { linkerOutput = Capture(compiler, probe, verbose, "int main(void) { return 0; }\n", out linkerStatus); }
+        catch (Exception error) when (error is System.ComponentModel.Win32Exception or FileNotFoundException)
+        {
+            throw new InvalidOperationException($"NativeAOT prerequisite missing: a C compiler and linker for {rid}. '{compiler}'{(configured is null ? "" : ", which CppCompilerAndLinker names,")} cannot be run ({error.Message}).");
+        }
         if (linkerStatus != 0)
         {
             string hint = linkerOutput.Contains("-lz", StringComparison.Ordinal) ? "zlib's development files are missing (Debian: apt-get install zlib1g-dev)"
+                : cross && linkerOutput.Contains("--target", StringComparison.Ordinal) ? $"'{compiler}' does not accept --target=aarch64-linux-gnu, which the SDK passes it for a cross build; name clang with CppCompilerAndLinker"
                 : cross ? "the aarch64 cross sysroot is missing (Debian: apt-get install libc6-dev-arm64-cross libgcc-<version>-dev-arm64-cross)" : $"'{compiler}' cannot link a program";
             throw new InvalidOperationException($"NativeAOT prerequisite missing: {hint}. The linker probe said: {linkerOutput.Trim().Split('\n').LastOrDefault(line => line.Contains("error", StringComparison.OrdinalIgnoreCase)) ?? linkerOutput.Trim()}");
         }
@@ -271,19 +306,20 @@ internal static class Toolchain
     private static string Capture(string executable, IEnumerable<string> arguments, bool verbose) => Capture(executable, arguments, verbose, null, out int status) is string text && status == 0 ? text
         : throw new InvalidOperationException($"'{executable} {string.Join(" ", arguments)}' failed");
 
-    private static string Capture(string executable, IEnumerable<string> arguments, bool verbose, string? input, out int status)
+    internal static string Capture(string executable, IEnumerable<string> arguments, bool verbose, string? input, out int status)
     {
         ProcessStartInfo start = Start(executable, arguments);
         start.RedirectStandardOutput = start.RedirectStandardError = true;
         start.RedirectStandardInput = input is not null;
         if (verbose) Console.Error.WriteLine(executable + " " + string.Join(" ", start.ArgumentList.Select(argument => System.Text.Json.JsonSerializer.Serialize(argument))));
         using Process process = Process.Start(start) ?? throw new InvalidOperationException($"Cannot start {executable}");
+        // Both pipes are read at once: a tool that fills one while the other is read to its end would wait forever.
+        Task<string> output = process.StandardOutput.ReadToEndAsync();
+        Task<string> error = process.StandardError.ReadToEndAsync();
         if (input is not null) { process.StandardInput.Write(input); process.StandardInput.Close(); }
-        string error = process.StandardError.ReadToEnd();
-        string output = process.StandardOutput.ReadToEnd();
         process.WaitForExit();
         status = process.ExitCode;
-        return output + error;
+        return output.GetAwaiter().GetResult() + error.GetAwaiter().GetResult();
     }
 
     internal static int NativeAot(string assembly, string output, string temporary, string? rid, string preference, string instructionSet, bool verbose, bool debug, IReadOnlyList<string> systemLibraries,
@@ -306,8 +342,6 @@ internal static class Toolchain
         // As for a JIT image, -o may name a directory that does not exist yet.
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(output))!);
         File.Copy(native, output, true);
-        foreach (string sidecar in Directory.EnumerateFiles(Path.GetDirectoryName(assembly)!, "*.so"))
-            File.Copy(sidecar, Path.Combine(Path.GetDirectoryName(output)!, Path.GetFileName(sidecar)), true);
         if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
             File.SetUnixFileMode(output, File.GetUnixFileMode(native));
         return 0;
@@ -349,18 +383,9 @@ internal static class Toolchain
                 new XElement("add", new XAttribute("key", "llvmnet"), new XAttribute("value", source))))).Save(Path.Combine(project, "nuget.config"));
         int restored = Run(Dotnet, ["restore", Path.Combine(project, "ReadyToRun.csproj"), "--nologo", "-v", verbose ? "normal" : "quiet"], verbose);
         if (restored != 0 || DryRun) return restored;
-        // The restore records the packs it downloaded and the packages folder it put them in.
+        // The restore records the packs it downloaded and the packages folders it found them in.
         using var assets = System.Text.Json.JsonDocument.Parse(File.ReadAllText(Path.Combine(project, "obj", "project.assets.json")));
-        string packages = assets.RootElement.GetProperty("packageFolders").EnumerateObject().First().Name;
-        string Pack(string id)
-        {
-            foreach (var framework in assets.RootElement.GetProperty("project").GetProperty("frameworks").EnumerateObject())
-                if (framework.Value.TryGetProperty("downloadDependencies", out var downloads))
-                    foreach (var download in downloads.EnumerateArray())
-                        if (string.Equals(download.GetProperty("name").GetString(), id, StringComparison.OrdinalIgnoreCase))
-                            return Path.Combine(packages, id.ToLowerInvariant(), download.GetProperty("version").GetString()!.Trim('[', ']').Split(',')[0].Trim());
-            throw new InvalidOperationException($"ReadyToRun prerequisite missing: the restore did not provide {id}.");
-        }
+        string Pack(string id) => RestoredPack(assets.RootElement, id) ?? throw new InvalidOperationException($"ReadyToRun prerequisite missing: the restore did not provide {id}.");
         string crossgen = Path.Combine(Pack($"Microsoft.NETCore.App.Crossgen2.{RuntimeInformation.RuntimeIdentifier}"), "tools", OperatingSystem.IsWindows() ? "crossgen2.exe" : "crossgen2");
         string framework = Path.Combine(Pack($"Microsoft.NETCore.App.Runtime.{rid}"), "runtimes", rid, "lib", "net10.0");
         string directory = Path.GetDirectoryName(Path.GetFullPath(assembly))!;
@@ -374,7 +399,6 @@ internal static class Toolchain
             if (Path.GetFullPath(reference) != Path.GetFullPath(assembly) && Path.GetFullPath(reference) != Path.GetFullPath(runtime) && !reference.EndsWith(".r2r.dll", StringComparison.OrdinalIgnoreCase))
                 arguments.AddRange(["-r", reference]);
         arguments.AddRange([$"--targetos:{rid.Split('-')[0].Replace("win", "windows")}", $"--targetarch:{rid.Split('-')[1]}", "-O", "-o", Path.Combine(compiled, name + ".r2r.dll")]);
-        if (DryRun) return Run(crossgen, arguments);
         // crossgen2 names every file it writes; that is shown with -v, or with the error when it fails.
         string log = Capture(crossgen, arguments, verbose, null, out int result);
         if (result != 0 || verbose) Console.Error.Write(log);
@@ -382,6 +406,25 @@ internal static class Toolchain
         foreach (string file in Directory.EnumerateFiles(compiled))
             File.Copy(file, Path.Combine(directory, Path.GetFileName(file)), true);
         return 0;
+    }
+
+    /// <summary>
+    /// The directory of a pack a restore downloaded (a downloadDependencies entry of project.assets.json): in the global
+    /// packages folder or in a fallback folder that already had it, which the restore lists after it (review 1.34, TC-26).
+    /// </summary>
+    internal static string? RestoredPack(System.Text.Json.JsonElement assets, string id)
+    {
+        foreach (var framework in assets.GetProperty("project").GetProperty("frameworks").EnumerateObject())
+            if (framework.Value.TryGetProperty("downloadDependencies", out var downloads))
+                foreach (var download in downloads.EnumerateArray())
+                    if (string.Equals(download.GetProperty("name").GetString(), id, StringComparison.OrdinalIgnoreCase))
+                    {
+                        string version = download.GetProperty("version").GetString()!.Trim('[', ']').Split(',')[0].Trim();
+                        foreach (var folder in assets.GetProperty("packageFolders").EnumerateObject())
+                            if (Path.Combine(folder.Name, id.ToLowerInvariant(), version) is var pack && Directory.Exists(pack))
+                                return pack;
+                    }
+        return null;
     }
 
     /// <summary>The .NET 10 SDK, which NativeAOT and ReadyToRun builds restore their packages with.</summary>
@@ -429,33 +472,60 @@ internal static class Toolchain
     {
         string? payload = payloads.GetOrAdd(executable, Launchers.Payload);
         ProcessStartInfo start = payload is null ? new ProcessStartInfo(executable) { UseShellExecute = false } : Launchers.Start(executable, payload, executable);
-        bool programPaths = OperatingSystem.IsWindows() && (payload is not null || string.Equals(Path.GetDirectoryName(Path.GetFullPath(executable)),
-            Path.Combine(Root, "libexec", "llvm", "bin"), StringComparison.OrdinalIgnoreCase));
-        foreach (string argument in arguments)
-            start.ArgumentList.Add(programPaths ? ProgramArgument(argument) : argument);
+        bool programPaths = OperatingSystem.IsWindows() && (payload is not null || InDirectory(executable, Path.Combine(Root, "libexec", "llvm", "bin")));
+        foreach (string argument in programPaths ? ProgramArguments(arguments, LlvmManaged.ProgramPath) : arguments)
+            start.ArgumentList.Add(argument);
         return start;
     }
+
+    /// <summary>Whether an executable named by a path is in <paramref name="directory"/>; a bare name (dotnet, clang-22) is
+    /// looked up on PATH, not in the current directory, so it never is.</summary>
+    internal static bool InDirectory(string executable, string directory) => executable.IndexOfAny(['/', '\\']) >= 0 &&
+        string.Equals(Path.GetDirectoryName(Path.GetFullPath(executable)), Path.GetFullPath(directory), StringComparison.OrdinalIgnoreCase);
 
     /// <summary>Options whose value, joined to them, is a path: on Windows it is given to a portable tool in the program's form.</summary>
     private static readonly string[] PathOptions = [.. new[] { "-I", "-L", "-o", "-F", "-J", "@", "-isystem", "-iquote", "-idirafter", "-include", "-imacros",
         "-isysroot", "-iprefix", "-iwithprefix", "-include-pch", "-MF", "-MT", "-MQ", "-module-dir", "--sysroot=", "-resource-dir=", "-fmodule-file=",
-        "-fdebug-prefix-map=", "-ffile-prefix-map=", "-fmacro-prefix-map=", "-fdebug-compilation-dir=", "-fcoverage-compilation-dir=",
+        "-fdebug-compilation-dir=", "-fcoverage-compilation-dir=", "-object-file-name=",
         "-fprofile-instr-generate=", "-fprofile-instr-use=", "-fprofile-use=", "-fprofile-generate=", "-fcrash-diagnostics-dir=",
         "--internalize-public-api-file=" }.OrderByDescending(option => option.Length)];
 
+    /// <summary>Options whose value, joined to them, is <c>OLD=NEW</c>, two paths split at the first '=' as Clang splits them.</summary>
+    private static readonly string[] PrefixMapOptions = ["-fdebug-prefix-map=", "-ffile-prefix-map=", "-fmacro-prefix-map=", "-fcoverage-prefix-map="];
+
+    /// <summary>Options whose separate value is not a path: a macro, a language, a target or a name.</summary>
+    private static readonly HashSet<string> NamedValueOptions = new(StringComparer.Ordinal) { "-D", "-U", "-x", "-arch", "-target", "-mthread-model",
+        "-meabi", "-G", "-hlsl-entry", "--analyzer-output", "-darwin-target-variant", "-darwin-target-variant-triple", "-fexperimental-openacc-macro-override" };
+
     /// <summary>
-    /// An argument for a portable tool on Windows, where the program sees paths in its own form (docs/dev/host-abi.md):
+    /// The arguments for a portable tool on Windows, where the program sees paths in its own form (docs/dev/host-abi.md):
     /// "C:\src\a.c" is "/c/src/a.c", and a relative "src\a.c" is "src/a.c", which LLVM's POSIX path functions split as the
-    /// directory of a quoted #include. That applies to an argument that is not an option, and to the value joined to a path
-    /// option (-IC:\include, --sysroot=C:\root); other options (-DNAME=C:\x) pass unchanged.
+    /// directory of a quoted #include. <paramref name="path"/> converts one path. That applies to an argument that is not an
+    /// option, unless it is the separate value of an option that names something else (-D NAME=C:\x, -x c); to the value
+    /// joined to a path option (-IC:\include, --sysroot=C:\root); and to both sides of a prefix map
+    /// (-ffile-prefix-map=C:\src=D:\out). Other options (-DNAME=C:\x) pass unchanged.
     /// </summary>
-    internal static string ProgramArgument(string argument)
+    internal static IEnumerable<string> ProgramArguments(IEnumerable<string> arguments, Func<string, string> path)
+    {
+        bool named = false;
+        foreach (string argument in arguments)
+        {
+            if (named) { named = false; yield return argument; continue; }
+            named = NamedValueOptions.Contains(argument);
+            yield return ProgramArgument(argument, path);
+        }
+    }
+
+    private static string ProgramArgument(string argument, Func<string, string> path)
     {
         if (argument.Length == 0) return argument;
-        if (argument[0] != '-' && argument[0] != '@') return LlvmManaged.ProgramPath(argument);
+        if (argument[0] != '-' && argument[0] != '@') return path(argument);
+        foreach (string option in PrefixMapOptions)
+            if (argument.StartsWith(option, StringComparison.Ordinal) && argument.IndexOf('=', option.Length) is int separator and > 0)
+                return option + path(argument[option.Length..separator]) + "=" + path(argument[(separator + 1)..]);
         foreach (string option in PathOptions)
             if (argument.Length > option.Length && argument.StartsWith(option, StringComparison.Ordinal))
-                return option + LlvmManaged.ProgramPath(argument[option.Length..]);
+                return option + path(argument[option.Length..]);
         return argument;
     }
 }

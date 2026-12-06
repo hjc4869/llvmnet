@@ -35,7 +35,7 @@ for runtime in system portable; do
     llvm-ar-22 rcs "$out/example.a" "$out/library.o"
     "${compiler[@]}" "$out/main.o" -L"$out" -l:example.a -o "$out/exact.dll"
     dotnet "$out/exact.dll"
-    expect_failure "$out/missing.log" 'Cannot find LLVM bitcode archive libmissing.a in the -L directories' "${compiler[@]}" "$out/main.o" -L"$out" -lmissing -o "$out/missing.dll"
+    expect_failure "$out/missing.log" 'Cannot find LLVM bitcode archive libmissing.a or libmissing.so in the -L directories' "${compiler[@]}" "$out/main.o" -L"$out" -lmissing -o "$out/missing.dll"
     # An input is linked by its content, whatever its name: archives named .so, .lib or .o, also through -l:<file>, a
     # bitcode object named .a, and a thin archive.
     cp "$out/example.a" "$out/libexample.so"
@@ -47,8 +47,17 @@ for runtime in system portable; do
         "${compiler[@]}" "$out/main.o" "$out/$input" -o "$out/by-content.dll"
         dotnet "$out/by-content.dll"
     done
+    # -S on an object writes its textual IR, as for a .bc input (TC-26, review 1.37).
+    "${compiler[@]}" -S "$out/library.o" -o "$out/library-text.ll"
+    grep -q '^define ' "$out/library-text.ll"
     "${compiler[@]}" "$out/main.o" -L"$out" -l:libexample.so -o "$out/exact-so.dll"
     dotnet "$out/exact-so.dll"
+    # -l<name> takes lib<name>.so when it is an archive of bitcode, as llvmnet's CMake platform builds a SHARED library,
+    # after lib<name>.a in each directory; a native lib<name>.so in an earlier directory is passed over (TC-26, review 1.22).
+    mkdir -p "$out/native"
+    cp "$(type -P true)" "$out/native/libexample.so"
+    "${compiler[@]}" "$out/main.o" -L"$out/native" -L"$out" -lexample -o "$out/so-archive.dll"
+    dotnet "$out/so-archive.dll"
     # Archives resolve in any order: libneeds.a needs provided() from libprovides.a, which is named first.
     "${compiler[@]}" -c "$fixtures/needs.c" -o "$out/needs.o"
     "${compiler[@]}" -c "$fixtures/provides.c" -o "$out/provides.o"
@@ -70,6 +79,14 @@ for runtime in system portable; do
     cp "$out/libctor.a" "$out/ctor.lib"
     "${compiler[@]}" "$fixtures/main-needs.c" -L"$out" -lprovides -lneeds -Wl,--whole-archive "$out/ctor.lib" -Wl,--no-whole-archive -o "$out/whole-lib.dll"
     dotnet "$out/whole-lib.dll" | grep -q '^constructor from the archive$'
+    # A library links where -l names it among the inputs, as natively: of two weak definitions the first linked stays, so
+    # a whole archive named before the program supplies it, and one named after does not (TC-26, review 4.15).
+    "${compiler[@]}" -c "$fixtures/weak-archive.c" -o "$out/weak-archive.o"
+    llvm-ar-22 rcs "$out/libweak.a" "$out/weak-archive.o"
+    "${compiler[@]}" -L"$out" -Wl,--whole-archive -lweak -Wl,--no-whole-archive "$fixtures/weak-main.c" -o "$out/weak-before.dll"
+    dotnet "$out/weak-before.dll" | grep -q '^source archive$'
+    "${compiler[@]}" "$fixtures/weak-main.c" -L"$out" -Wl,--whole-archive -lweak -Wl,--no-whole-archive -o "$out/weak-after.dll"
+    dotnet "$out/weak-after.dll" | grep -q '^source program$'
     # An archive member that defines main is linked (the gtest_main and Catch2 idiom), also when archives are all the
     # inputs; it stays out when the program defines main, and a relocatable link has no entry point to resolve.
     "${compiler[@]}" -c "$fixtures/archived-main.c" -o "$out/archived-main.o"
@@ -100,7 +117,7 @@ for runtime in system portable; do
     "${compiler[@]}" -r -L"$out" -Wl,--whole-archive -lctor -o "$out/all-members.o"
     llvm-nm-22 --defined-only "$out/all-members.o" | grep -q ' T archived_only$'
     expect_failure "$out/only-archives.log" 'at least one explicit object or source as the link root' "${compiler[@]}" -r -L"$out" -lctor -o "$out/no-root.o"
-    printf 'PASS: %s: -c on IR and objects, -l:<file>, inputs by content, archive order and rescanning, whole archives, main from an archive, duplicate diagnostics, -r of archives\n' "$runtime"
+    printf 'PASS: %s: -c on IR and objects, -l:<file>, inputs by content, archive order and rescanning, whole archives in place, main from an archive, duplicate diagnostics, -r of archives\n' "$runtime"
 done
 # An object of the other mode is rejected by -c as by a link.
 expect_failure "$test_output/mismatch.log" 'ABI mismatch' "$llvmnet" --runtime=portable -c "$test_output/system/library.o" -o "$test_output/mismatch.o"

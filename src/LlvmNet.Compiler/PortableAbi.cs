@@ -51,10 +51,12 @@ internal static class PortableAbi
         // The fixed x86-64 data layout must not imply x86 instruction sets: libraries select x86 code paths by these
         // macros. --isa=x86-64-v2 and x86-64-v3 keep them, with the SSE3 to AVX2 ones -march adds, because the runtime
         // translates those intrinsics, and the MMX ones, which Clang implements with SSE2 (ADR-16 Level 2); the layouts
-        // do not depend on them.
+        // do not depend on them. The baseline also drops the target's other x86 names: its CPU (__k8 and the tuning
+        // macro of -march=x86-64) and the fs and gs segment qualifiers (TC-22, review 1.20).
         result.Add("-nostdinc");
         if (isa is not ("x86-64-v2" or "x86-64-v3"))
-            result.AddRange(["-U__x86_64__", "-U__amd64__", "-U__amd64", "-U__SSE__", "-U__SSE2__", "-U__MMX__", "-U__SSE_MATH__", "-U__SSE2_MATH__", "-U__FXSR__"]);
+            result.AddRange(["-U__x86_64__", "-U__x86_64", "-U__amd64__", "-U__amd64", "-U__k8", "-U__k8__", "-U__tune_k8__", "-U__SEG_FS", "-U__SEG_GS", "-U__seg_fs", "-U__seg_gs",
+                "-U__SSE__", "-U__SSE2__", "-U__MMX__", "-U__SSE_MATH__", "-U__SSE2_MATH__", "-U__FXSR__"]);
         if (cpp)
         {
             string cppInclude = Path.Combine(Sysroot, "include", "c++", "v1");
@@ -89,7 +91,7 @@ internal static class PortableAbi
         string resource = process.StandardOutput.ReadToEnd().Trim();
         process.WaitForExit();
         // A portable clang on Windows prints the directory in its own form (/c/...).
-        if (OperatingSystem.IsWindows() && resource.Length > 2 && resource[0] == '/' && char.IsAsciiLetter(resource[1]) && (resource.Length == 2 || resource[2] == '/'))
+        if (OperatingSystem.IsWindows() && resource.Length >= 2 && resource[0] == '/' && char.IsAsciiLetter(resource[1]) && (resource.Length == 2 || resource[2] == '/'))
             resource = resource[1] + ":" + resource[2..];
         if (process.ExitCode != 0 || !Directory.Exists(Path.Combine(resource, "include")))
             throw new DirectoryNotFoundException("Clang's builtin headers are missing.");

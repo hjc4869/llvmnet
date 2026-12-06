@@ -49,7 +49,7 @@ An archive in place of the objects contributes its native members. Projects whos
 
 Assembly reads tables the C defines (ffmpeg's `ff_pw_*` constants, its run-time-initialized transform tables), and C reads tables the assembly defines. Both must see one copy, so a package's library holds the storage of every shared variable, and the program uses it there:
 
-- `data` in the manifest names the variables. For each, the library exports an accessor, `void *llvmnet_kernel_data_<name>(void)`, which returns its address.
+- `data` in the manifest names the variables, as C names them (identifiers; anything else is an error, as is such a name given to `--print-kernel-data`). For each, the library exports an accessor, `void *llvmnet_kernel_data_<name>(void)`, which returns its address.
 - A variable the program defines lives in the library's storage where the running host has the library: the image's initializer copies the C initializer there, and the program's code and the kernels then read and write the same bytes. Where the host has no library, the program allocates it itself, as without a package.
 - A variable only the kernels define is the library's. Where the host has no library, the program gets zeroed storage of its declared size, which its C paths should not read.
 
@@ -82,7 +82,7 @@ llvmnet: native kernel dsp_add of package dsp was called, but the package has no
 
 ## What crosses the boundary
 
-Kernels take and return integers of up to 64 bits, pointers, `float` and `double`. Narrow integer arguments are extended as their `signext` or `zeroext` attribute says, which the native conventions expect, and narrow results are taken from their low bits. A kernel that is variadic or takes or returns a structure in memory (`byval`, `sret`) is a compile error naming it; a small structure that the System V convention passes in registers arrives as its integers, which only matches the native convention where the package's identifiers use System V too. The data a kernel reads is laid out by the portable ABI (`dotnet64-v2`), which agrees with every supported host for fixed-width types, pointers, `float` and `double`; declare kernels with `int64_t` rather than `long`, which is 32 bits on Windows. A kernel must not call back into the program.
+Kernels take and return integers of up to 64 bits, pointers, `float` and `double`. Narrow integer arguments are passed at their width and extended as their `signext` or `zeroext` attribute says, which the native conventions expect (macOS ARM64 packs narrow arguments on the stack at their width), and narrow results are taken from their low bits. A kernel that is variadic or takes or returns a structure in memory (`byval`, `sret`) is a compile error naming it; a small structure that the System V convention passes in registers arrives as its integers, which only matches the native convention where the package's identifiers use System V too. The data a kernel reads is laid out by the portable ABI (`dotnet64-v2`), which agrees with every supported host for fixed-width types, pointers, `float` and `double`; declare kernels with `int64_t` rather than `long`, which is 32 bits on Windows. A kernel must not call back into the program.
 
 A function-pointer call of a small kernel costs 2.7 ns as NativeAOT and 4.8 ns under the JIT, against 1.1 ns natively ([evidence](../evidence/2026-11-04-native-kernels.md)); kernels that do real work per call hide the difference.
 

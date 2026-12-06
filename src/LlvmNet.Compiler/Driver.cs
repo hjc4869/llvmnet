@@ -71,8 +71,9 @@ internal sealed class Invocation
     internal List<string> Frontend { get; } = [];
     internal List<LinkInput> Inputs { get; } = [];
     internal List<string> SearchPaths { get; } = [];
-    /// <summary>-l libraries with the whole-archive state in effect where each was named.</summary>
-    internal List<(string Name, bool WholeArchive)> Libraries { get; } = [];
+    /// <summary>-l libraries with the whole-archive state in effect where each was named, and the number of inputs before
+    /// each: a library links where it is on the command line, among the inputs.</summary>
+    internal List<(string Name, bool WholeArchive, int Position)> Libraries { get; } = [];
     internal string? Output { get; private set; }
     internal string? KeepIr { get; private set; }
     internal bool CompileOnly { get; private set; }
@@ -99,6 +100,10 @@ internal sealed class Invocation
     internal List<string> KernelDirectories { get; } = [];
     /// <summary>Whether the command line gives --vector-width, which then wins over the width x86-64-v3 implies.</summary>
     internal bool VectorWidthGiven { get; private set; }
+    /// <summary>The highest level an x86 feature flag names in portable mode, and the flag, applied after the parse.</summary>
+    private (string Level, string Flag)? isaAlias;
+    /// <summary>Where the notes on options without effect go: with -v only.</summary>
+    private readonly Diagnostics? notes;
     /// <summary>The hidden --print-kernel-data: a file of the data names a kernel package shares with the program.</summary>
     internal string? KernelData { get; private set; }
     internal bool ListExtensions { get; private set; }
@@ -124,6 +129,9 @@ internal sealed class Invocation
         if (Options.Runtime == "managed-host")
             throw new ArgumentException("--runtime=managed-host was removed (ADR-04); use --runtime=portable for a platform-neutral .NET ABI or --runtime=system for the native Linux ABI.");
         if (Options.Runtime is not ("system" or "portable")) throw new ArgumentException("--runtime requires portable or system.");
+        // With -v, wherever it is, an option without effect gets a note, in the colors the command line asks for (review
+        // 1.37 and 2.9, TC-26).
+        if (arguments.Any(other => other.Is("-v"))) notes = new Diagnostics([.. arguments.SelectMany(argument => argument.AsGiven)]);
         List<string> linker = [];
         string? language = null;
         bool wholeArchive = false;
@@ -147,10 +155,10 @@ internal sealed class Invocation
                         continue;
                     throw new ArgumentException(DriverOptions.RejectionMessage(spec, argument.Text, Options.Runtime));
                 case Handling.Ignored:
-                    if (Options.Verbose || arguments.Any(other => other.Is("-v"))) Console.Error.WriteLine("llvmnet: note: " + DriverOptions.IgnoredNote(spec, argument.Text, Options.Runtime));
+                    notes?.Note(null, DriverOptions.IgnoredNote(spec, argument.Text, Options.Runtime));
                     continue;
                 case Handling.Forwarded:
-                    Frontend.AddRange(argument.AsGiven.Select(text => text.Replace("\0", "", StringComparison.Ordinal)));
+                    Frontend.AddRange(argument.AsGiven);
                     if (spec.Name is "-module-dir" or "-J") ModuleDirectoryGiven = true;
                     continue;
             }
@@ -172,7 +180,7 @@ internal sealed class Invocation
                 case "-l":
                     wholeArchive = ApplyLinker(linker, wholeArchive);
                     linker.Clear();
-                    Libraries.Add((value, wholeArchive));
+                    Libraries.Add((value, wholeArchive, Inputs.Count));
                     break;
                 case "-nostdlib": StartFiles = false; DefaultLibraries = false; break;
                 case "-nostartfiles": StartFiles = false; break;
@@ -195,9 +203,9 @@ internal sealed class Invocation
                 case var alias when DriverOptions.IsaAliases.Contains(alias) || DriverOptions.IsaV3Aliases.Contains(alias):
                     // An x86 SIMD feature flag in portable mode (system mode forwards it): its level, unless a higher one is
                     // already given, and the flag itself for Clang, which enables what it names (-mpclmul beyond the level).
+                    // The highest level the command line names applies, wherever --isa is (review 1.33, TC-26): see Validate.
                     string level = DriverOptions.IsaV3Aliases.Contains(alias) ? "x86-64-v3" : "x86-64-v2";
-                    if (Options.Isa == "wasm-simd128") throw new ArgumentException($"{argument.Text} selects {level}, which cannot be combined with --isa=wasm-simd128.");
-                    if (Options.Isa != "x86-64-v3") Options.Isa = level;
+                    if (isaAlias is not { Level: "x86-64-v3" }) isaAlias = (level, argument.Text);
                     Frontend.Add(argument.Text);
                     break;
                 case "--vector-width=":
@@ -215,7 +223,11 @@ internal sealed class Invocation
                     break;
                 case "--cil-reference": Options.CilReferences.Add(Path.GetFullPath(value)); break;
                 case "--embed-libc": Options.EmbedLibc = true; break;
-                case "--system-library": Options.SystemLibraries.Add(value); break;
+                case "--system-library":
+                    // A value with a directory names a file, which the bridge's link and the NativeAOT project take by
+                    // its full path; a bare name is the dynamic loader's to find (-l:<name>).
+                    Options.SystemLibraries.Add(value.IndexOfAny(['/', Path.DirectorySeparatorChar]) >= 0 ? Path.GetFullPath(value) : value);
+                    break;
                 case "--extension": ExtensionNames.Add(value); break;
                 case "--native-kernels": KernelDirectories.Add(Path.GetFullPath(value)); break;
                 case "--print-kernel-data=": KernelData = Path.GetFullPath(value); break;
@@ -278,7 +290,7 @@ internal sealed class Invocation
                 case Handling.Rejected:
                     throw new ArgumentException(DriverOptions.RejectionMessage(spec, "-Wl," + argument.Text, Options.Runtime));
                 case Handling.Ignored:
-                    if (Options.Verbose) Console.Error.WriteLine("llvmnet: note: " + DriverOptions.IgnoredNote(spec, "-Wl," + argument.Text, Options.Runtime));
+                    notes?.Note(null, DriverOptions.IgnoredNote(spec, "-Wl," + argument.Text, Options.Runtime));
                     continue;
             }
             switch (spec.Name)
@@ -311,6 +323,11 @@ internal sealed class Invocation
         if (Options.Runtime != "system" && Options.SystemLibraries.Count != 0) throw new ArgumentException("--system-library requires --runtime=system.");
         if (Options.EmbedLibc && (!Options.Library || Options.Runtime != "portable"))
             throw new ArgumentException("--embed-libc requires -shared in portable mode: it links the portable C library into a managed library.");
+        if (isaAlias is (string aliasLevel, string flag))
+        {
+            if (Options.Isa == "wasm-simd128") throw new ArgumentException($"{flag} selects {aliasLevel}, which cannot be combined with --isa=wasm-simd128.");
+            if (Options.Isa == "baseline" || aliasLevel == "x86-64-v3") Options.Isa = aliasLevel;
+        }
         // x86-64-v3 code targets AVX2 hosts, where 256-bit vectors held whole run faster than as two halves (SV-06); a
         // --vector-width the command line gives wins.
         if (Options.Isa == "x86-64-v3" && !VectorWidthGiven) Options.VectorWidth = 256;
@@ -433,6 +450,9 @@ internal static class Driver
             return 0;
         }
         List<string> frontend = invocation.Frontend;
+        // -v also has the frontend show its own commands and include search, which build systems read from `-E -v`
+        // (Meson's include-directory probe; review 4.14, TC-26).
+        if (options.Verbose && !frontend.Contains("-v")) frontend.Add("-v");
         if (options.Simd128)
             frontend.InsertRange(0, ["-D__LLVMNET_SIMD128__=1", "-I", Path.Combine(Toolchain.Root, "sysroot", "simd128", "include")]);
         List<LinkInput> inputs = invocation.Inputs;
@@ -453,7 +473,8 @@ internal static class Driver
             if (options.Runtime == "portable") preprocessing.InsertRange(0, PortableAbi.Arguments(frontend, fortranInput, driver == "clang++" || inputs.Any(IsCpp), options.Isa));
             else if (!fortranInput) preprocessing.InsertRange(0, ["-idirafter", Extensions.InterfaceInclude]);
             if (!fortranInput) preprocessing.InsertRange(0, IsaArguments(options.Isa));
-            if (driver == "clang++") preprocessing.Insert(0, "--driver-mode=g++");
+            // Flang has its own driver; g++ mode is Clang's, for C++ under llvmnet-clang++.
+            if (driver == "clang++" && !fortranInput) preprocessing.Insert(0, "--driver-mode=g++");
             return Toolchain.Run(fortranInput ? flang : clang, preprocessing, verbose, options.Runtime == "portable");
         }
         if (inputs.Count == 0 && invocation.Libraries.Count == 0)
@@ -470,8 +491,11 @@ internal static class Driver
             List<string> nativeInputs = [];
             Dictionary<string, string> assemblySources = [];
             string members = Path.Combine(temporary, "native-members");
+            // Where the bitcode of each input starts: the -l libraries named before an input link before it (review 4.15).
+            List<int> positions = [];
             foreach (LinkInput input in inputs)
             {
+                positions.Add(bitcode.Count);
                 string extension = Path.GetExtension(input.Path);
                 if (input.Language is "assembler" or "assembler-with-cpp" || input.Language is null && extension is ".s" or ".S" or ".sx" or ".asm")
                 {
@@ -498,8 +522,10 @@ internal static class Driver
                 // A linker input is what its content says, as for a native linker: an archive named .so or .lib, say.
                 if (input.Language is null && !SourceExtensions.Contains(extension) && !IsFortran(input))
                     extension = LinkerInputKind(input.Path) ?? extension;
-                bool ir = input.Language == "ir" || input.Language is null && extension is ".bc" or ".ll";
-                if (extension is ".o" or ".a" && input.Language is null || ir && !invocation.CompileOnly)
+                // -S on an object writes its textual IR, as for a .bc input: the object is LLVM IR (review 1.37, TC-26).
+                bool objectAsIr = invocation.Textual && extension == ".o" && input.Language is null;
+                bool ir = input.Language == "ir" || input.Language is null && extension is ".bc" or ".ll" || objectAsIr;
+                if (extension is ".o" or ".a" && input.Language is null && !objectAsIr || ir && !invocation.CompileOnly)
                 {
                     if (invocation.CompileOnly)
                     {
@@ -514,13 +540,13 @@ internal static class Driver
                 }
                 bool fortran = driver == "flang" || IsFortran(input);
                 bool cpp = driver == "clang++" || IsCpp(input);
-                if (!fortran && input.Language is null && !SourceExtensions.Contains(extension))
+                if (!fortran && input.Language is null && !SourceExtensions.Contains(extension) && !objectAsIr)
                     throw new NotSupportedException($"Unsupported input kind: {input.Path} (name the language with -x)");
                 string destination = invocation.CompileOnly ? invocation.Output ?? Path.GetFileNameWithoutExtension(input.Path) + (invocation.Textual ? ".ll" : ".o") : Path.Combine(temporary, $"input{bitcode.Count}.bc");
                 // -O1 unless the command line gives a level (ADR-11). The frontend then decides the vectorizers by the level,
                 // as natively: -O2 and above run them, -O1 does not (the owner's SV-05 decision of 2026-11-05).
                 List<string> command = ["-O1"];
-                if (driver == "clang++") command.Add("--driver-mode=g++");
+                if (driver == "clang++" && !fortran) command.Add("--driver-mode=g++");
                 // LLVM IR gets the mode's target and macros only; its headers and feature macros do not apply.
                 if (options.Runtime == "portable") command.AddRange(ir ? PortableAbi.Arguments(frontend, true, false, "baseline") : PortableAbi.Arguments(frontend, fortran, cpp, options.Isa));
                 // <llvmnet/ext.h> after the host's headers, so that it shadows nothing.
@@ -542,6 +568,7 @@ internal static class Driver
                 string? stamp = options.Runtime == "portable" && !fortran && !ir && !invocation.Textual ? PortableAbi.AbiStamp(options.Isa) : null;
                 if (stamp is not null) command.AddRange(["-Xclang", "-mlink-builtin-bitcode", "-Xclang", stamp]);
                 if (input.Language is not null) command.AddRange(["-x", input.Language]);
+                else if (objectAsIr) command.AddRange(["-x", "ir"]);
                 command.AddRange([input.Path, "-o", destination]);
                 int result = Toolchain.Run(fortran ? flang : clang, command, verbose, options.Runtime == "portable");
                 if (result != 0)
@@ -559,28 +586,32 @@ internal static class Driver
                         throw new InvalidOperationException($"the frontend's output {destination} is not LLVM {(invocation.Textual ? "IR" : "bitcode")} ({error.Message}); an option such as --analyze, -emit-ast or --precompile changes what the frontend writes.");
                     }
                 }
-                if (warn) WarnX86Intrinsics(destination, written, options.Runtime == "system", new Diagnostics(arguments));
+                if (warn) WarnX86Intrinsics(destination, written, options.Runtime == "system", options.Warnings ?? new Diagnostics(arguments));
                 bitcode.Add((destination, false));
             }
             if (invocation.CompileOnly || invocation.DryRun)
                 return 0;
             List<ExtensionPackage> extensions = [.. invocation.ExtensionNames.Select(Extensions.Find)];
-            foreach ((string library, bool wholeArchive) in invocation.Libraries)
+            // The libraries link in their places among the inputs, as for a native linker: the order decides which of two
+            // weak definitions --whole-archive links and the order of constructors (review 4.15, TC-26). The linker
+            // extracts archive members after every object, wherever the archive is.
+            positions.Add(bitcode.Count);
+            int placed = 0;
+            foreach ((string library, bool wholeArchive, int position) in invocation.Libraries)
             {
                 // Parts of the C library in both modes; in portable mode the sysroot also supplies the C++ and Fortran runtimes.
                 if (CLibraryNames.Contains(library) || options.Runtime == "portable" && PortableRuntimeNames.Contains(library))
                     continue;
-                // -l:name names the file exactly; -lname looks for libname.a, then for a native extension that answers the name.
-                string file = library.StartsWith(':') ? library[1..] : $"lib{library}.a";
-                string? archive = invocation.SearchPaths.Select(directory => Path.Combine(directory, file)).FirstOrDefault(File.Exists);
+                // -l:name names the file exactly; -lname looks for an archive, then for a native extension that answers the name.
+                string? archive = FindLibrary(library, invocation.SearchPaths);
                 if (archive is null && !library.StartsWith(':') && Extensions.ForLibrary(library) is ExtensionPackage extension)
                 {
                     extensions.Add(extension);
                     continue;
                 }
                 if (archive is null)
-                    throw new FileNotFoundException($"Cannot find LLVM bitcode archive {file} in the -L directories ({string.Join(", ", invocation.SearchPaths.DefaultIfEmpty("none given"))}), and no native extension answers -l{library}. Native libraries need --runtime=system with --system-library, or a native extension (llvmnet --list-extensions).");
-                bitcode.Add((archive, wholeArchive));
+                    throw new FileNotFoundException($"Cannot find LLVM bitcode archive {(library.StartsWith(':') ? library[1..] : $"lib{library}.a or lib{library}.so")} in the -L directories ({string.Join(", ", invocation.SearchPaths.DefaultIfEmpty("none given"))}), and no native extension answers -l{library}. Native libraries need --runtime=system with --system-library, or a native extension (llvmnet --list-extensions).");
+                bitcode.Insert(positions[position] + placed++, (archive, wholeArchive));
             }
             // A native extension is a managed reference registered at start in portable mode, and its Linux libraries in
             // system mode, where generated bridges call them directly.
@@ -771,22 +802,29 @@ internal static class Driver
     /// </summary>
     internal static string KernelDataSource(nint module, IEnumerable<string> names)
     {
+        // The names become C declarations, so a name that is not a C identifier would be compiled as code (review 2.1).
+        if (names.FirstOrDefault(name => !KernelPackage.IsDataName(name)) is string invalid)
+            throw new InvalidDataException($"shared data '{invalid}' is not a C identifier; a kernel package's data are named as C names them.");
         nint layout = Llvm.LLVMCreateTargetData(Llvm.LLVMGetDataLayoutStr(module));
-        var source = new System.Text.StringBuilder("/* Generated by llvmnet --print-kernel-data: the data this kernel package shares with the program. */\n");
-        foreach (string name in names)
+        try
         {
-            nint global = Llvm.LLVMGetNamedGlobal(module, name);
-            if (global != 0 && Llvm.LLVMGetInitializer(global) != 0)
+            var source = new System.Text.StringBuilder("/* Generated by llvmnet --print-kernel-data: the data this kernel package shares with the program. */\n");
+            foreach (string name in names)
             {
-                nint type = Llvm.LLVMGlobalGetValueType(global);
-                uint alignment = Math.Max(Llvm.LLVMGetAlignment(global), Llvm.LLVMABIAlignmentOfType(layout, type));
-                source.Append($"__attribute__((aligned({alignment}))) unsigned char {name}[{Math.Max(Llvm.LLVMABISizeOfType(layout, type), 1)}];\n");
+                nint global = Llvm.LLVMGetNamedGlobal(module, name);
+                if (global != 0 && Llvm.LLVMGetInitializer(global) != 0)
+                {
+                    nint type = Llvm.LLVMGlobalGetValueType(global);
+                    uint alignment = Math.Max(Llvm.LLVMGetAlignment(global), Llvm.LLVMABIAlignmentOfType(layout, type));
+                    source.Append($"__attribute__((aligned({alignment}))) unsigned char {name}[{Math.Max(Llvm.LLVMABISizeOfType(layout, type), 1)}];\n");
+                }
+                else
+                    source.Append($"extern unsigned char {name}[];\n");
+                source.Append($"void *{KernelPackage.Accessor(name)}(void) {{ return {name}; }}\n");
             }
-            else
-                source.Append($"extern unsigned char {name}[];\n");
-            source.Append($"void *{KernelPackage.Accessor(name)}(void) {{ return {name}; }}\n");
+            return source.ToString();
         }
-        return source.ToString();
+        finally { Llvm.LLVMDisposeTargetData(layout); }
     }
 
     /// <summary>
@@ -887,9 +925,11 @@ internal static class Driver
         }
         catch (IOException) { return false; }
         catch (UnauthorizedAccessException) { return false; }
-        // ELF: the relocatable type (1) at offset 16; Mach-O's 64- and 32-bit magic; COFF objects for x64 and ARM64.
+        // ELF: the relocatable type (1) at offset 16; Mach-O's 64- and 32-bit magic with the object type (MH_OBJECT, 1) at
+        // offset 12, not a library or an executable (review 1.37, TC-26); COFF objects for x64 and ARM64.
         if (read >= 18 && magic[..4].SequenceEqual((ReadOnlySpan<byte>)[0x7F, (byte)'E', (byte)'L', (byte)'F'])) return magic[16] == 1 && magic[17] == 0;
-        if (read >= 4 && (magic[..4].SequenceEqual((ReadOnlySpan<byte>)[0xCF, 0xFA, 0xED, 0xFE]) || magic[..4].SequenceEqual((ReadOnlySpan<byte>)[0xCE, 0xFA, 0xED, 0xFE]))) return true;
+        if (read >= 4 && (magic[..4].SequenceEqual((ReadOnlySpan<byte>)[0xCF, 0xFA, 0xED, 0xFE]) || magic[..4].SequenceEqual((ReadOnlySpan<byte>)[0xCE, 0xFA, 0xED, 0xFE])))
+            return read >= 16 && magic[12..16].SequenceEqual((ReadOnlySpan<byte>)[1, 0, 0, 0]);
         return read >= 2 && (magic[..2].SequenceEqual((ReadOnlySpan<byte>)[0x64, 0x86]) || magic[..2].SequenceEqual((ReadOnlySpan<byte>)[0x64, 0xAA]));
     }
 
@@ -919,6 +959,27 @@ internal static class Driver
         if (input.Language is not null) command.AddRange(["-x", input.Language]);
         command.AddRange([input.Path, "-o", destination]);
         return Toolchain.Run(clang, command, verbose);
+    }
+
+    /// <summary>
+    /// The archive <c>-l&lt;name&gt;</c> links: in each -L directory in order, lib&lt;name&gt;.a, then lib&lt;name&gt;.so when it is
+    /// an archive of bitcode, as llvmnet's CMake platform builds a SHARED library (review 1.22, TC-26); a native
+    /// lib&lt;name&gt;.so is passed over. <c>-l:&lt;file&gt;</c> names the file exactly.
+    /// </summary>
+    internal static string? FindLibrary(string library, IEnumerable<string> directories)
+    {
+        foreach (string directory in directories)
+        {
+            if (library.StartsWith(':'))
+            {
+                if (File.Exists(Path.Combine(directory, library[1..]))) return Path.Combine(directory, library[1..]);
+                continue;
+            }
+            string archive = Path.Combine(directory, $"lib{library}.a"), shared = Path.Combine(directory, $"lib{library}.so");
+            if (File.Exists(archive)) return archive;
+            if (LinkerInputKind(shared) == ".a") return shared;
+        }
+        return null;
     }
 
     /// <summary>

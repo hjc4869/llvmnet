@@ -1,3 +1,5 @@
+using System.Reflection.Metadata;
+using System.Reflection.PortableExecutable;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -41,8 +43,19 @@ internal static partial class Extensions
 
     /// <summary>The include directories of the installed extensions, in name order: they are on the portable include path,
     /// after the sysroot's own headers, as a -dev package's headers would be.</summary>
-    internal static IEnumerable<string> IncludeDirectories() => !System.IO.Directory.Exists(Root) ? []
-        : System.IO.Directory.GetDirectories(Root).Order(StringComparer.Ordinal).Select(directory => Path.Combine(directory, "include")).Where(System.IO.Directory.Exists);
+    internal static IEnumerable<string> IncludeDirectories() =>
+        PackageDirectories().Select(directory => Path.Combine(directory, "include")).Where(System.IO.Directory.Exists);
+
+    /// <summary>
+    /// The directories of ext/ in name order, without the &lt;name&gt;.new and &lt;name&gt;.old that --install-extension
+    /// stages a version in: a compile while it runs, or after it was stopped, sees only installed extensions (review 1.29,
+    /// TC-26).
+    /// </summary>
+    private static IEnumerable<string> PackageDirectories() => !System.IO.Directory.Exists(Root) ? []
+        : System.IO.Directory.GetDirectories(Root).Where(directory => !IsStage(Path.GetFileName(directory))).Order(StringComparer.Ordinal);
+
+    private static bool IsStage(string name) =>
+        (name.EndsWith(".new", StringComparison.Ordinal) || name.EndsWith(".old", StringComparison.Ordinal)) && NamePattern().IsMatch(name[..^4]);
 
     /// <summary>The extension named by --extension, or a usage error naming where extensions are installed.</summary>
     internal static ExtensionPackage Find(string name)
@@ -60,12 +73,11 @@ internal static partial class Extensions
     private static List<ExtensionPackage> Installed()
     {
         List<ExtensionPackage> packages = [];
-        if (System.IO.Directory.Exists(Root))
-            foreach (string directory in System.IO.Directory.GetDirectories(Root).Order(StringComparer.Ordinal))
-            {
-                try { packages.Add(Read(directory)); }
-                catch (Exception error) when (error is InvalidDataException or IOException) { }
-            }
+        foreach (string directory in PackageDirectories())
+        {
+            try { packages.Add(Read(directory)); }
+            catch (Exception error) when (error is InvalidDataException or IOException) { }
+        }
         return packages;
     }
 
@@ -111,8 +123,16 @@ internal static partial class Extensions
             problems.Add($"its manifest names it '{package.Name}', but it is installed as {installedAs} (names are lowercase letters, digits and dashes)");
         if (!File.Exists(package.Assembly))
             problems.Add($"its assembly {package.Assembly} is missing");
-        foreach (string header in package.Headers.Where(header => !File.Exists(Path.Combine(package.Include, header))))
-            problems.Add($"its header {header} is missing from {package.Include}");
+        // A header is a relative path under include/, which the include path reaches (review 2.3, TC-26).
+        string include = Path.GetFullPath(package.Include) + Path.DirectorySeparatorChar;
+        foreach (string header in package.Headers)
+        {
+            string file = Path.GetFullPath(Path.Combine(package.Include, header));
+            if (Path.IsPathRooted(header) || !file.StartsWith(include, StringComparison.Ordinal))
+                problems.Add($"its header {header} is not a path inside {package.Include}");
+            else if (!File.Exists(file))
+                problems.Add($"its header {header} is missing from {package.Include}");
+        }
         foreach (string header in Headers(package))
             if (File.Exists(Path.Combine(PortableAbi.Sysroot, "include", header)) || File.Exists(Path.Combine(PortableAbi.Sysroot, "include", "c++", "v1", header)) ||
                 File.Exists(Path.Combine(InterfaceInclude, header)))
@@ -123,7 +143,8 @@ internal static partial class Extensions
         {
             foreach (string library in package.Link.Intersect(other.Link))
                 problems.Add($"-l{library} is also answered by the extension {other.Name}");
-            foreach (string library in package.Linux.Concat(package.Windows).Concat(package.MacOS).Intersect(other.Linux.Concat(other.Windows).Concat(other.MacOS)))
+            // A host library is loaded on one operating system: names clash only within its list (review 2.9, TC-26).
+            foreach (string library in package.Linux.Intersect(other.Linux).Concat(package.Windows.Intersect(other.Windows)).Concat(package.MacOS.Intersect(other.MacOS)).Distinct())
                 problems.Add($"its host library {library} is also served by the extension {other.Name}");
             foreach (string header in Headers(package).Intersect(Headers(other)))
                 problems.Add($"its header {header} is also installed by the extension {other.Name}");
@@ -169,9 +190,10 @@ internal static partial class Extensions
             throw new InvalidOperationException($"native extension '{package.Name}': names are lowercase letters, digits and dashes.");
         if (!File.Exists(package.Assembly))
             throw new InvalidOperationException($"native extension '{package.Name}': its assembly {package.Assembly} is missing.");
-        System.Reflection.Assembly library = System.Reflection.Assembly.LoadFile(package.Assembly);
-        string? Metadata(string key) => System.Reflection.CustomAttributeExtensions.GetCustomAttributes<System.Reflection.AssemblyMetadataAttribute>(library)
-            .FirstOrDefault(attribute => attribute.Key == key)?.Value;
+        // The assembly's metadata is read, not loaded: a loaded assembly stays open, which on Windows keeps its directory
+        // from being moved and the file from being replaced (review 1.29, TC-26).
+        Dictionary<string, string?> metadata = AssemblyMetadata(package.Assembly);
+        string? Metadata(string key) => metadata.GetValueOrDefault(key);
         if (Metadata("llvmnet.abi") != PortableAbi.Tag)
             throw new InvalidOperationException($"native extension '{package.Name}': its assembly is for llvmnet.abi {Metadata("llvmnet.abi") ?? "(none)"}, not {PortableAbi.Tag}.");
         if (Metadata("llvmnet.version") is not string version || !LlvmNet.Runtime.BuildInfo.Compatible(version))
@@ -179,22 +201,37 @@ internal static partial class Extensions
         if (Metadata("llvmnet.extension") != package.Tag)
             throw new InvalidOperationException($"native extension '{package.Name}': its assembly declares llvmnet.extension {Metadata("llvmnet.extension") ?? "(none)"}, but its manifest describes {package.Tag}.");
         string destination = Path.Combine(Root, package.Name);
+        // The version is staged beside the installed one, which compiles do not read (PackageDirectories), and moved into
+        // place; the installed version is restored if that fails.
         string stage = destination + ".new", previous = destination + ".old";
         foreach (string leftover in new[] { stage, previous })
             if (System.IO.Directory.Exists(leftover)) System.IO.Directory.Delete(leftover, true);
         System.IO.Directory.CreateDirectory(Root);
-        CopyDirectory(directory, stage);
-        // The copy is checked beside the other installed extensions, so that its names are compared with theirs.
-        List<string> problems = Problems(Read(stage), package.Name);
-        if (problems.Count != 0)
+        bool replaced;
+        try
         {
-            System.IO.Directory.Delete(stage, true);
-            throw new InvalidOperationException($"native extension '{package.Name}' cannot be installed: {string.Join("; ", problems)}.");
+            CopyDirectory(directory, stage);
+            // The copy is checked beside the other installed extensions, so that its names are compared with theirs.
+            List<string> problems = Problems(Read(stage), package.Name);
+            if (problems.Count != 0)
+                throw new InvalidOperationException($"native extension '{package.Name}' cannot be installed: {string.Join("; ", problems)}.");
+            replaced = System.IO.Directory.Exists(destination);
+            if (replaced) System.IO.Directory.Move(destination, previous);
+            try { System.IO.Directory.Move(stage, destination); }
+            catch when (replaced)
+            {
+                System.IO.Directory.Move(previous, destination);
+                throw;
+            }
         }
-        bool replaced = System.IO.Directory.Exists(destination);
-        if (replaced) System.IO.Directory.Move(destination, previous);
-        System.IO.Directory.Move(stage, destination);
-        if (replaced) System.IO.Directory.Delete(previous, true);
+        finally
+        {
+            if (System.IO.Directory.Exists(stage)) System.IO.Directory.Delete(stage, true);
+        }
+        // A file of the replaced version still open elsewhere leaves it to the next install, which removes it.
+        if (replaced)
+            try { System.IO.Directory.Delete(previous, true); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
         return $"Installed native extension {package.Name} {package.Version} in {destination}{(replaced ? ", replacing the installed one" : "")}.";
     }
 
@@ -206,6 +243,29 @@ internal static partial class Extensions
             throw new ArgumentException($"native extension '{name}' is not installed in {Root}.");
         System.IO.Directory.Delete(directory, true);
         return $"Removed native extension {name} from {Root}.";
+    }
+
+    /// <summary>The assembly-level [AssemblyMetadata(key, value)] attributes of an assembly, the first of each key.</summary>
+    private static Dictionary<string, string?> AssemblyMetadata(string path)
+    {
+        using FileStream stream = File.OpenRead(path);
+        using var image = new PEReader(stream);
+        if (!image.HasMetadata) throw new BadImageFormatException($"{path} is not a .NET assembly.");
+        MetadataReader reader = image.GetMetadataReader();
+        Dictionary<string, string?> values = new(StringComparer.Ordinal);
+        foreach (CustomAttributeHandle handle in reader.GetAssemblyDefinition().GetCustomAttributes())
+        {
+            CustomAttribute attribute = reader.GetCustomAttribute(handle);
+            if (attribute.Constructor.Kind != HandleKind.MemberReference) continue;
+            MemberReference constructor = reader.GetMemberReference((MemberReferenceHandle)attribute.Constructor);
+            if (constructor.Parent.Kind != HandleKind.TypeReference) continue;
+            TypeReference type = reader.GetTypeReference((TypeReferenceHandle)constructor.Parent);
+            if (!reader.StringComparer.Equals(type.Namespace, "System.Reflection") || !reader.StringComparer.Equals(type.Name, "AssemblyMetadataAttribute")) continue;
+            BlobReader value = reader.GetBlobReader(attribute.Value);
+            if (value.ReadUInt16() != 1) continue;   // the custom attribute prolog
+            if (value.ReadSerializedString() is string key) values.TryAdd(key, value.ReadSerializedString());
+        }
+        return values;
     }
 
     private static void CopyDirectory(string source, string destination)
@@ -223,7 +283,7 @@ internal static partial class Extensions
     internal static string Listing()
     {
         var text = new StringBuilder();
-        string[] directories = System.IO.Directory.Exists(Root) ? [.. System.IO.Directory.GetDirectories(Root).Order(StringComparer.Ordinal)] : [];
+        string[] directories = [.. PackageDirectories()];
         if (directories.Length == 0) return $"No native extensions are installed in {Root}.\n";
         text.AppendLine($"Native extensions installed in {Root}:");
         foreach (string directory in directories)

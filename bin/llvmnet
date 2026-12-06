@@ -50,7 +50,7 @@ require_dotnet() {
         found=0
         for framework in "$frameworks"/10.*; do [[ -d "$framework" ]] && found=1; done
         if [[ "$found" == 0 ]]; then
-            installed="$(cd "$frameworks" && printf '%s ' *)"
+            installed="$(cd "$frameworks" && for framework in *; do if [[ -e "$framework" ]]; then printf '%s ' "$framework"; fi; done)"
             printf 'llvmnet: the .NET 10 runtime (Microsoft.NETCore.App 10.x) is required; %s has %s\n%s\n' "$dotnet" "${installed:-no runtime}" "$install_hint" >&2
             exit 150
         fi
@@ -71,6 +71,8 @@ case "$name" in
         fi
         exec "$tool" "$@"
         ;;
+    # The aliases are their frontend whatever LLVMNET_DRIVER says; llvmnet itself takes it from there or uses clang.
+    llvmnet-clang) export LLVMNET_DRIVER=clang ;;
     llvmnet-clang++) export LLVMNET_DRIVER=clang++ ;;
     llvmnet-flang) export LLVMNET_DRIVER=flang ;;
     *) export LLVMNET_DRIVER="${LLVMNET_DRIVER:-clang}" ;;

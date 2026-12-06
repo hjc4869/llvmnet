@@ -45,6 +45,20 @@ public sealed class DriverTests
         Assert.Throws<ArgumentException>(() => new Invocation(DriverOptions.Parse(["--runtime=portable", "--target=x86_64-pc-linux-gnu", "input.c"]), "clang"));
     }
 
+    /// <summary>-pthread, -stdlib= and -mtune= reach Clang in system mode and have no effect in portable mode, as their
+    /// help says (review 1.5, TC-26: the two columns were swapped).</summary>
+    [Theory]
+    [InlineData("system", true)]
+    [InlineData("portable", false)]
+    public void ModeSpecificFrontendOptionsFollowTheirHelp(string runtime, bool forwarded)
+    {
+        foreach (string option in new[] { "-pthread", "-stdlib=libc++", "-mtune=znver4" })
+        {
+            var invocation = new Invocation(DriverOptions.Parse(["--runtime=" + runtime, option, "input.c"]), "clang");
+            Assert.Equal(forwarded, invocation.Frontend.Contains(option));
+        }
+    }
+
     [Fact]
     public void FilesThatNameNoLanguageAreLinkedByTheirContent()
     {
@@ -71,6 +85,46 @@ public sealed class DriverTests
         finally { Directory.Delete(directory, true); }
     }
 
+    /// <summary>-l&lt;name&gt; finds lib&lt;name&gt;.a, or lib&lt;name&gt;.so when that is an archive of bitcode, as llvmnet's CMake
+    /// platform builds a SHARED library; a native lib&lt;name&gt;.so is passed over (review 1.22, TC-26).</summary>
+    [Fact]
+    public void LibrariesAreFoundAsArchivesUnderEitherName()
+    {
+        string directory = Directory.CreateTempSubdirectory("llvmnet-libraries-").FullName;
+        try
+        {
+            string native = Directory.CreateDirectory(Path.Combine(directory, "native")).FullName;
+            string bitcode = Directory.CreateDirectory(Path.Combine(directory, "bitcode")).FullName;
+            File.WriteAllBytes(Path.Combine(native, "libz.so"), [0x7F, (byte)'E', (byte)'L', (byte)'F', 2, 1, 1, 0]);
+            File.WriteAllText(Path.Combine(bitcode, "libz.so"), "!<arch>\n");
+            Assert.Equal(Path.Combine(bitcode, "libz.so"), Driver.FindLibrary("z", [native, bitcode]));
+            File.WriteAllText(Path.Combine(bitcode, "libz.a"), "!<arch>\n");
+            Assert.Equal(Path.Combine(bitcode, "libz.a"), Driver.FindLibrary("z", [native, bitcode]));
+            Assert.Equal(Path.Combine(native, "libz.so"), Driver.FindLibrary(":libz.so", [native, bitcode]));
+            Assert.Null(Driver.FindLibrary("z", [native]));
+        }
+        finally { Directory.Delete(directory, true); }
+    }
+
+    /// <summary>A native object is an ELF or Mach-O relocatable object or a COFF object: a Mach-O library or executable is
+    /// not one (review 1.37, TC-26).</summary>
+    [Theory]
+    [InlineData(new byte[] { 0xCF, 0xFA, 0xED, 0xFE, 0x0C, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0 }, true)]
+    [InlineData(new byte[] { 0xCF, 0xFA, 0xED, 0xFE, 0x0C, 0, 0, 1, 0, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0 }, false)]
+    [InlineData(new byte[] { 0xCF, 0xFA, 0xED, 0xFE, 0x0C, 0, 0, 1, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0 }, false)]
+    [InlineData(new byte[] { 0x7F, (byte)'E', (byte)'L', (byte)'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0x3E, 0 }, true)]
+    [InlineData(new byte[] { 0x7F, (byte)'E', (byte)'L', (byte)'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0x3E, 0 }, false)]
+    public void NativeObjectsAreRelocatable(byte[] header, bool native)
+    {
+        string path = Path.GetTempFileName();
+        try
+        {
+            File.WriteAllBytes(path, header);
+            Assert.Equal(native, Driver.IsNativeObject(path));
+        }
+        finally { File.Delete(path); }
+    }
+
     [Theory]
     [InlineData("-o", "x", new[] { "-o" }, new[] { "x" })]
     [InlineData("-ox", "x", new[] { "-o" }, new[] { "x" })]
@@ -88,6 +142,52 @@ public sealed class DriverTests
         Assert.Equal(values, parsed.Where(argument => argument.Spec is not null).Select(argument => argument.Value).Take(values.Length));
     }
 
+    /// <summary>The highest level the command line names applies, whatever the order of --isa and the x86 feature flags,
+    /// and a flag never combines with --isa=wasm-simd128 (review 1.33, TC-26).</summary>
+    [Theory]
+    [InlineData("x86-64-v3", "-mavx2", "--isa=baseline")]
+    [InlineData("x86-64-v3", "--isa=baseline", "-mavx2")]
+    [InlineData("x86-64-v3", "-mavx2", "--isa=x86-64-v2")]
+    [InlineData("x86-64-v3", "--isa=x86-64-v3", "-msse4.2")]
+    [InlineData("x86-64-v3", "-msse4.2", "--isa=x86-64-v3")]
+    [InlineData("x86-64-v2", "-msse4.2", "--isa=baseline")]
+    [InlineData(null, "-mavx2", "--isa=wasm-simd128")]
+    [InlineData(null, "--isa=wasm-simd128", "-mavx2")]
+    [InlineData(null, "-msse4.2", "--simd128")]
+    public void IsaLevelsDoNotDependOnOrder(string? level, string first, string second)
+    {
+        string[] arguments = ["--runtime=portable", first, second, "input.c"];
+        if (level is null)
+        {
+            Assert.Contains("cannot be combined with --isa=wasm-simd128", Assert.Throws<ArgumentException>(() => new Invocation(DriverOptions.Parse(arguments), "clang")).Message);
+            return;
+        }
+        Assert.Equal(level, new Invocation(DriverOptions.Parse(arguments), "clang").Options.Isa);
+    }
+
+    /// <summary>A --system-library value with a directory names a file, which the bridge's link and the NativeAOT project
+    /// get as a full path; a bare name stays for the loader to find (review 1.19, TC-26).</summary>
+    [Theory]
+    [InlineData("./libfoo.so", true)]
+    [InlineData("lib/libfoo.so", true)]
+    [InlineData("/opt/lib/libfoo.so", true)]
+    [InlineData("libfoo.so.1", false)]
+    public void SystemLibraryPathsAreMadeFull(string library, bool path)
+    {
+        var invocation = new Invocation(DriverOptions.Parse(["--runtime=system", "--system-library", library, "input.c"]), "clang");
+        Assert.Equal(path ? Path.GetFullPath(library) : library, Assert.Single(invocation.Options.SystemLibraries));
+    }
+
+    /// <summary>A joined-and-separate option reaches the frontend as the two arguments it was given (review 1.11, TC-26).</summary>
+    [Theory]
+    [InlineData("-Xarch_x86_64", "-Wall")]
+    [InlineData("-Xopenmp-target=x86_64-pc-linux-gnu", "-march=znver4")]
+    public void JoinedAndSeparateOptionsAreForwardedAsGiven(string option, string value)
+    {
+        var invocation = new Invocation(DriverOptions.Parse(["--runtime=system", option, value, "input.c"]), "clang");
+        Assert.Equal([option, value], invocation.Frontend);
+    }
+
     [Fact]
     public void EveryTableRowIsDocumentedOnce()
     {
@@ -102,6 +202,46 @@ public sealed class DriverTests
         }
         Assert.Contains("--runtime", DriverOptions.Help("clang"));
         Assert.Contains("| `-Wl,--whole-archive` |", DriverOptions.Reference());
+    }
+
+    /// <summary>Every argument after -- is an input, as in Clang; one that starts with - reaches the frontend as a path
+    /// (review 4.15, TC-26).</summary>
+    [Fact]
+    public void ArgumentsAfterDoubleDashAreInputs()
+    {
+        var invocation = new Invocation(DriverOptions.Parse(["-c", "--", "-file.c", "-", "-o", "x.c"]), "clang");
+        Assert.Equal(["./-file.c", "-", "./-o", "x.c"], invocation.Inputs.Select(input => input.Path));
+        Assert.Null(invocation.Output);
+    }
+
+    /// <summary>The linker's other spellings of the options llvmnet ignores are ignored too: -z and -h joined to their value,
+    /// and --rpath, --rpath-link and --soname with two dashes (review 4.15, TC-26).</summary>
+    [Theory]
+    [InlineData("-zrelro")]
+    [InlineData("-z", "now")]
+    [InlineData("-hlibx.so.1")]
+    [InlineData("-h", "libx.so.1")]
+    [InlineData("--rpath=/opt/lib")]
+    [InlineData("--rpath", "/opt/lib")]
+    [InlineData("--rpath-link=/opt/lib")]
+    [InlineData("--rpath-link", "/opt/lib")]
+    [InlineData("--soname=libx.so.1")]
+    [InlineData("--soname", "libx.so.1")]
+    public void LinkerAliasesAreIgnored(params string[] arguments)
+    {
+        ParsedArgument parsed = Assert.Single(DriverOptions.ParseLinker(arguments));
+        Assert.Equal(Handling.Ignored, parsed.Spec!.Portable);
+        if (arguments.Length == 2) Assert.Equal(arguments[1], parsed.Value);
+        _ = new Invocation(DriverOptions.Parse(["-Wl," + string.Join(',', arguments), "input.o"]), "clang");
+    }
+
+    /// <summary>A -l library keeps its place among the inputs, with the --whole-archive state where it is named (review
+    /// 4.15, TC-26).</summary>
+    [Fact]
+    public void LibrariesKeepTheirPlaceAmongInputs()
+    {
+        var invocation = new Invocation(DriverOptions.Parse(["-L.", "-Wl,--whole-archive", "-lfoo", "-Wl,--no-whole-archive", "a.o", "-lbar", "b.o"]), "clang");
+        Assert.Equal([("foo", true, 0), ("bar", false, 1)], invocation.Libraries);
     }
 
     [Fact]

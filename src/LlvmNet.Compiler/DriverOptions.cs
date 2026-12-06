@@ -65,9 +65,15 @@ internal sealed record OptionSpec(string Name, OptionKind Kind, string Group, st
 internal sealed record ParsedArgument(OptionSpec? Spec, string Text, string? Value)
 {
     internal bool Is(string name) => Spec?.Name == name;
-    /// <summary>The option and its value as given, for forwarding to the frontend.</summary>
-    internal IEnumerable<string> AsGiven => Spec is { TakesNext: true } && Text == Spec.Name || Spec is { Kind: OptionKind.JoinedAndSeparate }
-        ? [Text, Value ?? ""] : [Text];
+    /// <summary>The option and its value as given, for forwarding to the frontend. A joined-and-separate option's
+    /// <see cref="Value"/> is its joined part and the next argument separated by NUL; the joined part is already in
+    /// <see cref="Text"/>, so the second argument is the separate one alone.</summary>
+    internal IEnumerable<string> AsGiven => Spec switch
+    {
+        { Kind: OptionKind.JoinedAndSeparate } => [Text, Value is null ? "" : Value[(Value.IndexOf('\0') + 1)..]],
+        { TakesNext: true } when Text == Spec.Name => [Text, Value ?? ""],
+        _ => [Text]
+    };
 }
 
 internal static class DriverOptions
@@ -91,7 +97,6 @@ internal static class DriverOptions
     private const string PortableAbiReason = "it would change the versioned portable ABI (" + PortableAbi.Tag + "), whose target, data layout and headers are fixed; use --runtime=system for a native target";
     private const string NativeLinkerReason = "llvmnet links LLVM bitcode and emits CIL, so native linker options have no equivalent";
     private const string PositionReason = "position independence is a property of native code; CIL has none";
-    private const string VectorNote = "Clang's default: the vectorizers run at -O2, -O3, -Os and -Ofast, not at llvmnet's default -O1";
 
     private static readonly Handling H = Handling.Handled, F = Handling.Forwarded, I = Handling.Ignored, R = Handling.Rejected;
 
@@ -133,7 +138,7 @@ internal static class DriverOptions
         new("-###", OptionKind.Flag, Steps, "Print the frontend commands instead of running them, and stop before linking", H),
         // Inputs and libraries
         new("-L", OptionKind.JoinedOrSeparate, Inputs, "Directory searched for -l archives", H, value: "<dir>"),
-        new("-l", OptionKind.JoinedOrSeparate, Inputs, "Link lib<name>.a, an archive of LLVM bitcode objects (-l:<file> names the file exactly), or else the native extension whose manifest lists the name (--extension); -lc, -lm, -lpthread, -ldl, -lrt and, in portable mode, -lc++ and the Fortran runtime names need no archive", H, value: "<name>"),
+        new("-l", OptionKind.JoinedOrSeparate, Inputs, "Link lib<name>.a, an archive of LLVM bitcode objects, or lib<name>.so when it is one (a SHARED library of llvmnet's CMake platform; -l:<file> names the file exactly), or else the native extension whose manifest lists the name (--extension); -lc, -lm, -lpthread, -ldl, -lrt and, in portable mode, -lc++ and the Fortran runtime names need no archive", H, value: "<name>"),
         new("-nostdlib", OptionKind.Flag, Inputs, "Portable: link neither the start object nor the sysroot libraries; system: no Fortran runtime", H),
         new("-nodefaultlibs", OptionKind.Flag, Inputs, "Portable: link no sysroot library (musl, libc++, flang-rt, OpenMP, builtins); system: no Fortran runtime", H),
         new("-nostartfiles", OptionKind.Flag, Inputs, "Portable: do not link musl's start object crt1.o", H),
@@ -200,9 +205,9 @@ internal static class DriverOptions
         new("-std=", OptionKind.Joined, Frontend, "Language standard; the defaults are the frontends' own (gnu17 for C, gnu++17 for C++, Fortran 2018)", F, value: "<standard>"),
         new("-g", OptionKind.Flag, Frontend, "Debug information: compiler diagnostics get file:line:col (also -gline-tables-only); emitted assemblies carry none yet (BE-28)", F),
         new("-D", OptionKind.JoinedOrSeparate, Frontend, "Preprocessor definitions, include paths and the other Clang and Flang options (-U, -I, -isystem, -include, -W..., -f..., -fopenmp, -J, -module-dir, ...) are passed through in order", F, value: "<macro>"),
-        new("-pthread", OptionKind.Flag, Frontend, "System mode: as in Clang. Portable mode: no effect, musl's pthreads are part of every program", F, I, "musl's pthreads are compiled into every portable program"),
-        new("-stdlib=", OptionKind.Joined, Frontend, "System mode: as in Clang. Portable mode: no effect, the sysroot's libc++ is the C++ library", F, I, "the portable sysroot provides libc++ and nothing else", "<library>"),
-        new("-mtune=", OptionKind.Joined, Frontend, "System mode: as in Clang. Portable mode: no effect, portable code is scalar CIL", F, I, "portable code is scalar CIL for one fixed data layout; the .NET JIT or NativeAOT tunes for the host", "<cpu>"),
+        new("-pthread", OptionKind.Flag, Frontend, "System mode: as in Clang. Portable mode: no effect, musl's pthreads are part of every program", I, F, "musl's pthreads are compiled into every portable program"),
+        new("-stdlib=", OptionKind.Joined, Frontend, "System mode: as in Clang. Portable mode: no effect, the sysroot's libc++ is the C++ library", I, F, "the portable sysroot provides libc++ and nothing else", "<library>"),
+        new("-mtune=", OptionKind.Joined, Frontend, "System mode: as in Clang. Portable mode: no effect, portable code is scalar CIL", I, F, "portable code is scalar CIL for one fixed data layout; the .NET JIT or NativeAOT tunes for the host", "<cpu>"),
         new("-mllvm", OptionKind.Separate, Frontend, "LLVM options and Flang's MLIR options (-mmlir) are passed through", F, value: "<option>"),
         new("-mllvm=", OptionKind.Joined, Hidden, "", F, value: "<option>"),
         new("-mmlir", OptionKind.Separate, Hidden, "", F, value: "<option>"),
@@ -282,10 +287,14 @@ internal static class DriverOptions
         new("--whole-archive", OptionKind.Flag, Linker, "Link every member of the archives that follow, until --no-whole-archive", H),
         new("--no-whole-archive", OptionKind.Flag, Hidden, "", H),
         new("--version", OptionKind.Flag, Linker, "Print the linker interface version and exit", H),
-        new("-rpath", OptionKind.Separate, Linker, "", I, "there is no native loader path to record (also -rpath=, -rpath-link, --enable-new-dtags, --disable-new-dtags)", "<dir>"),
+        new("-rpath", OptionKind.Separate, Linker, "", I, "there is no native loader path to record (also -rpath=, --rpath, --rpath=, -rpath-link, -rpath-link=, --rpath-link, --rpath-link=, --enable-new-dtags, --disable-new-dtags)", "<dir>"),
         new("-rpath=", OptionKind.Joined, Hidden, "", I, "there is no native loader path to record", "<dir>"),
+        new("--rpath", OptionKind.Separate, Hidden, "", I, "there is no native loader path to record", "<dir>"),
+        new("--rpath=", OptionKind.Joined, Hidden, "", I, "there is no native loader path to record", "<dir>"),
         new("-rpath-link", OptionKind.Separate, Hidden, "", I, "there is no native loader path to record", "<dir>"),
         new("-rpath-link=", OptionKind.Joined, Hidden, "", I, "there is no native loader path to record", "<dir>"),
+        new("--rpath-link", OptionKind.Separate, Hidden, "", I, "there is no native loader path to record", "<dir>"),
+        new("--rpath-link=", OptionKind.Joined, Hidden, "", I, "there is no native loader path to record", "<dir>"),
         new("--enable-new-dtags", OptionKind.Flag, Hidden, "", I, "there is no native loader path to record"),
         new("--disable-new-dtags", OptionKind.Flag, Hidden, "", I, "there is no native loader path to record"),
         new("--as-needed", OptionKind.Flag, Linker, "", I, "archive members are linked only when they resolve a symbol, and there are no shared-object dependencies (also --no-as-needed, -Bstatic, -Bdynamic, -Bsymbolic, -Bsymbolic-functions)"),
@@ -299,13 +308,15 @@ internal static class DriverOptions
         new("--icf=", OptionKind.Joined, Hidden, "", I, "there are no sections to fold", "<mode>"),
         new("-O", OptionKind.Joined, Hidden, "", I, "there are no native sections to optimize", "<n>"),
         new("--sort-common", OptionKind.Flag, Hidden, "", I, "there are no native sections"),
-        new("-z", OptionKind.Separate, Linker, "", I, "ELF dynamic-section keywords have no CIL equivalent", "<keyword>"),
+        new("-z", OptionKind.JoinedOrSeparate, Linker, "", I, "ELF dynamic-section keywords have no CIL equivalent", "<keyword>"),
         new("--build-id", OptionKind.Flag, Linker, "", I, "there is no ELF note section; the assembly's MVID is derived from its contents (also --build-id=, --hash-style=)"),
         new("--build-id=", OptionKind.Joined, Hidden, "", I, "there is no ELF note section", "<style>"),
         new("--hash-style=", OptionKind.Joined, Hidden, "", I, "there is no ELF symbol hash table", "<style>"),
-        new("-soname", OptionKind.Separate, Linker, "", I, "a CIL library is named by its assembly name (also -soname=, -h)", "<name>"),
+        new("-soname", OptionKind.Separate, Linker, "", I, "a CIL library is named by its assembly name (also -soname=, --soname, --soname=, -h)", "<name>"),
         new("-soname=", OptionKind.Joined, Hidden, "", I, "a CIL library is named by its assembly name", "<name>"),
-        new("-h", OptionKind.Separate, Hidden, "", I, "a CIL library is named by its assembly name", "<name>"),
+        new("--soname", OptionKind.Separate, Hidden, "", I, "a CIL library is named by its assembly name", "<name>"),
+        new("--soname=", OptionKind.Joined, Hidden, "", I, "a CIL library is named by its assembly name", "<name>"),
+        new("-h", OptionKind.JoinedOrSeparate, Hidden, "", I, "a CIL library is named by its assembly name", "<name>"),
         new("-s", OptionKind.Flag, Linker, "", I, "there is no native symbol table to strip (also --strip-all, -S, --strip-debug)"),
         new("--strip-all", OptionKind.Flag, Hidden, "", I, "there is no native symbol table to strip"),
         new("-S", OptionKind.Flag, Hidden, "", I, "there is no native symbol table to strip"),
@@ -370,6 +381,13 @@ internal static class DriverOptions
         for (int index = 0; index < arguments.Count; index++)
         {
             string argument = arguments[index];
+            if (argument == "--")
+            {
+                // Every argument after -- is an input, as in Clang; one that starts with - reaches the frontend as ./-name.
+                foreach (string input in arguments.Skip(index + 1))
+                    result.Add(new ParsedArgument(null, input.StartsWith('-') && input != "-" ? "./" + input : input, null));
+                break;
+            }
             if (!argument.StartsWith('-') || argument == "-") { result.Add(new ParsedArgument(null, argument, null)); continue; }
             (OptionSpec spec, string? value, bool takesNext) = Match(argument, exact, prefixes);
             if (takesNext)

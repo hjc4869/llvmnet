@@ -39,6 +39,15 @@ internal sealed partial record KernelPackage(string Name, string Version, string
     [GeneratedRegex("^(linux|linux-musl|win|osx|freebsd)-(x64|arm64)$")]
     private static partial Regex RuntimePattern();
 
+    /// <summary>
+    /// Whether a shared datum's name is a C identifier, as the C that <c>--print-kernel-data</c> writes for the libraries
+    /// names it and its accessor (review 2.1, TC-26): anything else would be compiled as code.
+    /// </summary>
+    internal static bool IsDataName(string name) => DataPattern().IsMatch(name);
+
+    [GeneratedRegex("^[A-Za-z_][A-Za-z0-9_]*$")]
+    private static partial Regex DataPattern();
+
     internal static KernelPackage Read(string directory)
     {
         directory = Path.GetFullPath(directory);
@@ -54,23 +63,34 @@ internal sealed partial record KernelPackage(string Name, string Version, string
             if (!NamePattern().IsMatch(name)) throw new InvalidDataException($"name \"{name}\" must be lowercase letters, digits and dashes");
             if (!LibraryPattern().IsMatch(library)) throw new InvalidDataException($"library \"{library}\" must be a file name without a prefix or extension");
             Dictionary<string, (string?, string?)> runtimes = [];
-            foreach (JsonProperty runtime in root.GetProperty("runtimes").EnumerateObject())
+            JsonElement Object(JsonElement parent, string property, bool required) =>
+                parent.TryGetProperty(property, out JsonElement value) && value.ValueKind == JsonValueKind.Object ? value
+                : !required && (value.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null) ? default
+                : throw new InvalidDataException($"\"{property}\" must be an object");
+            foreach (JsonProperty runtime in Object(root, "runtimes", required: true).EnumerateObject())
             {
                 if (!RuntimePattern().IsMatch(runtime.Name)) throw new InvalidDataException($"\"{runtime.Name}\" is not a runtime identifier llvmnet supports");
                 string? File(string kind)
                 {
-                    if (!runtime.Value.TryGetProperty(kind, out JsonElement value)) return null;
+                    // A library the package does not have for this identifier is left out, or null (review 1.30, TC-26).
+                    if (!runtime.Value.TryGetProperty(kind, out JsonElement value) || value.ValueKind == JsonValueKind.Null) return null;
+                    if (value.ValueKind != JsonValueKind.String) throw new InvalidDataException($"the {runtime.Name} {kind} library must be a path");
                     string path = Path.GetFullPath(Path.Combine(directory, value.GetString()!));
                     return System.IO.File.Exists(path) ? path : throw new InvalidDataException($"the {runtime.Name} {kind} library {path} does not exist");
                 }
                 runtimes[runtime.Name] = (File("shared"), File("static"));
             }
             Dictionary<string, KernelSymbol> symbols = [];
-            foreach (JsonProperty symbol in root.GetProperty("symbols").EnumerateObject())
+            // A package may share data alone, without kernels.
+            JsonElement listed = Object(root, "symbols", required: false);
+            foreach (JsonProperty symbol in listed.ValueKind == JsonValueKind.Object ? listed.EnumerateObject() : Enumerable.Empty<JsonProperty>())
                 symbols[symbol.Name] = new KernelSymbol(!(symbol.Value.TryGetProperty("leaf", out JsonElement leaf) && leaf.ValueKind == JsonValueKind.False),
                     symbol.Value.TryGetProperty("optional", out JsonElement optional) && optional.ValueKind == JsonValueKind.True);
-            List<string> data = root.TryGetProperty("data", out JsonElement shared) ? [.. shared.EnumerateArray().Select(item => item.GetString()!)] : [];
-            if (runtimes.Count == 0 || symbols.Count + data.Count == 0) throw new InvalidDataException("a package needs runtimes and symbols");
+            List<string> data = root.TryGetProperty("data", out JsonElement shared) && shared.ValueKind != JsonValueKind.Null
+                ? [.. shared.EnumerateArray().Select(item => item.ValueKind == JsonValueKind.String ? item.GetString()! : throw new InvalidDataException("\"data\" must list the names of variables"))]
+                : [];
+            if (data.FirstOrDefault(item => !IsDataName(item)) is string invalid) throw new InvalidDataException($"data \"{invalid}\" must be a C identifier");
+            if (runtimes.Count == 0 || symbols.Count + data.Count == 0) throw new InvalidDataException("a package needs runtimes, and kernels or data");
             return new KernelPackage(name, version, library, directory, runtimes, symbols, data);
         }
         catch (Exception error) when (error is JsonException or InvalidDataException or KeyNotFoundException or InvalidOperationException)
@@ -130,7 +150,9 @@ internal sealed class KernelStubs(CilCompiler compiler, IReadOnlyList<KernelPack
             throw new NotSupportedException($"native kernel {name} of package {package.Name} is variadic; kernels take a fixed list of integers, pointers, float and double.");
         nint result = Llvm.LLVMGetReturnType(signature);
         nint[] parameters = Enumerable.Range(0, (int)Llvm.LLVMCountParamTypes(signature)).Select(index => Llvm.LLVMTypeOf(Llvm.LLVMGetParam(function, (uint)index))).ToArray();
-        Type Native(nint type, string role)
+        uint signext = Llvm.LLVMGetEnumAttributeKindForName("signext", 7);
+        bool Signed(int index) => Llvm.LLVMGetEnumAttributeAtIndex(function, (uint)index + 1, signext) != 0;
+        Type Native(nint type, string role, int index = -1)
         {
             int kind = TypeSystem.Kind(type);
             return kind switch
@@ -138,6 +160,10 @@ internal sealed class KernelStubs(CilCompiler compiler, IReadOnlyList<KernelPack
                 0 when role == "result" => typeof(void),
                 2 => typeof(float),
                 3 => typeof(double),
+                // A narrow parameter keeps its width: Darwin's ARM64 convention gives one on the stack 1 or 2 bytes, which
+                // a 32-bit parameter would misplace with every argument after it (review 1.27, TC-26).
+                8 when role == "parameter" && TypeSystem.Width(type) <= 8 => Signed(index) ? typeof(sbyte) : typeof(byte),
+                8 when role == "parameter" && TypeSystem.Width(type) <= 16 => Signed(index) ? typeof(short) : typeof(ushort),
                 8 when TypeSystem.Width(type) <= 32 => typeof(int),
                 8 when TypeSystem.Width(type) == 64 => typeof(long),
                 12 => typeof(nint),
@@ -148,10 +174,10 @@ internal sealed class KernelStubs(CilCompiler compiler, IReadOnlyList<KernelPack
         // convention copies it instead, so such a kernel cannot be called through a pointer argument.
         for (uint index = 0; index <= parameters.Length; index++)
             foreach (string memory in new[] { "byval", "sret", "inalloca", "preallocated", "byref" })
-                if (Llvm.LLVMGetEnumAttributeAtIndex(function, index == 0 ? 0u : index, Llvm.LLVMGetEnumAttributeKindForName(memory, (nuint)memory.Length)) != 0)
+                if (Llvm.LLVMGetEnumAttributeAtIndex(function, index, Llvm.LLVMGetEnumAttributeKindForName(memory, (nuint)memory.Length)) != 0)
                     throw new NotSupportedException($"native kernel {name} of package {package.Name} passes a structure by value ({memory}); kernels take and return integers of up to 64 bits, pointers, float and double.");
         Type nativeResult = Native(result, "result");
-        Type[] nativeParameters = parameters.Select(parameter => Native(parameter, "parameter")).ToArray();
+        Type[] nativeParameters = parameters.Select((parameter, index) => Native(parameter, "parameter", index)).ToArray();
         if (package.Symbols[name].Optional && nativeResult != typeof(void))
             throw new NotSupportedException($"native kernel {name} of package {package.Name} is optional but returns a value; an optional kernel returns nothing, as it does nothing where the host has no library.");
         MethodInfo wrapper = Define(package, name, nativeResult, nativeParameters, parameters, package.Symbols[name], function, result);
@@ -179,11 +205,28 @@ internal sealed class KernelStubs(CilCompiler compiler, IReadOnlyList<KernelPack
         // binds its import statically, so a leaf kernel goes without the transition there.
         MethodBuilder jit = Import($"llvmnet-kernel:{package.Name}:{name}", "_jit", withoutTransition: false);
         MethodBuilder aot = Import(package.Library, "_aot", withoutTransition: symbol.Leaf);
+        // The NativeAOT import is called from a method of its own, which a program under the JIT never calls: a wrapper
+        // compiled without optimization (DOTNET_JITMinOpts=1, a debugger) keeps the NativeAOT branch, and would bind the
+        // import there (review 1.27, TC-26). NativeAOT inlines it. The method tests IsDynamicCodeCompiled too, optimized
+        // from the start, so that the JIT drops the call when it compiles the method uncalled (RuntimeHelpers.PrepareMethod,
+        // tests/jit-validation.sh).
+        MethodBuilder aotCall = holder.DefineMethod("__kernel_" + name + "_aot_call", MethodAttributes.Private | MethodAttributes.Static, nativeResult, nativeParameters);
+        aotCall.SetImplementationFlags(MethodImplAttributes.AggressiveInlining | MethodImplAttributes.AggressiveOptimization);
+        ILGenerator forward = aotCall.GetILGenerator();
+        Label unused = forward.DefineLabel();
+        forward.Emit(OpCodes.Call, typeof(RuntimeFeature).GetProperty(nameof(RuntimeFeature.IsDynamicCodeCompiled))!.GetMethod!);
+        forward.Emit(OpCodes.Brtrue, unused);
+        for (int index = 0; index < nativeParameters.Length; index++)
+            forward.Emit(OpCodes.Ldarg, checked((short)index));
+        forward.Emit(OpCodes.Call, aot);
+        forward.Emit(OpCodes.Ret);
+        forward.MarkLabel(unused);
+        if (nativeResult != typeof(void)) forward.Emit(OpCodes.Ldloc, forward.DeclareLocal(nativeResult));
+        forward.Emit(OpCodes.Ret);
         Type managedResult = result == 0 ? nativeResult : compiler.Types.Map(result);
         MethodBuilder wrapper = holder.DefineMethod(name, MethodAttributes.Assembly | MethodAttributes.Static, managedResult == typeof(void) ? typeof(void) : managedResult,
             parameters.Select(compiler.Types.Map).ToArray());
-        // Optimized from the start: unoptimized code (tier 0) keeps the NativeAOT branch, whose transition-free import the JIT
-        // would bind when it compiles the wrapper.
+        // Optimized from the start, where the JIT drops the NativeAOT branch.
         wrapper.SetImplementationFlags(MethodImplAttributes.AggressiveInlining | MethodImplAttributes.AggressiveOptimization);
         ILGenerator il = wrapper.GetILGenerator();
         uint signext = Llvm.LLVMGetEnumAttributeKindForName("signext", 7);
@@ -216,7 +259,7 @@ internal sealed class KernelStubs(CilCompiler compiler, IReadOnlyList<KernelPack
         il.Emit(OpCodes.Br, done);
         il.MarkLabel(native);
         Arguments();
-        il.Emit(OpCodes.Call, aot);
+        il.Emit(OpCodes.Call, aotCall);
         il.MarkLabel(done);
         // A narrow result's upper bits are the callee's to leave undefined; llvmnet keeps narrow integers zero-extended.
         if (result != 0 && TypeSystem.Kind(result) == 8 && TypeSystem.Width(result) < 32)

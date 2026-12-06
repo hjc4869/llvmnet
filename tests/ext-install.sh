@@ -84,7 +84,37 @@ refuse 1 "native extension 'hello' cannot be installed: its header stdio.h clash
 cmp -s "$package/manifest.json" "$sysroot/ext/hello/manifest.json" && [[ ! -e "$sysroot/ext/hello/include/stdio.h" ]]
 [[ "$(ls "$sysroot/ext")" == hello ]] || { ls -a "$sysroot/ext" >&2; exit 1; }
 "$llvmnet" --list-extensions | grep -q '^hello 1.0.0$'
+# The metadata of the assembly is read without loading it, so the installed package can be installed again in place
+# (Windows keeps a loaded assembly's directory from being moved). A stopped install leaves hello.new or hello.old, which
+# compiles and --list-extensions pass over and the next install removes (TC-26, review 1.29).
+"$llvmnet" --install-extension "$sysroot/ext/hello" | grep -q 'replacing the installed one\.$'
+cp -a "$sysroot/ext/hello" "$sysroot/ext/hello.old"
+"$llvmnet" --list-extensions >"$test_output/stage.txt"
+[[ "$(grep -c '^hello' "$test_output/stage.txt")" -eq 1 ]] && ! grep -q 'problem:' "$test_output/stage.txt" || { cat "$test_output/stage.txt" >&2; exit 1; }
+"$llvmnet" -xc -E -v - </dev/null >/dev/null 2>"$test_output/stage-include.txt"
+grep -q '/ext/hello/include$' "$test_output/stage-include.txt" && ! grep -q 'hello\.old' "$test_output/stage-include.txt" ||
+    { cat "$test_output/stage-include.txt" >&2; exit 1; }
+"$llvmnet" --install-extension "$package" >/dev/null
+[[ ! -e "$sysroot/ext/hello.old" ]]
+# A header the manifest lists is a path inside include/; host libraries clash only on the same operating system (TC-26,
+# review 2.3 and 2.9).
+other="$sysroot/ext/other"
+cp -a "$sysroot/ext/hello" "$other"
+mv "$other/lib/LlvmNet.Ext.Hello.dll" "$other/lib/LlvmNet.Ext.Other.dll"
+rm -r "$other/include"
+python3 -I - "$other/manifest.json" <<'PYTHON'
+import json, sys
+manifest = json.load(open(sys.argv[1]))
+libraries = manifest["libraries"]
+manifest.update(name="other", link=["llvmnet-other"], headers=["../manifest.json"],
+                libraries={"linux": [], "windows": [], "macos": libraries["linux"]})
+json.dump(manifest, open(sys.argv[1], "w"))
+PYTHON
+"$llvmnet" --list-extensions >"$test_output/other.txt"
+grep -q "problem:   its header ../manifest.json is not a path inside $other/include$" "$test_output/other.txt" &&
+    [[ "$(grep -c 'problem:' "$test_output/other.txt")" -eq 1 ]] || { cat "$test_output/other.txt" >&2; exit 1; }
+rm -r "$other"
 "$llvmnet" --uninstall-extension hello | grep -q '^Removed native extension hello from '
 refuse 2 "native extension 'hello' is not installed in" --uninstall-extension hello
 "$llvmnet" --list-extensions | grep -q '^No native extensions are installed in '
-printf 'PASS: --install-extension checks packages and replaces in one step; --uninstall-extension removes them\n'
+printf 'PASS: --install-extension checks packages and replaces in one step, also in place; staged versions stay unseen; --uninstall-extension removes them\n'
