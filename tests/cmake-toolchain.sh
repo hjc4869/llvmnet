@@ -126,3 +126,15 @@ cmake -DLLVMNET_ARCHIVE="$rules/libown.so" -DLLVMNET_AR=llvm-ar-22 -DLLVMNET_RAN
     "$rules/own.o" -z relro -Xlinker --version-script -Xlinker "$rules/exports.map" -L "$rules/lib" -l dependency -l:exact.a -lc
 test "$(llvm-ar-22 t "$rules/libown.so" | LC_ALL=C sort | tr '\n' ' ')" == "dependency.o exact.o own.o "
 printf 'PASS: the SHARED-library rule skips the values of two-argument options and finds -l and -l:<file> archives\n'
+# Without the aliases (a Windows source checkout has bin/llvmnet.cmd alone), the toolchain file runs the driver itself,
+# in C++ mode for C++ (TC-26, review 1.23).
+fake="$test_output/fake-checkout"
+mkdir -p "$fake/bin"
+cp -r "$root/cmake" "$fake/cmake"
+printf '#!/bin/sh\necho "llvmnet 0 (LLVM 22.1.8)"\n' >"$fake/bin/llvmnet"
+chmod +x "$fake/bin/llvmnet"
+printf 'include("%s/cmake/llvmnet.cmake")\nmessage("${CMAKE_C_COMPILER}|${CMAKE_CXX_COMPILER}")\n' "$fake" >"$fake/probe.cmake"
+compilers="$(cmake -P "$fake/probe.cmake" 2>&1)"
+test "$compilers" == "$fake/bin/llvmnet;--runtime=portable|$fake/bin/llvmnet;--driver-mode=g++;--runtime=portable" ||
+    { printf 'FAIL: the toolchain file chose %s\n' "$compilers" >&2; exit 1; }
+printf 'PASS: without the aliases the toolchain file runs the driver, in C++ mode for C++\n'
