@@ -142,7 +142,8 @@ internal static unsafe class Llvm
         try
         {
             for (int index = 0; index < pointers.Length; index++)
-                pointers[index] = Marshal.StringToCoTaskMemUTF8(index < paths.Length ? LlvmManaged.ProgramPath(paths[index]) : index < paths.Length + entry.Length
+                // Only the llvmnet-built LLVM, a portable program, reads paths in the program's form (review 1.37).
+                pointers[index] = Marshal.StringToCoTaskMemUTF8(index < paths.Length ? LlvmManaged.Active ? LlvmManaged.ProgramPath(paths[index]) : paths[index] : index < paths.Length + entry.Length
                     ? entry[index - paths.Length] : required[index - paths.Length - entry.Length]);
             fixed (nint* pointer = pointers)
             fixed (int* flags = whole)
@@ -480,7 +481,8 @@ internal static unsafe class Llvm
         if (!Path.IsPathRooted(name) && directory != 0 && directoryLength != 0)
             name = Path.Combine(Marshal.PtrToStringUTF8(directory, checked((int)directoryLength)), name);
         uint line = LLVMGetDebugLocLine(value);
-        uint column = LLVMIsAFunction(value) != 0 ? 0 : LLVMGetDebugLocColumn(value);
+        // LLVM-C reads a column only from an instruction's location (review 4.5).
+        uint column = LLVMIsAInstruction(value) != 0 ? LLVMGetDebugLocColumn(value) : 0;
         return line == 0 ? name : column == 0 ? $"{name}:{line}" : $"{name}:{line}:{column}";
     }
 
@@ -544,11 +546,20 @@ internal sealed class LlvmModule : IDisposable
 
     internal LlvmModule(string path)
     {
-        if (Llvm.LLVMCreateMemoryBufferWithContentsOfFile(path, out nint buffer, out nint message) != 0)
-            throw Error(message);
-        if (Llvm.LLVMParseIRInContext(context, buffer, out nint module, out message) != 0)
-            throw Error(message);
-        Handle = module;
+        // The context is disposed when the module cannot be read (review 1.32); the parser owns the buffer either way.
+        try
+        {
+            if (Llvm.LLVMCreateMemoryBufferWithContentsOfFile(path, out nint buffer, out nint message) != 0)
+                throw Error(message);
+            if (Llvm.LLVMParseIRInContext(context, buffer, out nint module, out message) != 0)
+                throw Error(message);
+            Handle = module;
+        }
+        catch
+        {
+            Llvm.LLVMContextDispose(context);
+            throw;
+        }
     }
 
     private static Exception Error(nint message)

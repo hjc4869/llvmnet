@@ -112,9 +112,17 @@ internal static unsafe class LlvmManaged
     /// ("C:\x\y.bc" is "/c/x/y.bc") and separators are "/", which LLVM's POSIX path functions split correctly; elsewhere the
     /// path itself (docs/dev/host-abi.md).
     /// </summary>
-    internal static string ProgramPath(string path)
+    internal static string ProgramPath(string path) => OperatingSystem.IsWindows() ? WindowsProgramPath(path, Path.GetFullPath) : path;
+
+    /// <summary>
+    /// <see cref="ProgramPath"/> on Windows. A path relative to a drive's current directory ("C:foo.c") is resolved by
+    /// <paramref name="fullPath"/> first: "/c/foo.c" would name the drive's root (review 1.26).
+    /// </summary>
+    internal static string WindowsProgramPath(string path, Func<string, string> fullPath)
     {
-        if (!OperatingSystem.IsWindows() || path.Length == 0) return path;
+        if (path.Length == 0) return path;
+        if (path.Length >= 2 && char.IsAsciiLetter(path[0]) && path[1] == ':' && (path.Length == 2 || path[2] is not ('/' or '\\')))
+            path = fullPath(path);
         path = path.Replace('\\', '/');
         if (path.Length >= 2 && char.IsAsciiLetter(path[0]) && path[1] == ':')
             return "/" + char.ToLowerInvariant(path[0]) + (path.Length > 2 && path[2] == '/' ? path[2..] : "/" + path[2..]);
