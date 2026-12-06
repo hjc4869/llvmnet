@@ -33,9 +33,7 @@ public static unsafe class Memory
     {
         nuint actualAlignment = (nuint)Math.Max(alignment, 16);
         nuint actualSize = checked((nuint)Math.Max(size, 1) + actualAlignment - 1);
-        void* pointer = NativeMemory.AllocZeroed(actualSize);
-        if (pointer is null)
-            throw new OutOfMemoryException();
+        void* pointer = NativeMemory.AllocZeroed(actualSize);    // throws OutOfMemoryException, never returns null
         return (nint)(((nuint)pointer + actualAlignment - 1) & ~(actualAlignment - 1));
     }
 
