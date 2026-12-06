@@ -423,18 +423,40 @@ public static unsafe class Cxx
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
     private static void NativeDefaultTerminate() => DefaultTerminate();
 
+    /// <summary>
+    /// System mode's guards of function-local statics (libc++abi provides them in portable mode). Clang tests the guard's
+    /// first byte with an acquire load before it calls here, so the release stores it with release semantics after the
+    /// initializer's stores. A thread initializing a static holds its gate; a gate leaves the table once its static is
+    /// initialized, because later calls see the byte and never need it. Initialization that re-enters its own static on
+    /// the same thread is undefined behavior ([stmt.dcl]); like libc++abi, the runtime reports it and terminates.
+    /// </summary>
     [CExport("__cxa_guard_acquire")]
     public static int GuardAcquire(nint guard)
     {
-        object gate = guards.GetOrAdd(guard, _ => new object());
+        if (Volatile.Read(ref *(byte*)guard) != 0) return 0;
+        object gate = guards.GetOrAdd(guard, static _ => new object());
+        if (Monitor.IsEntered(gate)) RecursiveInitialization();
         Monitor.Enter(gate);
-        if (*(byte*)guard != 0) { Monitor.Exit(gate); return 0; }
-        return 1;
+        if (Volatile.Read(ref *(byte*)guard) == 0) return 1;
+        Monitor.Exit(gate);
+        guards.TryRemove(KeyValuePair.Create(guard, gate));
+        return 0;
     }
     [CExport("__cxa_guard_release")]
-    public static void GuardRelease(nint guard) { *(byte*)guard = 1; Monitor.Exit(guards[guard]); }
+    public static void GuardRelease(nint guard)
+    {
+        object gate = guards[guard];
+        Volatile.Write(ref *(byte*)guard, 1);
+        guards.TryRemove(KeyValuePair.Create(guard, gate));
+        Monitor.Exit(gate);
+    }
     [CExport("__cxa_guard_abort")]
     public static void GuardAbort(nint guard) => Monitor.Exit(guards[guard]);
+    private static void RecursiveInitialization()
+    {
+        Console.Error.WriteLine("llvmnet: __cxa_guard_acquire detected recursive initialization: do you have a function-local static variable whose initialization depends on that function?");
+        Terminate();
+    }
     [CExport("__cxa_atexit")]
     public static int AtExit(nint callback, nint argument, nint module)
     {
