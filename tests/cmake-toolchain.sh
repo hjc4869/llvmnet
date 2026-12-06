@@ -143,7 +143,7 @@ printf 'PASS: without the aliases the toolchain file runs the driver, in C++ mod
 if command -v meson >/dev/null 2>&1; then
     project="$test_output/meson"
     mkdir -p "$project/source"
-    printf "project('probe', 'c', 'cpp')\nexecutable('c_probe', 'probe.c')\nexecutable('cxx_probe', 'probe.cpp')\n" >"$project/source/meson.build"
+    printf "project('probe', 'c', 'cpp')\nexecutable('c_probe', 'probe.c')\nexecutable('cxx_probe', 'probe.cpp')\nmessage('host zlib: ' + dependency('zlib', method: 'pkg-config', required: false).found().to_string())\n" >"$project/source/meson.build"
     printf '#include <stdio.h>\nint main(void) { printf("C %%ld\\n", __STDC_VERSION__); return 0; }\n' >"$project/source/probe.c"
     printf '#include <cstdio>\n#include <vector>\nint main() { std::vector<int> v{1, 2, 3}; std::printf("C++ %%zu\\n", v.size()); }\n' >"$project/source/probe.cpp"
     PATH="$root/bin:$PATH" meson setup --cross-file "$root/meson/llvmnet.ini" --buildtype release "$project/build" "$project/source" >"$project/setup.log" 2>&1 ||
@@ -157,10 +157,12 @@ for command in json.load(open(sys.argv[1])):
     if command["file"].endswith(".cpp") and "llvmnet-clang++" not in command["command"].split()[0]:
         sys.exit(f"FAIL: {command['file']} is not compiled by llvmnet-clang++")
 PYTHON
+    # pkg-config does not offer the host's native libraries (TC-26, review 4.15).
+    grep -q 'host zlib: false' "$project/setup.log"
     PATH="$root/bin:$PATH" meson compile -C "$project/build" >"$project/compile.log" 2>&1 || { cat "$project/compile.log" >&2; exit 1; }
     test "$("$project/build/c_probe")" == "C 201710"
     test "$("$project/build/cxx_probe")" == "C++ 3"
-    printf 'PASS: the Meson cross file builds C and C++ at the release level\n'
+    printf 'PASS: the Meson cross file builds C and C++ at the release level and offers no host pkg-config library\n'
 else
     printf 'NOTE: meson is not installed; the Meson cross file was not checked\n'
 fi
