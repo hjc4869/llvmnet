@@ -10,6 +10,8 @@ internal class ValueEmitter(CilCompiler compiler, ILGenerator il)
     protected readonly ILGenerator Il = il;
     protected TypeSystem Types => Compiler.Types;
     private VectorEmitter? vectors;
+    private readonly Dictionary<Type, LocalBuilder> padded = [];
+    private LocalBuilder? paddedAddress;
     /// <summary>The typed vector lowering of this method's IL (ADR-16 Level 1).</summary>
     internal VectorEmitter Vectors => vectors ??= new VectorEmitter(this, Il, Types);
 
@@ -225,6 +227,20 @@ internal class ValueEmitter(CilCompiler compiler, ILGenerator il)
             Normalize(type);
             return;
         }
+        if (PaddedVector(type))
+        {
+            // The address is on the stack; the value's bytes past the vector's store size stay zero.
+            LocalBuilder value = PaddedLocal(type);
+            Il.Emit(OpCodes.Stloc, paddedAddress!);
+            Il.Emit(OpCodes.Ldloca, value);
+            Il.Emit(OpCodes.Initobj, value.LocalType);
+            Il.Emit(OpCodes.Ldloca, value);
+            Il.Emit(OpCodes.Conv_U);
+            Il.Emit(OpCodes.Ldloc, paddedAddress!);
+            CopyStoreSize(type, isVolatile);
+            Il.Emit(OpCodes.Ldloc, value);
+            return;
+        }
         if (isVolatile) Il.Emit(OpCodes.Volatile);
         Il.Emit(OpCodes.Unaligned, (byte)1);
         OpCode opcode = TypeSystem.Kind(type) switch
@@ -267,6 +283,16 @@ internal class ValueEmitter(CilCompiler compiler, ILGenerator il)
             Il.Emit(OpCodes.Call, typeof(WideInteger).GetMethod(width > 64 ? nameof(WideInteger.Write) : nameof(WideInteger.WriteNarrow))!);
             return;
         }
+        if (PaddedVector(type))
+        {
+            // The address and the value are on the stack.
+            LocalBuilder value = PaddedLocal(type);
+            Il.Emit(OpCodes.Stloc, value);
+            Il.Emit(OpCodes.Ldloca, value);
+            Il.Emit(OpCodes.Conv_U);
+            CopyStoreSize(type, isVolatile);
+            return;
+        }
         if (isVolatile) Il.Emit(OpCodes.Volatile);
         Il.Emit(OpCodes.Unaligned, (byte)1);
         OpCode opcode = TypeSystem.Kind(type) switch
@@ -284,6 +310,30 @@ internal class ValueEmitter(CilCompiler compiler, ILGenerator il)
             Il.Emit(opcode, Types.Map(type));
         else
             Il.Emit(opcode);
+    }
+
+    /// <summary>
+    /// A vector without a CIL vector type (lanes such as i24, the scalar lowering, or a volatile or optnone access the
+    /// scalarizer leaves) whose store size is below its allocation size, such as &lt;3 x float&gt;: its CIL struct has the
+    /// allocation size, but a load or store touches only the store size, as native code does (BE-49).
+    /// </summary>
+    private bool PaddedVector(nint type) => TypeSystem.Kind(type) == 13 && Types.StoreSize(type) < Types.Size(type);
+
+    private LocalBuilder PaddedLocal(nint type)
+    {
+        paddedAddress ??= Il.DeclareLocal(typeof(nint));
+        if (!padded.TryGetValue(Types.Map(type), out LocalBuilder? local))
+            padded.Add(Types.Map(type), local = Il.DeclareLocal(Types.Map(type)));
+        return local;
+    }
+
+    /// <summary>Copies the type's store size from the source address on the stack to the destination below it.</summary>
+    private void CopyStoreSize(nint type, bool isVolatile)
+    {
+        Il.Emit(OpCodes.Ldc_I4, checked((int)Types.StoreSize(type)));
+        if (isVolatile) Il.Emit(OpCodes.Volatile);
+        Il.Emit(OpCodes.Unaligned, (byte)1);
+        Il.Emit(OpCodes.Cpblk);
     }
 
     protected void Expression(nint value, int opcode)
