@@ -9,7 +9,7 @@ mkdir -p "$test_output/native" "$test_output/portable"
 source_file="$root/tests/c/host-threads.c"
 clang-22 -O1 -w -pthread "$source_file" -o "$test_output/native/host-threads"
 "$llvmnet" --runtime=portable -O1 -w -pthread "$source_file" -o "$test_output/portable/host-threads.dll"
-checks=(main-exit explicit-sched pi-mutex external-mask external-default)
+checks=(main-exit explicit-sched pi-mutex fast-formats external-mask external-default)
 # Sends SIGTERM once the program reports that it is ready.
 signal_when_ready() {
     local output="$1"
