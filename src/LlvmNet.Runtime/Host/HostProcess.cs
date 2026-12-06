@@ -11,7 +11,8 @@ namespace LlvmNet.Runtime;
 /// delivered synchronously on the raising thread, honoring masks. Signals from outside honor the main thread's mask:
 /// one it blocks stays pending for the process, and the main thread runs its handler when it unblocks it; others reach
 /// installed handlers on a .NET signal thread, one handler at a time, with the musl thread state of the program's signal
-/// thread. posix_spawn, system and popen start host processes through __llvmnet_spawn.
+/// thread. A signal from outside that the process started with ignored is reported so and stays ignored until the
+/// program installs a handler or SIG_DFL. posix_spawn, system and popen start host processes through __llvmnet_spawn.
 /// </summary>
 public static unsafe partial class HostSyscalls
 {
@@ -46,8 +47,84 @@ public static unsafe partial class HostSyscalls
     /// default action, so it stays pending instead of ending the process at once.
     /// </summary>
     private const ulong HostSignals = 1UL << (SIGHUP - 1) | 1UL << (SIGINT - 1) | 1UL << (SIGQUIT - 1) | 1UL << (SIGTERM - 1);
+    /// <summary>
+    /// Signals from outside that the process started with ignored (LC-37), such as SIGINT and SIGQUIT in a background job
+    /// and SIGHUP under nohup: the program sees them ignored, as natively, and a handler it installs must replace that.
+    /// .NET does not: a registration for a signal that was SIG_IGN when .NET looked at it succeeds without installing a
+    /// handler (InstallSignalHandler in pal_signal.c), and .NET looks at SIGINT and SIGQUIT only once, when it sets up the
+    /// terminal at its first signal registration, console or process use. Set once, by <see cref="InheritDispositions"/>.
+    /// </summary>
+    private static ulong inheritedIgnored;
+    /// <summary>
+    /// Of those, the signals that have .NET's handler for SIGCONT lent to them, under <see cref="signalGate"/>. That handler
+    /// reports any signal to its registrations, but .NET still takes the signal's original action to be SIG_IGN, so its
+    /// default action for one that no registration cancels is to ignore it.
+    /// </summary>
+    private static ulong lentSignals;
+    private static bool dispositionsInherited;
 
     private static ulong Bit(int signal) => 1UL << (signal - 1);
+
+    /// <summary>
+    /// The host's own signal dispositions on Linux, macOS and FreeBSD, through the C library's sigaction, which .NET
+    /// exposes no API for. Only the handler, first in struct sigaction on all three, is read or set; a lent action is
+    /// copied whole. Unavailable on Windows, where a signal from outside has no disposition to inherit.
+    /// </summary>
+    private static class HostSignalActions
+    {
+        /// <summary>At least struct sigaction: 152 bytes on Linux (glibc and musl), 16 on macOS, 32 on FreeBSD.</summary>
+        private const int Size = 256;
+        private static readonly delegate* unmanaged<int, byte*, byte*, int> sigaction = Resolve();
+
+        internal static bool Available => sigaction != null;
+
+        private static delegate* unmanaged<int, byte*, byte*, int> Resolve() =>
+            (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS() || OperatingSystem.IsFreeBSD()) &&
+            NativeLibrary.TryGetExport(NativeLibrary.GetMainProgramHandle(), "sigaction", out nint address)
+                ? (delegate* unmanaged<int, byte*, byte*, int>)address
+                : null;
+
+        /// <summary>The host's handler for a signal: SIG_DFL, SIG_IGN or a function; SIG_DFL if it cannot be read.</summary>
+        internal static nint Handler(int signal)
+        {
+            byte* action = stackalloc byte[Size];
+            return sigaction(signal, null, action) == 0 ? *(nint*)action : SIG_DFL;
+        }
+
+        /// <summary>Sets SIG_DFL or SIG_IGN, with no flags and an empty mask.</summary>
+        internal static void Set(int signal, nint handler)
+        {
+            byte* action = stackalloc byte[Size];
+            new Span<byte>(action, Size).Clear();
+            *(nint*)action = handler;
+            sigaction(signal, action, null);
+        }
+
+        /// <summary>Gives a signal the action of another, if that one has a handler.</summary>
+        internal static bool Copy(int from, int to)
+        {
+            byte* action = stackalloc byte[Size];
+            return sigaction(from, null, action) == 0 && *(nint*)action is not (SIG_DFL or SIG_IGN) && sigaction(to, action, null) == 0;
+        }
+    }
+
+    /// <summary>
+    /// Reports to the program the signals from outside that the process started with ignored, once, under
+    /// <see cref="signalGate"/>, before the program reads or sets a signal action or raises a signal. SIGPIPE is left out:
+    /// .NET ignores it itself.
+    /// </summary>
+    private static void InheritDispositions()
+    {
+        if (dispositionsInherited) return;
+        dispositionsInherited = true;
+        if (!HostSignalActions.Available) return;
+        for (int signal = 1; signal < 32; signal++)
+            if (signal is not (SIGPIPE or SIGKILL or SIGSTOP) && ExternalSignal(signal) is not null && HostSignalActions.Handler(signal) == SIG_IGN)
+            {
+                signalActions[signal].Handler = SIG_IGN;
+                inheritedIgnored |= Bit(signal);
+            }
+    }
 
     /// <summary>Makes the calling thread the main thread, whose mask signals from outside honor.</summary>
     private static void BecomeMainThread()
@@ -68,11 +145,14 @@ public static unsafe partial class HostSyscalls
         Interlocked.Exchange(ref mainBlockedSignals, mask);
         if ((newlyBlocked & HostSignals) == 0) return;
         lock (signalGate)
+        {
+            InheritDispositions();
             for (ulong signals = newlyBlocked & HostSignals; signals != 0; signals &= signals - 1)
             {
                 int signal = System.Numerics.BitOperations.TrailingZeroCount(signals) + 1;
                 if (!signalRegistrations.ContainsKey(signal)) UpdateRegistration(signal, signalActions[signal].Handler);
             }
+        }
     }
 
     private static long SetSignalAction(int signal, SignalAction* action, SignalAction* old)
@@ -80,6 +160,7 @@ public static unsafe partial class HostSyscalls
         if (signal is <= 0 or > NSIG || action != null && signal is SIGKILL or SIGSTOP) return -EINVAL;
         lock (signalGate)
         {
+            InheritDispositions();
             if (old != null) *old = signalActions[signal];
             if (action == null) return 0;
             signalActions[signal] = *action;
@@ -96,25 +177,45 @@ public static unsafe partial class HostSyscalls
         return 0;
     }
 
-    /// <summary>Connects a handler for a signal the host operating system can send (Ctrl-C, termination) to .NET's signal API.</summary>
+    /// <summary>A signal the host operating system can send (Ctrl-C, termination) as .NET names it, or null.</summary>
+    private static PosixSignal? ExternalSignal(int signal) => signal switch
+    {
+        SIGINT => PosixSignal.SIGINT,
+        SIGTERM => PosixSignal.SIGTERM,
+        SIGHUP => PosixSignal.SIGHUP,
+        SIGQUIT => PosixSignal.SIGQUIT,
+        // Faults belong to the CLR, SIGCHLD to its process support, and real-time signals to its thread suspension.
+        SIGILL or SIGTRAP or SIGBUS or SIGFPE or SIGSEGV or SIGCHLD or > 31 => null,
+        // On Linux the host's signal numbers are the program's, so any other signal can be passed through raw.
+        _ when OperatingSystem.IsLinux() => (PosixSignal)signal,
+        _ => null
+    };
+
+    /// <summary>Connects a handler for a signal the host operating system can send to .NET's signal API.</summary>
     private static void UpdateRegistration(int signal, nint handler)
     {
-        PosixSignal? external = signal switch
-        {
-            SIGINT => PosixSignal.SIGINT,
-            SIGTERM => PosixSignal.SIGTERM,
-            SIGHUP => PosixSignal.SIGHUP,
-            SIGQUIT => PosixSignal.SIGQUIT,
-            // Faults belong to the CLR, SIGCHLD to its process support, and real-time signals to its thread suspension.
-            SIGILL or SIGTRAP or SIGBUS or SIGFPE or SIGSEGV or SIGCHLD or > 31 => null,
-            // On Linux the host's signal numbers are the program's, so any other signal can be passed through raw.
-            _ when OperatingSystem.IsLinux() => (PosixSignal)signal,
-            _ => null
-        };
+        PosixSignal? external = ExternalSignal(signal);
         if (external is null) return;
         if (signalRegistrations.Remove(signal, out PosixSignalRegistration? previous)) previous.Dispose();
-        if (handler == SIG_DFL && (Volatile.Read(ref mainBlockedSignals) & Bit(signal) & HostSignals) == 0) return;
+        bool register = handler != SIG_DFL || (Volatile.Read(ref mainBlockedSignals) & Bit(signal) & HostSignals) != 0;
+        bool inherited = (inheritedIgnored & Bit(signal)) != 0;
+        // A signal the process started with ignored follows the program's action on the host: ignored again, so children
+        // inherit it so, and the default with no registration, so it ends the process as natively.
+        if (inherited && (handler == SIG_IGN || !register))
+        {
+            HostSignalActions.Set(signal, handler);
+            lentSignals &= ~Bit(signal);
+        }
+        if (!register) return;
         signalRegistrations[signal] = PosixSignalRegistration.Create(external.Value, context => context.Cancel = DeliverExternal(signal));
+        // .NET installs its handler only if the signal was not ignored when it looked. Otherwise the signal gets the
+        // handler .NET installs for SIGCONT when it sets up the terminal (19 on macOS and FreeBSD), straight from SIG_IGN,
+        // so no signal ends the process meanwhile; without that handler it stays ignored, as before.
+        if (inherited && handler != SIG_IGN && HostSignalActions.Handler(signal) is SIG_DFL or SIG_IGN)
+        {
+            if (HostSignalActions.Copy(OperatingSystem.IsLinux() ? SIGCONT : 19, signal)) lentSignals |= Bit(signal);
+            else HostSignalActions.Set(signal, SIG_IGN);
+        }
         if (handler > SIG_IGN && Interlocked.Exchange(ref signalThreadRequested, 1) == 0)
             ThreadPool.UnsafeQueueUserWorkItem(static _ =>
             {
@@ -134,8 +235,10 @@ public static unsafe partial class HostSyscalls
         if ((Volatile.Read(ref mainBlockedSignals) & bit) != 0) return true;
         if ((Interlocked.And(ref processPendingSignals, ~bit) & bit) == 0) return true;
         nint handler;
-        lock (signalGate) handler = signalActions[signal].Handler;
-        if (handler == SIG_DFL) return false;
+        bool lent;
+        lock (signalGate) (handler, lent) = (signalActions[signal].Handler, (lentSignals & bit) != 0);
+        // .NET's default action for a signal with a lent handler is to ignore it, so Deliver takes the default action.
+        if (handler == SIG_DFL && !lent) return false;
         if (handler == SIG_IGN) return true;
         lock (externalGate)
         {
@@ -242,6 +345,7 @@ public static unsafe partial class HostSyscalls
         SignalAction action;
         lock (signalGate)
         {
+            InheritDispositions();
             action = signalActions[signal];
             if ((action.Flags & SA_RESETHAND) != 0 && action.Handler > SIG_IGN) signalActions[signal] = default;
         }

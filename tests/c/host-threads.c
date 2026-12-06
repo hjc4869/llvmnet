@@ -628,7 +628,7 @@ static int spawnp_path(void)
  * Each side then reads back what it wrote, and the handler's two lines stay together. tests/host-threads.sh sends the
  * first SIGTERM; the program sends the other signals through kill(1). .NET runs handlers of SIGTERM on a new thread each
  * time and those of SIGHUP and SIGUSR1 on its thread pool. SIGINT is left out: a background job starts with it ignored,
- * and .NET then never reports it. */
+ * which ignored-at-start covers (LC-37). */
 static volatile sig_atomic_t state_started, state_finished;
 static volatile int state_handler_kept[3];
 static volatile pthread_t state_handler_self[4];
@@ -706,6 +706,81 @@ static int external_thread_state(void)
     return 0;
 }
 
+/* LC-37: signals the process starts with ignored, as SIGINT and SIGQUIT are in a background job and SIGHUP is under
+ * nohup. tests/host-threads.sh starts the ignored-at-start checks with all three ignored. The program sees them
+ * ignored, the usual idiom keeps one ignored, a child inherits those the program keeps ignored, and a handler or SIG_DFL
+ * the program installs replaces SIG_IGN for signals from outside. .NET installs no handler for a signal that was ignored
+ * when it looked at it, so before the fix portable programs reported SIG_DFL and their handlers never ran. */
+static volatile sig_atomic_t ignored_count[32];
+static void count_ignored(int signal) { ignored_count[signal]++; }
+
+static const char *short_name(int signal) { return signal == SIGHUP ? "HUP" : signal == SIGINT ? "INT" : "QUIT"; }
+
+/* Sends a signal through kill(1), gives the handler up to 3 s to bring its count to the one given, and then waits
+ * 200 ms more, in which a signal that should have been discarded would end the process or run the handler again. */
+static void send_from_outside(int signal, int count)
+{
+    char pid[16];
+    snprintf(pid, sizeof pid, "%d", (int)getpid());
+    char *args[] = {"kill", "-s", (char *)short_name(signal), pid, 0};
+    pid_t sender;
+    fflush(stdout);
+    if (posix_spawnp(&sender, "kill", 0, 0, args, environ)) printf("kill did not start\n");
+    else spawn_wait(sender);
+    for (int tick = 0; tick < 600 && ignored_count[signal] < count; tick++) pause_ms(5);
+    pause_ms(200);
+}
+
+static int ignored_at_start(void)
+{
+    static const int signals[] = {SIGHUP, SIGINT, SIGQUIT};
+    for (int index = 0; index < 3; index++) {
+        struct sigaction old;
+        sigaction(signals[index], 0, &old);
+        printf("SIG%s starts %s\n", short_name(signals[index]), old.sa_handler == SIG_IGN ? "ignored" : "not ignored");
+    }
+    if (signal(SIGQUIT, SIG_IGN) != SIG_IGN) signal(SIGQUIT, count_ignored);
+    struct sigaction action = {0};
+    action.sa_handler = count_ignored;
+    action.sa_flags = SA_RESTART;
+    sigaction(SIGHUP, &action, 0);
+    sigaction(SIGINT, &action, 0);
+    for (int index = 0; index < 3; index++) {
+        send_from_outside(signals[index], signals[index] == SIGQUIT ? 0 : 1);
+        printf("SIG%s from outside: handler ran %d times\n", short_name(signals[index]), (int)ignored_count[signals[index]]);
+    }
+    raise(SIGQUIT);
+    printf("raise(SIGQUIT): handler ran %d times\n", (int)ignored_count[SIGQUIT]);
+    signal(SIGINT, SIG_IGN);
+    printf("SIGINT ignored again; a child starts with these ignored:");
+    fflush(stdout);
+    run_shell("while read -r key value; do [ \"$key\" = SigIgn: ] && mask=$((0x$value)); done </proc/self/status\n"
+              "for s in HUP:1 INT:2 QUIT:3; do [ $((mask >> (${s#*:} - 1) & 1)) = 1 ] && printf ' SIG%s' \"${s%:*}\"; done\n"
+              "echo\n", 0);
+    send_from_outside(SIGINT, 1);
+    printf("SIGINT from outside: handler ran %d times\n", (int)ignored_count[SIGINT]);
+    sigaction(SIGINT, &action, 0);
+    send_from_outside(SIGINT, 2);
+    printf("SIGINT handled again; from outside: handler ran %d times\n", (int)ignored_count[SIGINT]);
+    action.sa_flags = SA_RESTART | SA_RESETHAND;
+    sigaction(SIGHUP, &action, 0);
+    send_from_outside(SIGHUP, 2);
+    printf("SIGHUP with SA_RESETHAND from outside: handler ran %d times; the next one ends the process\n", (int)ignored_count[SIGHUP]);
+    send_from_outside(SIGHUP, 3);
+    printf("still running\n");
+    return 0;
+}
+
+/* LC-37: SIG_DFL replaces an ignored disposition too, so a signal from outside ends the process. */
+static int ignored_at_start_default(void)
+{
+    signal(SIGINT, SIG_DFL);
+    printf("SIGINT has the default action; one from outside ends the process\n");
+    send_from_outside(SIGINT, 1);
+    printf("still running\n");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) return 2;
@@ -717,6 +792,8 @@ int main(int argc, char **argv)
     if (!strcmp(name, "external-mask")) return external_mask();
     if (!strcmp(name, "external-default")) return external_default();
     if (!strcmp(name, "external-thread-state")) return external_thread_state();
+    if (!strcmp(name, "ignored-at-start")) return ignored_at_start();
+    if (!strcmp(name, "ignored-at-start-default")) return ignored_at_start_default();
     if (!strcmp(name, "tls-release")) return tls_release();
     if (!strcmp(name, "longjmp-mask")) return longjmp_mask();
     if (!strcmp(name, "spawn-stdin-pipe")) return spawn_stdin_pipe();
