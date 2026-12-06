@@ -123,6 +123,28 @@ public sealed class DriverTests
         Assert.Equal(values, parsed.Where(argument => argument.Spec is not null).Select(argument => argument.Value).Take(values.Length));
     }
 
+    /// <summary>The highest level the command line names applies, whatever the order of --isa and the x86 feature flags,
+    /// and a flag never combines with --isa=wasm-simd128 (review 1.33, TC-26).</summary>
+    [Theory]
+    [InlineData("x86-64-v3", "-mavx2", "--isa=baseline")]
+    [InlineData("x86-64-v3", "--isa=baseline", "-mavx2")]
+    [InlineData("x86-64-v3", "-mavx2", "--isa=x86-64-v2")]
+    [InlineData("x86-64-v3", "--isa=x86-64-v3", "-msse4.2")]
+    [InlineData("x86-64-v3", "-msse4.2", "--isa=x86-64-v3")]
+    [InlineData("x86-64-v2", "-msse4.2", "--isa=baseline")]
+    [InlineData(null, "-mavx2", "--isa=wasm-simd128")]
+    [InlineData(null, "--isa=wasm-simd128", "-mavx2")]
+    [InlineData(null, "-msse4.2", "--simd128")]
+    public void IsaLevelsDoNotDependOnOrder(string? level, string first, string second)
+    {
+        string[] arguments = ["--runtime=portable", first, second, "input.c"];
+        if (level is null)
+        {
+            Assert.Contains("cannot be combined with --isa=wasm-simd128", Assert.Throws<ArgumentException>(() => new Invocation(DriverOptions.Parse(arguments), "clang")).Message);
+            return;
+        }
+        Assert.Equal(level, new Invocation(DriverOptions.Parse(arguments), "clang").Options.Isa);
+    }
     /// <summary>A --system-library value with a directory names a file, which the bridge's link and the NativeAOT project
     /// get as a full path; a bare name stays for the loader to find (review 1.19, TC-26).</summary>
     [Theory]

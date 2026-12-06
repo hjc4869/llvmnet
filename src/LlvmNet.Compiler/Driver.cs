@@ -99,6 +99,8 @@ internal sealed class Invocation
     internal List<string> KernelDirectories { get; } = [];
     /// <summary>Whether the command line gives --vector-width, which then wins over the width x86-64-v3 implies.</summary>
     internal bool VectorWidthGiven { get; private set; }
+    /// <summary>The highest level an x86 feature flag names in portable mode, and the flag, applied after the parse.</summary>
+    private (string Level, string Flag)? isaAlias;
     /// <summary>The hidden --print-kernel-data: a file of the data names a kernel package shares with the program.</summary>
     internal string? KernelData { get; private set; }
     internal bool ListExtensions { get; private set; }
@@ -195,9 +197,9 @@ internal sealed class Invocation
                 case var alias when DriverOptions.IsaAliases.Contains(alias) || DriverOptions.IsaV3Aliases.Contains(alias):
                     // An x86 SIMD feature flag in portable mode (system mode forwards it): its level, unless a higher one is
                     // already given, and the flag itself for Clang, which enables what it names (-mpclmul beyond the level).
+                    // The highest level the command line names applies, wherever --isa is (review 1.33, TC-26): see Validate.
                     string level = DriverOptions.IsaV3Aliases.Contains(alias) ? "x86-64-v3" : "x86-64-v2";
-                    if (Options.Isa == "wasm-simd128") throw new ArgumentException($"{argument.Text} selects {level}, which cannot be combined with --isa=wasm-simd128.");
-                    if (Options.Isa != "x86-64-v3") Options.Isa = level;
+                    if (isaAlias is not { Level: "x86-64-v3" }) isaAlias = (level, argument.Text);
                     Frontend.Add(argument.Text);
                     break;
                 case "--vector-width=":
@@ -315,6 +317,11 @@ internal sealed class Invocation
         if (Options.Runtime != "system" && Options.SystemLibraries.Count != 0) throw new ArgumentException("--system-library requires --runtime=system.");
         if (Options.EmbedLibc && (!Options.Library || Options.Runtime != "portable"))
             throw new ArgumentException("--embed-libc requires -shared in portable mode: it links the portable C library into a managed library.");
+        if (isaAlias is (string aliasLevel, string flag))
+        {
+            if (Options.Isa == "wasm-simd128") throw new ArgumentException($"{flag} selects {aliasLevel}, which cannot be combined with --isa=wasm-simd128.");
+            if (Options.Isa == "baseline" || aliasLevel == "x86-64-v3") Options.Isa = aliasLevel;
+        }
         // x86-64-v3 code targets AVX2 hosts, where 256-bit vectors held whole run faster than as two halves (SV-06); a
         // --vector-width the command line gives wins.
         if (Options.Isa == "x86-64-v3" && !VectorWidthGiven) Options.VectorWidth = 256;
