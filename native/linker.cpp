@@ -81,7 +81,9 @@ static void lowerExtendedIntrinsics(llvm::Module &module)
 // libomp's generic C __kmp_invoke_microtask, which the portable runtime uses, calls a parallel region's outlined
 // function with up to 15 arguments. Flang passes every variable a region uses as its own argument, so a region may
 // have more: for such a region the fork call gets a thunk that takes the argument array the runtime collected and
-// calls the outlined function with each element, loaded as the parameter's own type (ports/openmp/README.md).
+// calls the outlined function with each element, loaded as the parameter's own type (ports/openmp/README.md). Only the
+// portable runtime's patched libomp passes such an array: in system mode a native libomp passes every argument itself,
+// so system links keep their fork calls as they are (review 1.2).
 static void wrapLargeMicrotasks(llvm::Module &module)
 {
     static const struct { const char *name; unsigned firstArgument; } forks[] = {
@@ -96,6 +98,8 @@ static void wrapLargeMicrotasks(llvm::Module &module)
             if (auto *call = llvm::dyn_cast<llvm::CallBase>(user); call && call->getCalledOperand() == entry)
                 calls.push_back(call);
         for (llvm::CallBase *call : calls) {
+            if (call->arg_size() < 3)
+                continue;
             auto *count = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(1));
             auto *microtask = llvm::dyn_cast<llvm::Function>(call->getArgOperand(2)->stripPointerCasts());
             if (!count || !microtask || count->getZExtValue() <= 15 || microtask->getName().ends_with(".llvmnet_argv") ||
@@ -283,7 +287,8 @@ extern "C" __attribute__((visibility("default"))) int llvmnet_link(const char *c
     do {
         progress = false;
         lowerExtendedIntrinsics(*linked);
-        wrapLargeMicrotasks(*linked);
+        if (!llvm::StringRef(abi).starts_with("system-"))
+            wrapLargeMicrotasks(*linked);
         bool needEntry = entryUndefined();
         for (size_t memberIndex = 0; memberIndex < members.size(); ++memberIndex) {
             auto &member = members[memberIndex];
