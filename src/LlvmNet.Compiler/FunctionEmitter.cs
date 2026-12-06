@@ -2233,38 +2233,7 @@ internal sealed class FunctionEmitter : ValueEmitter
                 ManagedCalli(Types.Return(Llvm.LLVMGetReturnType(signature)), Types.Parameters(signature));
                 Il.Emit(OpCodes.Br, complete);
                 Il.MarkLabel(native);
-                Type returnType = Types.Return(Llvm.LLVMGetReturnType(signature));
-                Type[] parameters = Types.Parameters(signature);
-                bool scalar(Type type) => type == typeof(void) || type == typeof(int) || type == typeof(long) || type == typeof(nint) || type == typeof(float) || type == typeof(double);
-                if (!scalar(returnType) || parameters.Any(type => !scalar(type)))
-                {
-                    for (int index = 0; index <= parameters.Length; index++) Il.Emit(OpCodes.Pop);
-                    Il.Emit(OpCodes.Ldstr, "Indirect native aggregate calls are not supported; compile the callback to bitcode.");
-                    Il.Emit(OpCodes.Newobj, typeof(NotSupportedException).GetConstructor([typeof(string)])!);
-                    Il.Emit(OpCodes.Throw);
-                }
-                else
-                {
-                    // Native code expects a narrow integer argument extended to 32 bits as its signext or zeroext attribute
-                    // says, and leaves the upper bits of a narrow result undefined, while llvmnet keeps narrow integers
-                    // zero-extended: the arguments are loaded again, extended, and the result is masked.
-                    if (Enumerable.Range(0, parameters.Length).Any(index => NarrowInteger(Llvm.LLVMTypeOf(Llvm.LLVMGetOperand(instruction, (uint)index)))))
-                    {
-                        for (int index = 0; index <= parameters.Length; index++) Il.Emit(OpCodes.Pop);
-                        uint signext = Llvm.LLVMGetEnumAttributeKindForName("signext", 7);
-                        for (uint index = 0; index < parameters.Length; index++)
-                        {
-                            nint argument = Llvm.LLVMGetOperand(instruction, index);
-                            Load(argument);
-                            if (!NarrowInteger(Llvm.LLVMTypeOf(argument))) continue;
-                            if (Llvm.LLVMGetCallSiteEnumAttribute(instruction, index + 1, signext) != 0) SignExtend(Llvm.LLVMTypeOf(argument));
-                            else Normalize(Llvm.LLVMTypeOf(argument));
-                        }
-                        Load(target);
-                    }
-                    Il.EmitCalli(OpCodes.Calli, System.Runtime.InteropServices.CallingConvention.Cdecl, returnType, parameters);
-                    if (NarrowInteger(Llvm.LLVMGetReturnType(signature))) Normalize(Llvm.LLVMGetReturnType(signature));
-                }
+                NativeIndirectCall(instruction, target);
                 Il.MarkLabel(complete);
             }
         }
@@ -2382,19 +2351,52 @@ internal sealed class FunctionEmitter : ValueEmitter
                 ManagedCalli(returnType, parameters, tail: true);
                 Il.Emit(OpCodes.Ret);
                 Il.MarkLabel(native);
-                if (CilCompiler.NativeScalar(returnType) && parameters.All(CilCompiler.NativeScalar))
-                    Il.EmitCalli(OpCodes.Calli, System.Runtime.InteropServices.CallingConvention.Cdecl, returnType, parameters);
-                else
-                {
-                    for (int index = 0; index <= parameters.Length; index++) Il.Emit(OpCodes.Pop);
-                    Il.Emit(OpCodes.Ldstr, "Indirect native aggregate calls are not supported; compile the callback to bitcode.");
-                    Il.Emit(OpCodes.Newobj, typeof(NotSupportedException).GetConstructor([typeof(string)])!);
-                    Il.Emit(OpCodes.Throw);
-                    return;
-                }
+                if (!NativeIndirectCall(instruction, target)) return;
             }
         }
         Il.Emit(OpCodes.Ret);
+    }
+
+    /// <summary>
+    /// The native branch of a system-mode call through a pointer, with the arguments and the target on the stack: a cdecl
+    /// calli with the CIL types. Native code expects a narrow integer argument extended to 32 bits as its signext or
+    /// zeroext attribute says, and leaves the upper bits of a narrow result undefined, while llvmnet keeps narrow integers
+    /// zero-extended: the arguments are loaded again, extended, and the result is masked. A call with an aggregate, or
+    /// with a byval argument, whose native callee expects a copy of the aggregate among its arguments rather than a
+    /// pointer to it, throws instead, and this returns false. (An sret pointer is the first argument natively too.)
+    /// </summary>
+    private bool NativeIndirectCall(nint instruction, nint target)
+    {
+        nint signature = Llvm.LLVMGetCalledFunctionType(instruction);
+        Type returnType = Types.Return(Llvm.LLVMGetReturnType(signature));
+        Type[] parameters = Types.Parameters(signature);
+        uint byval = Llvm.LLVMGetEnumAttributeKindForName("byval", 5);
+        if (!CilCompiler.NativeScalar(returnType) || !parameters.All(CilCompiler.NativeScalar) ||
+            Enumerable.Range(0, parameters.Length).Any(index => Llvm.LLVMGetCallSiteEnumAttribute(instruction, (uint)index + 1, byval) != 0))
+        {
+            for (int index = 0; index <= parameters.Length; index++) Il.Emit(OpCodes.Pop);
+            Il.Emit(OpCodes.Ldstr, "Indirect native aggregate calls are not supported; compile the callback to bitcode.");
+            Il.Emit(OpCodes.Newobj, typeof(NotSupportedException).GetConstructor([typeof(string)])!);
+            Il.Emit(OpCodes.Throw);
+            return false;
+        }
+        if (Enumerable.Range(0, parameters.Length).Any(index => NarrowInteger(Llvm.LLVMTypeOf(Llvm.LLVMGetOperand(instruction, (uint)index)))))
+        {
+            for (int index = 0; index <= parameters.Length; index++) Il.Emit(OpCodes.Pop);
+            uint signext = Llvm.LLVMGetEnumAttributeKindForName("signext", 7);
+            for (uint index = 0; index < parameters.Length; index++)
+            {
+                nint argument = Llvm.LLVMGetOperand(instruction, index);
+                Load(argument);
+                if (!NarrowInteger(Llvm.LLVMTypeOf(argument))) continue;
+                if (Llvm.LLVMGetCallSiteEnumAttribute(instruction, index + 1, signext) != 0) SignExtend(Llvm.LLVMTypeOf(argument));
+                else Normalize(Llvm.LLVMTypeOf(argument));
+            }
+            Load(target);
+        }
+        Il.EmitCalli(OpCodes.Calli, System.Runtime.InteropServices.CallingConvention.Cdecl, returnType, parameters);
+        if (NarrowInteger(Llvm.LLVMGetReturnType(signature))) Normalize(Llvm.LLVMGetReturnType(signature));
+        return true;
     }
 
     private static bool ByteArray(nint type) => TypeSystem.Kind(type) == 11 && Llvm.LLVMGetArrayLength2(type) == 1 &&

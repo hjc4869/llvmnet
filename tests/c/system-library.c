@@ -31,3 +31,13 @@ static uint8_t external_low(uint32_t value) { return (uint8_t)value; }
 int32_t (*external_narrow_pointer(void))(uint8_t, int16_t, int8_t) { return external_narrow; }
 uint8_t (*external_low_pointer(void))(uint32_t) { return external_low; }
 int32_t external_narrow_callback(int32_t (*callback)(int16_t, uint8_t, int8_t)) { return callback(-1, 255, -2); }
+/* Through pointers too (BE-49, review 1.49): an sret result, the pointer the native callee takes first; a byval
+ * argument, a copy natively, which a call through a pointer rejects; narrow integers through musttail calls. */
+static struct large external_fill(long value)
+{
+    struct large result = {{value, value + 1, value + 2, value + 3, value + 4}};
+    return result;
+}
+static long external_sum(struct large value) { return value.fields[0] + value.fields[4]; }
+struct large (*external_fill_pointer(void))(long) { return external_fill; }
+long (*external_sum_pointer(void))(struct large) { return external_sum; }

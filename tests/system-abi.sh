@@ -20,6 +20,14 @@ clang-22 -shared -fPIC -O1 "$root/tests/c/system-library.c" -o "$output/libexter
 "$root/bin/llvmnet" --runtime=system --nativeaot --system-library "$output/libexternal.so" \
     "$root/tests/c/system-library-client.c" -o "$output/external-client-aot"
 "$output/external-client-aot"
+# A byval argument through a pointer to native code is rejected, never passed as a pointer to the copy (BE-49).
+for client in external-client external-client-aot; do
+    if "$output/$client" byval > "$output/$client-byval.log" 2>&1; then
+        printf 'FAIL: %s passed a byval argument through a native pointer\n' "$client" >&2
+        exit 1
+    fi
+    grep -q 'Indirect native aggregate calls are not supported' "$output/$client-byval.log"
+done
 "$root/bin/llvmnet" --runtime=system -c "$root/tests/c/link-main.c" -o "$output/system.o"
 "$root/bin/llvmnet" -c "$root/tests/c/link-library.c" -o "$output/compat.o"
 if "$root/bin/llvmnet" --runtime=system "$output/system.o" "$output/compat.o" -o "$output/mixed" 2>"$output/mismatch.log"; then
