@@ -145,7 +145,8 @@ public static unsafe partial class HostSyscalls
                 Linux.Syscall.Times => ProcessTimes((long*)a),
                 Linux.Syscall.Getuid or Linux.Syscall.Geteuid => UserId,
                 Linux.Syscall.Getgid or Linux.Syscall.Getegid => GroupId,
-                Linux.Syscall.Setuid or Linux.Syscall.Setgid => (int)a is UserId or GroupId ? 0 : -EPERM,
+                Linux.Syscall.Setuid => (int)a == UserId ? 0 : -EPERM,
+                Linux.Syscall.Setgid => (int)a == GroupId ? 0 : -EPERM,
                 Linux.Syscall.Getgroups => Groups((int)a, (uint*)b),
                 Linux.Syscall.Getppid => 1,
                 Linux.Syscall.Getpgrp or Linux.Syscall.Getpgid or Linux.Syscall.Getsid => Environment.ProcessId,
@@ -179,7 +180,7 @@ public static unsafe partial class HostSyscalls
                 Linux.Syscall.Openat => Open((int)a, (nint)b, (int)c, (int)d),
                 Linux.Syscall.Newfstatat => StatPath((int)a, (nint)b, (nint)c, (int)d),
                 Linux.Syscall.Faccessat or Linux.Syscall.Faccessat2 => Access((int)a, (nint)b, (int)c),
-                Linux.Syscall.Getrandom => Random((byte*)a, b),
+                Linux.Syscall.Getrandom => Random((byte*)a, (ulong)b, (int)c),
                 Linux.Syscall.Membarrier => 0,
                 _ => -ENOSYS
             };

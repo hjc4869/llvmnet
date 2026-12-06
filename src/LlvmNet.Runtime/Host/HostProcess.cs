@@ -189,7 +189,6 @@ public static unsafe partial class HostSyscalls
 
     private static void Deliver(int signal)
     {
-        const ulong NoDefer = 0x40000000;
         SignalAction action;
         lock (signalGate)
         {
@@ -206,7 +205,7 @@ public static unsafe partial class HostSyscalls
             Environment.Exit(128 + signal);
         }
         ulong saved = blockedSignals;
-        SetBlockedSignals(blockedSignals | action.Mask | ((action.Flags & NoDefer) == 0 ? Bit(signal) : 0));
+        SetBlockedSignals(blockedSignals | action.Mask | ((action.Flags & SA_NODEFER) == 0 ? Bit(signal) : 0));
         // The mask is restored when the handler returns, as sigreturn does. A handler that leaves another way keeps its
         // mask, or the one siglongjmp restored, as natively.
         bool returned = false;
@@ -614,10 +613,9 @@ public static unsafe partial class HostSyscalls
     /// <summary>getrusage: CPU times and peak resident size of this process (also for RUSAGE_THREAD); children report zero.</summary>
     private static long ResourceUsage(int who, long* usage)
     {
-        const int Self = 0, Children = -1, Thread = 1;
-        if (who is not (Self or Children or Thread)) return -EINVAL;
+        if (who is not (RUSAGE_SELF or RUSAGE_CHILDREN or RUSAGE_THREAD)) return -EINVAL;
         new Span<byte>(usage, 144).Clear();
-        if (who == Children) return 0;
+        if (who == RUSAGE_CHILDREN) return 0;
         using Process process = Process.GetCurrentProcess();
         WriteTimeval(usage, process.UserProcessorTime);
         WriteTimeval(usage + 2, process.PrivilegedProcessorTime);

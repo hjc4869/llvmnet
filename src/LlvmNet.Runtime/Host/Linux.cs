@@ -52,7 +52,7 @@ internal static class Linux
         SIGWINCH = 28, SIGCANCEL = 33, NSIG = 64;
     internal const nint SIG_DFL = 0, SIG_IGN = 1;
     internal const int SIG_BLOCK = 0, SIG_UNBLOCK = 1, SIG_SETMASK = 2;
-    internal const ulong SA_SIGINFO = 4, SA_RESETHAND = 0x80000000;
+    internal const ulong SA_SIGINFO = 4, SA_NODEFER = 0x40000000, SA_RESETHAND = 0x80000000;
     internal const int SI_TKILL = -6;
 
     // Clocks.
@@ -65,6 +65,8 @@ internal static class Linux
 
     internal const int WNOHANG = 1, WUNTRACED = 2, WCONTINUED = 8, WNOTHREAD = 0x20000000, WALL = 0x40000000, WCLONE = unchecked((int)0x80000000);
     internal const int RLIMIT_DATA = 2, RLIMIT_STACK = 3, RLIMIT_NOFILE = 7, RLIMIT_AS = 9, RLIMIT_COUNT = 16;
+    internal const int RUSAGE_SELF = 0, RUSAGE_CHILDREN = -1, RUSAGE_THREAD = 1;
+    internal const int GRND_NONBLOCK = 1, GRND_RANDOM = 2, GRND_INSECURE = 4;
     internal const ulong RLIM_INFINITY = ulong.MaxValue;
     internal const int R_OK = 4, W_OK = 2, X_OK = 1;
 

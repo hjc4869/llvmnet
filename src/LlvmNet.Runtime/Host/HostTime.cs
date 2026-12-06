@@ -110,9 +110,14 @@ public static unsafe partial class HostSyscalls
         return seconds;
     }
 
-    private static long Random(byte* buffer, long length)
+    /// <summary>
+    /// getrandom: as on Linux, the length is unsigned, at most 33554431 bytes come from one call, and unknown flags or
+    /// GRND_INSECURE with GRND_RANDOM fail with EINVAL. The host's generator never blocks, so GRND_NONBLOCK changes nothing.
+    /// </summary>
+    private static long Random(byte* buffer, ulong length, int flags)
     {
-        if (length < 0) return -EINVAL;
+        if ((flags & ~(GRND_NONBLOCK | GRND_RANDOM | GRND_INSECURE)) != 0 || (flags & (GRND_RANDOM | GRND_INSECURE)) == (GRND_RANDOM | GRND_INSECURE))
+            return -EINVAL;
         int count = (int)Math.Min(length, 33554431);
         HostRandom.Fill(new Span<byte>(buffer, count));
         return count;
