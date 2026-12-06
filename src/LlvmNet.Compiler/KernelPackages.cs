@@ -174,7 +174,7 @@ internal sealed class KernelStubs(CilCompiler compiler, IReadOnlyList<KernelPack
         // convention copies it instead, so such a kernel cannot be called through a pointer argument.
         for (uint index = 0; index <= parameters.Length; index++)
             foreach (string memory in new[] { "byval", "sret", "inalloca", "preallocated", "byref" })
-                if (Llvm.LLVMGetEnumAttributeAtIndex(function, index == 0 ? 0u : index, Llvm.LLVMGetEnumAttributeKindForName(memory, (nuint)memory.Length)) != 0)
+                if (Llvm.LLVMGetEnumAttributeAtIndex(function, index, Llvm.LLVMGetEnumAttributeKindForName(memory, (nuint)memory.Length)) != 0)
                     throw new NotSupportedException($"native kernel {name} of package {package.Name} passes a structure by value ({memory}); kernels take and return integers of up to 64 bits, pointers, float and double.");
         Type nativeResult = Native(result, "result");
         Type[] nativeParameters = parameters.Select((parameter, index) => Native(parameter, "parameter", index)).ToArray();

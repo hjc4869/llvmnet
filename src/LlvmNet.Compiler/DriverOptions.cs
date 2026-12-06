@@ -97,7 +97,6 @@ internal static class DriverOptions
     private const string PortableAbiReason = "it would change the versioned portable ABI (" + PortableAbi.Tag + "), whose target, data layout and headers are fixed; use --runtime=system for a native target";
     private const string NativeLinkerReason = "llvmnet links LLVM bitcode and emits CIL, so native linker options have no equivalent";
     private const string PositionReason = "position independence is a property of native code; CIL has none";
-    private const string VectorNote = "Clang's default: the vectorizers run at -O2, -O3, -Os and -Ofast, not at llvmnet's default -O1";
 
     private static readonly Handling H = Handling.Handled, F = Handling.Forwarded, I = Handling.Ignored, R = Handling.Rejected;
 

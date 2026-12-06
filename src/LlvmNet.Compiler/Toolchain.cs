@@ -267,7 +267,7 @@ internal static class Toolchain
         if (compiler is null)
             throw new InvalidOperationException($"NativeAOT prerequisite missing: a C compiler and linker for {rid}. Install clang (Debian and Ubuntu: apt-get install clang zlib1g-dev); the SDK runs 'clang' or 'gcc' from PATH, or the one named by CppCompilerAndLinker.");
         bool cross = rid != host;
-        List<string> probe = ["-x", "c", "-", "-o", OperatingSystem.IsWindows() ? "NUL" : "/dev/null", "-lz"];
+        List<string> probe = ["-x", "c", "-", "-o", "/dev/null", "-lz"];
         if (cross)
         {
             if (rid != "linux-arm64") throw new InvalidOperationException($"NativeAOT prerequisite missing: cross-publishing to {rid} from {host} is not supported; linux-arm64 is the only cross target (docs/user/deployment.md).");
@@ -326,8 +326,6 @@ internal static class Toolchain
         // As for a JIT image, -o may name a directory that does not exist yet.
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(output))!);
         File.Copy(native, output, true);
-        foreach (string sidecar in Directory.EnumerateFiles(Path.GetDirectoryName(assembly)!, "*.so"))
-            File.Copy(sidecar, Path.Combine(Path.GetDirectoryName(output)!, Path.GetFileName(sidecar)), true);
         if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
             File.SetUnixFileMode(output, File.GetUnixFileMode(native));
         return 0;
@@ -394,7 +392,6 @@ internal static class Toolchain
             if (Path.GetFullPath(reference) != Path.GetFullPath(assembly) && Path.GetFullPath(reference) != Path.GetFullPath(runtime) && !reference.EndsWith(".r2r.dll", StringComparison.OrdinalIgnoreCase))
                 arguments.AddRange(["-r", reference]);
         arguments.AddRange([$"--targetos:{rid.Split('-')[0].Replace("win", "windows")}", $"--targetarch:{rid.Split('-')[1]}", "-O", "-o", Path.Combine(compiled, name + ".r2r.dll")]);
-        if (DryRun) return Run(crossgen, arguments);
         // crossgen2 names every file it writes; that is shown with -v, or with the error when it fails.
         string log = Capture(crossgen, arguments, verbose, null, out int result);
         if (result != 0 || verbose) Console.Error.Write(log);

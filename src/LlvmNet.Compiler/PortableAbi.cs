@@ -91,7 +91,7 @@ internal static class PortableAbi
         string resource = process.StandardOutput.ReadToEnd().Trim();
         process.WaitForExit();
         // A portable clang on Windows prints the directory in its own form (/c/...).
-        if (OperatingSystem.IsWindows() && resource.Length > 2 && resource[0] == '/' && char.IsAsciiLetter(resource[1]) && (resource.Length == 2 || resource[2] == '/'))
+        if (OperatingSystem.IsWindows() && resource.Length >= 2 && resource[0] == '/' && char.IsAsciiLetter(resource[1]) && (resource.Length == 2 || resource[2] == '/'))
             resource = resource[1] + ":" + resource[2..];
         if (process.ExitCode != 0 || !Directory.Exists(Path.Combine(resource, "include")))
             throw new DirectoryNotFoundException("Clang's builtin headers are missing.");
