@@ -48,6 +48,9 @@ internal sealed class CompilerOptions
     internal List<KernelPackage> KernelPackages { get; } = [];
     /// <summary>System mode: native object files (assembled kernels) linked into the image's native library (SV-15).</summary>
     internal List<NativeObject> NativeObjects { get; } = [];
+    /// <summary>--native-not-leaf: the native objects' functions called with .NET's GC transition, because they call back
+    /// into the program or block; the others are leaves, called without it (SA-15).</summary>
+    internal HashSet<string> NativeNotLeaf { get; } = new(StringComparer.Ordinal);
 }
 
 /// <summary>A native object file and its global symbols: the functions and data it defines and the symbols it references.
@@ -228,6 +231,10 @@ internal sealed class Invocation
                     // its full path; a bare name is the dynamic loader's to find (-l:<name>).
                     Options.SystemLibraries.Add(value.IndexOfAny(['/', Path.DirectorySeparatorChar]) >= 0 ? Path.GetFullPath(value) : value);
                     break;
+                case "--native-not-leaf":
+                    if (value.Length == 0) throw new ArgumentException("--native-not-leaf requires the name of a native object's function.");
+                    Options.NativeNotLeaf.Add(value);
+                    break;
                 case "--extension": ExtensionNames.Add(value); break;
                 case "--native-kernels": KernelDirectories.Add(Path.GetFullPath(value)); break;
                 case "--print-kernel-data=": KernelData = Path.GetFullPath(value); break;
@@ -321,6 +328,8 @@ internal sealed class Invocation
         if (AotProject is not null && RuntimeId is not null)
             throw new ArgumentException("--aot-project takes no --runtime-id: the runtime identifier is chosen when the project is published (dotnet publish -r <rid>).");
         if (Options.Runtime != "system" && Options.SystemLibraries.Count != 0) throw new ArgumentException("--system-library requires --runtime=system.");
+        if (Options.Runtime != "system" && Options.NativeNotLeaf.Count != 0)
+            throw new ArgumentException("--native-not-leaf requires --runtime=system; a native kernel package marks such a function \"leaf\": false in its manifest (docs/user/native-kernels.md).");
         if (Options.EmbedLibc && (!Options.Library || Options.Runtime != "portable"))
             throw new ArgumentException("--embed-libc requires -shared in portable mode: it links the portable C library into a managed library.");
         if (isaAlias is (string aliasLevel, string flag))
