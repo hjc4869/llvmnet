@@ -138,3 +138,29 @@ compilers="$(cmake -P "$fake/probe.cmake" 2>&1)"
 test "$compilers" == "$fake/bin/llvmnet;--runtime=portable|$fake/bin/llvmnet;--driver-mode=g++;--runtime=portable" ||
     { printf 'FAIL: the toolchain file chose %s\n' "$compilers" >&2; exit 1; }
 printf 'PASS: without the aliases the toolchain file runs the driver, in C++ mode for C++\n'
+# The Meson cross file (meson/llvmnet.ini), where meson is installed: the build type sets the level of C and C++ alike,
+# with nothing after Meson's own flags, and C++ compiles and links in C++ mode (TC-26, review 1.25).
+if command -v meson >/dev/null 2>&1; then
+    project="$test_output/meson"
+    mkdir -p "$project/source"
+    printf "project('probe', 'c', 'cpp')\nexecutable('c_probe', 'probe.c')\nexecutable('cxx_probe', 'probe.cpp')\n" >"$project/source/meson.build"
+    printf '#include <stdio.h>\nint main(void) { printf("C %%ld\\n", __STDC_VERSION__); return 0; }\n' >"$project/source/probe.c"
+    printf '#include <cstdio>\n#include <vector>\nint main() { std::vector<int> v{1, 2, 3}; std::printf("C++ %%zu\\n", v.size()); }\n' >"$project/source/probe.cpp"
+    PATH="$root/bin:$PATH" meson setup --cross-file "$root/meson/llvmnet.ini" --buildtype release "$project/build" "$project/source" >"$project/setup.log" 2>&1 ||
+        { cat "$project/setup.log" >&2; exit 1; }
+    python3 - "$project/build/compile_commands.json" <<'PYTHON'
+import json, sys
+for command in json.load(open(sys.argv[1])):
+    levels = [argument for argument in command["command"].split() if argument.startswith("-O")]
+    if levels != ["-O3"]:
+        sys.exit(f"FAIL: {command['file']} compiles with {levels}, not the release level alone")
+    if command["file"].endswith(".cpp") and "llvmnet-clang++" not in command["command"].split()[0]:
+        sys.exit(f"FAIL: {command['file']} is not compiled by llvmnet-clang++")
+PYTHON
+    PATH="$root/bin:$PATH" meson compile -C "$project/build" >"$project/compile.log" 2>&1 || { cat "$project/compile.log" >&2; exit 1; }
+    test "$("$project/build/c_probe")" == "C 201710"
+    test "$("$project/build/cxx_probe")" == "C++ 3"
+    printf 'PASS: the Meson cross file builds C and C++ at the release level\n'
+else
+    printf 'NOTE: meson is not installed; the Meson cross file was not checked\n'
+fi
