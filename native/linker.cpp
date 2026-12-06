@@ -78,6 +78,9 @@ static void lowerExtendedIntrinsics(llvm::Module &module)
     }
 }
 
+// fp.cpp: constrained floating-point intrinsics as plain operations.
+extern "C" unsigned llvmnet_lower_constrained_fp(LLVMModuleRef handle);
+
 // libomp's generic C __kmp_invoke_microtask, which the portable runtime uses, calls a parallel region's outlined
 // function with up to 15 arguments. Flang passes every variable a region uses as its own argument, so a region may
 // have more: for such a region the fork call gets a thunk that takes the argument array the runtime collected and
@@ -304,6 +307,9 @@ extern "C" __attribute__((visibility("default"))) int llvmnet_link(const char *c
     bool progress;
     do {
         progress = false;
+        // Constrained intrinsics become plain ones first, so that an x86_fp80 one becomes a C library call, which
+        // archive members define, like the plain ones (review 1.14).
+        llvmnet_lower_constrained_fp(llvm::wrap(linked.get()));
         lowerExtendedIntrinsics(*linked);
         if (!llvm::StringRef(abi).starts_with("system-"))
             wrapLargeMicrotasks(*linked);

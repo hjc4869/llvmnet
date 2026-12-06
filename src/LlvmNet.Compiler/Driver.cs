@@ -683,9 +683,10 @@ internal static class Driver
                 Llvm.NarrowVectorIntegers(prepared.Handle);
                 Llvm.ExpandVectorGeps(prepared.Handle);
                 Llvm.ExpandCountTrailingZeroElements(prepared.Handle);
+                // A constrained fmuladd becomes llvm.fmuladd before FMA functions fuse theirs (review 1.14).
+                Llvm.LowerConstrainedFloatingPoint(prepared.Handle);
                 Llvm.FuseMultiplyAdds(prepared.Handle);
                 Llvm.RemoveTargetAttributes(prepared.Handle);
-                Llvm.LowerConstrainedFloatingPoint(prepared.Handle);
                 if (Llvm.LLVMWriteBitcodeToFile(prepared.Handle, linked) != 0)
                     throw new IOException("Cannot write the legalized module.");
             }
