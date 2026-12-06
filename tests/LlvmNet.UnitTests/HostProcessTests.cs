@@ -10,7 +10,7 @@ namespace LlvmNet.UnitTests;
 /// </summary>
 public sealed unsafe class HostProcessTests
 {
-    private const int ENOENT = 2, EIO = 5, ENOEXEC = 8, EAGAIN = 11, ENOMEM = 12, EACCES = 13, ENOSPC = 28, EDEADLK = 35, ELOOP = 40,
+    private const int ENOENT = 2, EIO = 5, ENOEXEC = 8, EAGAIN = 11, ENOMEM = 12, EACCES = 13, ENOSPC = 28, EDEADLK = 35, ENOTEMPTY = 39, ELOOP = 40,
         EOPNOTSUPP = 95;
 
     /// <summary>Review 1.91: macOS numbers EDEADLK 11 (Linux's EAGAIN) and EOPNOTSUPP 102.</summary>
@@ -62,6 +62,24 @@ public sealed unsafe class HostProcessTests
         Assert.Equal(EIO, HostSyscalls.Errno(new EndOfStreamException()));
         Assert.Equal(EIO, HostSyscalls.Errno(new IOException("plain")));
         if (!OperatingSystem.IsWindows()) Assert.Equal(ENOSPC, HostSyscalls.Errno(new IOException("from errno", ENOSPC)));
+    }
+
+    /// <summary>
+    /// Review 1.91 (seen by LC-35 on Windows): an I/O error the host reports keeps its meaning on every host. On Windows the
+    /// Win32 code in the low half of the HRESULT was never read, so removing a full directory failed with EIO.
+    /// </summary>
+    [Fact]
+    public void HostIOErrorsKeepTheirMeaning()
+    {
+        Assert.Equal(OperatingSystem.IsWindows() ? ENOTEMPTY : EIO, HostSyscalls.Errno(new IOException("full", unchecked((int)0x80070091))));
+        string directory = Directory.CreateTempSubdirectory("llvmnet-errno-").FullName;
+        try
+        {
+            File.WriteAllText(Path.Combine(directory, "file"), "x");
+            IOException full = Assert.ThrowsAny<IOException>(() => Directory.Delete(directory));
+            Assert.Equal(ENOTEMPTY, HostSyscalls.Errno(full));
+        }
+        finally { Directory.Delete(directory, recursive: true); }
     }
 
     /// <summary>Review 1.89: every line of the synthetic /etc/passwd has seven fields, also with a Windows home directory.</summary>

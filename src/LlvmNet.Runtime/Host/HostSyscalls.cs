@@ -215,7 +215,7 @@ public static unsafe partial class HostSyscalls
         // the low half of the HRESULT. The runtime's own exceptions (0x8013xxxx, 0x8007xxxx on Unix) are EIO.
         IOException { HResult: > 0 and < 4096 } io when OperatingSystem.IsLinux() => io.HResult,
         IOException { HResult: > 0 and < 4096 } io when OperatingSystem.IsMacOS() => FromDarwin(io.HResult),
-        IOException io when OperatingSystem.IsWindows() && (io.HResult & 0xffff0000) == unchecked((int)0x80070000) => FromWin32(io.HResult & 0xffff),
+        IOException io when OperatingSystem.IsWindows() && (uint)io.HResult >> 16 == 0x8007 => FromWin32(io.HResult & 0xffff),
         _ => EIO
     };
 
