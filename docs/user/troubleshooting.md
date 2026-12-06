@@ -22,6 +22,7 @@ A compile error names the function and the LLVM instruction, with a `file:line:c
 | `option '<option>' is not accepted: ...` | The driver rejects the option for the reason given; [driver.md](driver.md#not-accepted) lists them. In portable mode `-m<option>`, `--target=` and the layout options would change the fixed ABI. |
 | `ABI mismatch: x.o was compiled for system-linux-x64-v1, but this link is dotnet64-v2` | Objects from both modes in one link; recompile everything with one `--runtime`. |
 | `untagged LLVM input x.ll` | LLVM IR not produced by `llvmnet -c`; compile it with `llvmnet --runtime=<mode> -x ir -c x.ll -o x.o` so its ABI is recorded. |
+| `LLVM IR compiled for the dotnet64-v2 ABI cannot be compiled for system-linux-x64-v1` | IR that llvmnet wrote (`-S -emit-llvm`, `--keep-ir`) keeps its mode; compile it again with the `--runtime` it names, or compile its source for the other mode. |
 | `Unresolved function: f` (portable) | Nothing defines `f`: a missing object or archive, or a service the sysroot does not have ([limitations.md](limitations.md)). |
 | `Unresolved system ABI symbol f; add --system-library ...` (system) | No native library on the compiler host defines `f`; name the library with `--system-library`. |
 | `duplicate definition of 'f' in b.o; it is already defined in a.o` | Two definitions in the link; archive members are shown as `lib.a(member.o)`. |
