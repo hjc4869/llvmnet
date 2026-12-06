@@ -98,9 +98,13 @@ internal static class Toolchain
     /// </summary>
     internal static void Launcher(string output, string assembly, bool windows = false)
     {
-        string relative = Path.GetRelativePath(Path.GetDirectoryName(output)!, assembly).Replace('\\', '/');
+        string relative = Path.GetRelativePath(Path.GetDirectoryName(output)!, assembly);
+        // A payload on another drive than the launcher (on Windows, through --write-launcher) has no relative path: the
+        // launchers name its full path (review 1.37, TC-26).
+        bool rooted = Path.IsPathRooted(relative);
+        relative = relative.Replace('\\', '/');
         if (relative.Contains('\n') || relative.Contains('\r')) throw new ArgumentException("Newlines are not supported in executable output paths.");
-        string quoted = relative.Replace("'", "'\"'\"'", StringComparison.Ordinal);
+        string quoted = (rooted ? "" : "\"$root\"/") + "'" + relative.Replace("'", "'\"'\"'", StringComparison.Ordinal) + "'";
         bool image = assembly.EndsWith(".dll", StringComparison.OrdinalIgnoreCase);
         File.WriteAllText(output, $$"""
             #!/bin/sh
@@ -113,7 +117,7 @@ internal static class Toolchain
             case $self in */*) directory=${self%/*} ;; *) directory=. ;; esac
             root=$(CDPATH= cd -P -- "${directory:-/}" && pwd -P) || exit 1
             export LLVMNET_ARGV0="$0" LLVMNET_EXE="${root%/}/${self##*/}"
-            exec {{(image ? "\"${LLVMNET_DOTNET:-dotnet}\" " : "")}}"$root"/'{{quoted}}' "$@"
+            exec {{(image ? "\"${LLVMNET_DOTNET:-dotnet}\" " : "")}}{{quoted}} "$@"
 
             """);
         if (!OperatingSystem.IsWindows())
@@ -121,12 +125,12 @@ internal static class Toolchain
         if (!windows && !OperatingSystem.IsWindows()) return;
         // %~dpn0 is the launcher's path without .cmd, the script's path beside it: the name Clang and llvm-ar read their mode
         // from, as from a native program's file name.
-        string payload = relative.Replace('/', '\\').Replace("%", "%%", StringComparison.Ordinal);
+        string payload = (rooted ? "" : "%~dp0") + relative.Replace('/', '\\').Replace("%", "%%", StringComparison.Ordinal);
         // CRLF line endings: cmd.exe misreads labels in batch files with LF alone. The status is passed on explicitly:
         // "cmd /c launcher.cmd" reports 0 after a bare "exit /b".
         string[] run = image
-            ? ["if defined LLVMNET_DOTNET goto configured", $"dotnet \"%~dp0{payload}\" %*", "exit /b %ERRORLEVEL%", ":configured", $"\"%LLVMNET_DOTNET%\" \"%~dp0{payload}\" %*"]
-            : [$"\"%~dp0{payload}\" %*"];
+            ? ["if defined LLVMNET_DOTNET goto configured", $"dotnet \"{payload}\" %*", "exit /b %ERRORLEVEL%", ":configured", $"\"%LLVMNET_DOTNET%\" \"{payload}\" %*"]
+            : [$"\"{payload}\" %*"];
         File.WriteAllText(output + ".cmd", string.Join("\r\n", [
             "@echo off",
             $"rem {Launchers.Marker}{relative}",

@@ -44,6 +44,36 @@ public sealed class ToolchainTests
     public void ProgramArgumentsConvertOnlyPaths(string[] arguments, string[] expected) =>
         Assert.Equal(expected, Toolchain.ProgramArguments(arguments, path => $"<{path}>"));
 
+    /// <summary>
+    /// Launchers name their payload relative to themselves, so the two move together; on Windows a payload on another drive
+    /// (--write-launcher) has no relative path, and the launchers name its full path instead of appending it to their own
+    /// directory (review 1.37, TC-26).
+    /// </summary>
+    [Fact]
+    public void LaunchersNameAPayloadOnAnotherDriveByItsPath()
+    {
+        string directory = Directory.CreateTempSubdirectory("llvmnet-unit-").FullName;
+        try
+        {
+            string output = Path.Combine(directory, "tool");
+            string drive = Path.GetPathRoot(directory)!.StartsWith('Z') ? "Y" : "Z";
+            string payload = OperatingSystem.IsWindows() ? drive + @":\tools\tool.dll" : Path.Combine(directory, "payload", "tool.dll");
+            Toolchain.Launcher(output, payload, windows: true);
+            string script = File.ReadAllText(output), batch = File.ReadAllText(output + ".cmd");
+            if (OperatingSystem.IsWindows())
+            {
+                Assert.Contains($" '{drive}:/tools/tool.dll' \"$@\"", script);
+                Assert.Contains($"dotnet \"{drive}:\\tools\\tool.dll\" %*", batch);
+            }
+            else
+            {
+                Assert.Contains(" \"$root\"/'payload/tool.dll' \"$@\"", script);
+                Assert.Contains("dotnet \"%~dp0payload\\tool.dll\" %*", batch);
+            }
+        }
+        finally { Directory.Delete(directory, true); }
+    }
+
     /// <summary>A bare tool name is found on PATH, so it is never the toolchain's own tool, even when the current directory
     /// is the toolchain's tool directory (review 1.26, TC-26).</summary>
     [Fact]
