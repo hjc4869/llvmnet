@@ -271,19 +271,20 @@ internal static class Toolchain
     private static string Capture(string executable, IEnumerable<string> arguments, bool verbose) => Capture(executable, arguments, verbose, null, out int status) is string text && status == 0 ? text
         : throw new InvalidOperationException($"'{executable} {string.Join(" ", arguments)}' failed");
 
-    private static string Capture(string executable, IEnumerable<string> arguments, bool verbose, string? input, out int status)
+    internal static string Capture(string executable, IEnumerable<string> arguments, bool verbose, string? input, out int status)
     {
         ProcessStartInfo start = Start(executable, arguments);
         start.RedirectStandardOutput = start.RedirectStandardError = true;
         start.RedirectStandardInput = input is not null;
         if (verbose) Console.Error.WriteLine(executable + " " + string.Join(" ", start.ArgumentList.Select(argument => System.Text.Json.JsonSerializer.Serialize(argument))));
         using Process process = Process.Start(start) ?? throw new InvalidOperationException($"Cannot start {executable}");
+        // Both pipes are read at once: a tool that fills one while the other is read to its end would wait forever.
+        Task<string> output = process.StandardOutput.ReadToEndAsync();
+        Task<string> error = process.StandardError.ReadToEndAsync();
         if (input is not null) { process.StandardInput.Write(input); process.StandardInput.Close(); }
-        string error = process.StandardError.ReadToEnd();
-        string output = process.StandardOutput.ReadToEnd();
         process.WaitForExit();
         status = process.ExitCode;
-        return output + error;
+        return output.GetAwaiter().GetResult() + error.GetAwaiter().GetResult();
     }
 
     internal static int NativeAot(string assembly, string output, string temporary, string? rid, string preference, string instructionSet, bool verbose, bool debug, IReadOnlyList<string> systemLibraries,

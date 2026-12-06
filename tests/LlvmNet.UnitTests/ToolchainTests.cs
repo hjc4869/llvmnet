@@ -28,6 +28,21 @@ public sealed class ToolchainTests
     }
 
     /// <summary>
+    /// A tool that writes more than a pipe holds to standard output while llvmnet reads its standard error (crossgen2 names
+    /// every file it writes) finishes instead of blocking both processes (review 1.16, TC-26).
+    /// </summary>
+    [Fact]
+    public async Task CaptureReadsBothStreamsTogether()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var capture = Task.Run(() => Toolchain.Capture("/bin/sh", ["-c", "head -c 1048576 /dev/zero | tr '\\0' x; echo done >&2"], false, null, out int status) is string text && status == 0 ? text : null);
+        Assert.Same(capture, await Task.WhenAny(capture, Task.Delay(TimeSpan.FromSeconds(60))));
+        string? output = await capture;
+        Assert.Equal(1048576 + "done\n".Length, output?.Length);
+        Assert.EndsWith("xdone\n", output);
+    }
+
+    /// <summary>
     /// NativeAOT projects drop ICU on Linux and macOS but keep it for win-* runtime identifiers, where .NET needs it to
     /// resolve IANA time-zone names (PF-10); `dotnet msbuild -getProperty` evaluates the condition the same way.
     /// </summary>
