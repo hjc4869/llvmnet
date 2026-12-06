@@ -798,6 +798,9 @@ static void copies_and_devices(void)
     int lowest = syscall(SYS_fcntl, source, F_DUPFD, 1L << 40);
     CHECK("F_DUPFD takes an int (2^40 is 0)", lowest >= 0 ? close(lowest) : -1);
     CHECK("F_GETPIPE_SZ on a file", fcntl(source, F_GETPIPE_SZ));
+    /* O_TMPFILE is __O_TMPFILE (020000000) with O_DIRECTORY; the bit alone is EINVAL. A full O_TMPFILE open succeeds
+     * natively and fails with EOPNOTSUPP in portable mode (docs/user/limitations.md), so it is not compared here. */
+    CHECK("open with O_TMPFILE's bit but not O_DIRECTORY", open(".", 020000000 | O_RDWR, 0600));
     /* The identity files are read-only, devices are not executable, and neither is created or opened as a directory. */
     CHECK("open /etc/passwd for writing", open("/etc/passwd", O_WRONLY));
     CHECK("open /etc/passwd for reading and writing", open("/etc/passwd", O_RDWR));
