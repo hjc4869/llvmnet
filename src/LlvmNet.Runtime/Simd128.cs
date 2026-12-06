@@ -130,23 +130,18 @@ public static unsafe class Simd128
 
     [CExport("__llvmnet_simd128_narrow_i32"), MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static Vector128<byte> NarrowInt32(Vector128<byte> lower, Vector128<byte> upper) =>
-        Vector128.Narrow(ClampInt32(lower.AsInt32()), ClampInt32(upper.AsInt32())).AsByte();
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector128<int> ClampInt32(Vector128<int> value) =>
-        Vector128.Min(Vector128.Max(value, Vector128.Create(-32768)), Vector128.Create(32767));
+        Vector128.NarrowWithSaturation(lower.AsInt32(), upper.AsInt32()).AsByte();
 
     [CExport("__llvmnet_simd128_narrow_i16"), MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static Vector128<byte> NarrowInt16(Vector128<byte> lower, Vector128<byte> upper) =>
-        Vector128.Narrow(ClampInt16(lower.AsInt16(), -128, 127), ClampInt16(upper.AsInt16(), -128, 127)).AsByte();
+        Vector128.NarrowWithSaturation(lower.AsInt16(), upper.AsInt16()).AsByte();
 
+    // Signed lanes to unsigned bytes (packuswb): negative lanes become 0 first, as the unsigned saturation alone would
+    // read them as large values.
     [CExport("__llvmnet_simd128_narrow_u16"), MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static Vector128<byte> NarrowUInt16(Vector128<byte> lower, Vector128<byte> upper) =>
-        Vector128.Narrow(ClampInt16(lower.AsInt16(), 0, 255).AsUInt16(), ClampInt16(upper.AsInt16(), 0, 255).AsUInt16());
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector128<short> ClampInt16(Vector128<short> value, short minimum, short maximum) =>
-        Vector128.Min(Vector128.Max(value, Vector128.Create(minimum)), Vector128.Create(maximum));
+        Vector128.NarrowWithSaturation(Vector128.Max(lower.AsInt16(), Vector128<short>.Zero).AsUInt16(),
+            Vector128.Max(upper.AsInt16(), Vector128<short>.Zero).AsUInt16());
 
     [CExport("__llvmnet_simd128_q15mulr"), MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static Vector128<byte> Q15Multiply(Vector128<byte> left, Vector128<byte> right)
