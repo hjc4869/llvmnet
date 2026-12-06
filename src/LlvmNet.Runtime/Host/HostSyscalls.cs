@@ -107,7 +107,7 @@ public static unsafe partial class HostSyscalls
                 Linux.Syscall.Wait4 => Wait((int)a, (int*)b, (int)c, (long*)d),
                 Linux.Syscall.Kill => (int)a == Environment.ProcessId || (int)a == 0 || (int)a == -1 ? Raise((int)b) : -ESRCH,
                 Linux.Syscall.Tkill => SendSignal((int)a, (int)b),
-                Linux.Syscall.Tgkill => SendSignal((int)b, (int)c),
+                Linux.Syscall.Tgkill => SendSignal((int)b, (int)c, (int)a <= 0 ? -1 : (int)a),
                 Linux.Syscall.Uname => Name((byte*)a),
                 Linux.Syscall.Fcntl => FileControl((int)a, (int)b, c),
                 Linux.Syscall.Flock => Lookup((int)a) is null ? -EBADF : 0,   // advisory locks always succeed in one process

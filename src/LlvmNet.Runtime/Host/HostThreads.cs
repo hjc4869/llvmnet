@@ -41,13 +41,16 @@ public static unsafe partial class HostSyscalls
 
     /// <summary>
     /// tkill and tgkill. SIGCANCEL for another thread interrupts its blocking call, which returns -EINTR so its
-    /// cancellation point acts (ports/musl/src/thread/llvmnet/pthread_cancel.c); other signals are raised on the calling thread.
+    /// cancellation point acts (ports/musl/src/thread/llvmnet/pthread_cancel.c); other signals are raised on the calling
+    /// thread. A thread id that names no running thread fails with ESRCH, as does tgkill for another process.
     /// </summary>
-    private static long SendSignal(int thread, int signal)
+    private static long SendSignal(int thread, int signal, int process = 0)
     {
-        if (thread <= 0) return -EINVAL;
-        if (thread == CurrentThreadId || signal != SIGCANCEL) return signal == SIGCANCEL ? 0 : Raise(signal);
-        if (!threads.TryGetValue(thread, out Thread? target)) return -ESRCH;
+        if (thread <= 0 || process < 0 || signal is < 0 or > NSIG) return -EINVAL;
+        if (process != 0 && process != Environment.ProcessId) return -ESRCH;
+        Thread? target = null;
+        if (thread != CurrentThreadId && !threads.TryGetValue(thread, out target)) return -ESRCH;
+        if (target is null || signal != SIGCANCEL) return signal == SIGCANCEL ? 0 : Raise(signal);
         target.Interrupt();
         return 0;
     }
@@ -510,40 +513,54 @@ public static unsafe partial class HostSyscalls
     /// <summary>
     /// musl's __clone for pthread_create: runs <paramref name="function"/>(<paramref name="argument"/>) on a new
     /// managed thread with CLONE_SETTLS, CLONE_PARENT_SETTID and CLONE_CHILD_CLEARTID semantics, with a stack sized
-    /// by <see cref="StackSizeFor"/>. SYS_exit on that thread unwinds to here, then the child-tid word (or the one a
-    /// later set_tid_address named) is cleared and its futex woken, as the kernel does.
+    /// by <see cref="StackSizeFor"/> and the calling thread's signal mask. SYS_exit on that thread unwinds to here, then
+    /// the child-tid word (or the one a later set_tid_address named) is cleared and its futex woken, as the kernel does.
+    /// When no thread can be started, it fails with -EAGAIN, which pthread_create returns.
     /// </summary>
     [CExport("__llvmnet_clone")]
     public static int Clone(nint function, nint argument, int flags, nint parentTid, nint tls, nint childTid, nint stack)
     {
         int tid = Interlocked.Increment(ref nextThreadId) + 100;
         if ((flags & CLONE_PARENT_SETTID) != 0) Volatile.Write(ref *(int*)parentTid, tid);
+        ulong mask = blockedSignals;
         Interlocked.Increment(ref clonedThreads);
-        var thread = new Thread(() =>
+        try
         {
-            threadId = tid;
-            clonedThread = true;
-            if ((flags & CLONE_SETTLS) != 0) threadPointer = tls;
-            if ((flags & CLONE_CHILD_CLEARTID) != 0) clearChildTid = childTid;
-            try { ((delegate* managed<nint, int>)function)(argument); }
-            catch (ThreadExit) { }
-            catch (CxxException exception) { Cxx.CallTerminate(exception.Handle); }
-            finally
+            var thread = new Thread(() =>
             {
-                ClearChildTid();
-                threads.TryRemove(tid, out _);
-                // The thread's own native memory: thread-local globals, the stack arena, and the futex waiter's event.
-                ThreadStorage.Release();
-                StackMemory.ReleaseThread();
-                futexWaiter?.Woken.Dispose();
-                futexWaiter = null;
-                Interlocked.Decrement(ref clonedThreads);
-            }
-        }, StackSizeFor(stack))
-        { IsBackground = true, Name = $"musl thread {tid}" };
-        // Registered before it runs, so pthread_cancel right after pthread_create finds it.
-        threads[tid] = thread;
-        thread.Start();
+                threadId = tid;
+                clonedThread = true;
+                blockedSignals = mask;
+                if ((flags & CLONE_SETTLS) != 0) threadPointer = tls;
+                if ((flags & CLONE_CHILD_CLEARTID) != 0) clearChildTid = childTid;
+                try { ((delegate* managed<nint, int>)function)(argument); }
+                catch (ThreadExit) { }
+                catch (CxxException exception) { Cxx.CallTerminate(exception.Handle); }
+                finally
+                {
+                    // Gone from the thread table before pthread_join can return, so a tkill for it then fails with ESRCH.
+                    threads.TryRemove(tid, out _);
+                    ClearChildTid();
+                    // The thread's own native memory: thread-local globals, the stack arena, and the futex waiter's event.
+                    ThreadStorage.Release();
+                    StackMemory.ReleaseThread();
+                    futexWaiter?.Woken.Dispose();
+                    futexWaiter = null;
+                    Interlocked.Decrement(ref clonedThreads);
+                }
+            }, StackSizeFor(stack))
+            { IsBackground = true, Name = $"musl thread {tid}" };
+            // Registered before it runs, so pthread_cancel right after pthread_create finds it.
+            threads[tid] = thread;
+            thread.Start();
+        }
+        catch (Exception error) when (error is OutOfMemoryException or ThreadStartException)
+        {
+            // The system or a task limit refused the thread.
+            threads.TryRemove(tid, out _);
+            Interlocked.Decrement(ref clonedThreads);
+            return -EAGAIN;
+        }
         return tid;
     }
 

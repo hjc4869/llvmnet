@@ -2,7 +2,7 @@
 # tags: core libc
 # The portable host layer's threads, signals, processes and memory against native (LC-34): tests/c/host-threads.c runs
 # one check per process, with a time limit because several of them hung before their fix, and each check's output and
-# exit status must match the native build's.
+# exit status must match the native build's. thread-limit runs under a task limit in a systemd scope of its own.
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 rm -rf "$test_output"
 mkdir -p "$test_output/native" "$test_output/portable"
@@ -10,7 +10,7 @@ source_file="$root/tests/c/host-threads.c"
 clang-22 -O1 -w -pthread "$source_file" -o "$test_output/native/host-threads"
 "$llvmnet" --runtime=portable -O1 -w -pthread "$source_file" -o "$test_output/portable/host-threads.dll"
 checks=(main-exit explicit-sched pi-mutex fast-formats external-mask external-default tls-release longjmp-mask spawn-stdin-pipe spawn-wait spawn-actions cancel-disabled
-    thread-atexit-keys sleep-remaining sleep-clocks)
+    thread-atexit-keys sleep-remaining sleep-clocks tkill-targets sigaction-mask thread-limit)
 # Sends SIGTERM once the program reports that it is ready.
 signal_when_ready() {
     local output="$1"
@@ -28,6 +28,15 @@ run() {
     [[ "$mode" == portable ]] && command=(dotnet "$test_output/portable/host-threads.dll")
     case "$check" in
     external-*) signal_when_ready "$output" timeout 60 "${command[@]}" "$check" || status=$? ;;
+    thread-limit)
+        # Under a task limit, which takes a systemd user manager; without one both builds report the same.
+        if systemd-run --user --scope -q true 2>/dev/null; then
+            (cd "$test_output/$mode" && timeout 60 systemd-run --user --scope -q -p TasksMax=96 "${command[@]}" "$check" >"$output") ||
+                status=$?
+        else
+            echo "skipped: no systemd user manager" >"$output"
+        fi
+        ;;
     *) (cd "$test_output/$mode" && timeout 60 "${command[@]}" "$check" >"$output") || status=$? ;;
     esac
     printf 'exit %d\n' "$status" >>"$output"

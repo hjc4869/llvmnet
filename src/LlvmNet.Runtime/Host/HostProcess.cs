@@ -70,6 +70,8 @@ public static unsafe partial class HostSyscalls
             if (old != null) *old = signalActions[signal];
             if (action == null) return 0;
             signalActions[signal] = *action;
+            // SIGKILL and SIGSTOP cannot be blocked, so the kernel drops them from the mask a handler runs with.
+            signalActions[signal].Mask &= ~(Bit(SIGKILL) | Bit(SIGSTOP));
             UpdateRegistration(signal, action->Handler);
         }
         // An ignored signal that is pending is discarded.

@@ -483,6 +483,107 @@ static int sleep_clocks(void)
     return 0;
 }
 
+/* The name of an error number, which glibc and musl word differently in strerror. */
+static const char *errno_name(int error)
+{
+    switch (error) {
+    case 0: return "0";
+    case EINVAL: return "EINVAL";
+    case ESRCH: return "ESRCH";
+    case EAGAIN: return "EAGAIN";
+    case EPERM: return "EPERM";
+    default: return strerror(error);
+    }
+}
+
+static void show_syscall(const char *what, long result)
+{
+    printf("%s: %s\n", what, result < 0 ? errno_name(errno) : result == 0 ? "0" : "positive");
+}
+
+/* review 1.94: tkill and tgkill fail with ESRCH for a thread that has exited or never existed and for another process,
+ * with EINVAL for a bad id or signal, instead of raising the signal on the caller. */
+static volatile sig_atomic_t usr1_count;
+static void count_usr1(int signal) { usr1_count++; }
+static volatile pid_t exited_tid;
+static void *report_tid(void *unused)
+{
+    exited_tid = gettid();
+    return 0;
+}
+
+static int tkill_targets(void)
+{
+    signal(SIGUSR1, count_usr1);
+    pthread_t thread;
+    pthread_create(&thread, 0, report_tid, 0);
+    pthread_join(thread, 0);
+    pause_ms(50);
+    show_syscall("tkill(an exited thread, SIGUSR1)", syscall(SYS_tkill, exited_tid, SIGUSR1));
+    show_syscall("tkill(no such thread, SIGUSR1)", syscall(SYS_tkill, 0x3fffffff, SIGUSR1));
+    show_syscall("tkill(-1, SIGUSR1)", syscall(SYS_tkill, -1, SIGUSR1));
+    show_syscall("tkill(self, 65)", syscall(SYS_tkill, gettid(), 65));
+    show_syscall("tkill(self, 0)", syscall(SYS_tkill, gettid(), 0));
+    show_syscall("tgkill(another process, self, SIGUSR1)", syscall(SYS_tgkill, 0x3fffffff, gettid(), SIGUSR1));
+    show_syscall("tgkill(0, self, SIGUSR1)", syscall(SYS_tgkill, 0, gettid(), SIGUSR1));
+    show_syscall("tgkill(this process, no such thread, SIGUSR1)", syscall(SYS_tgkill, getpid(), 0x3fffffff, SIGUSR1));
+    show_syscall("tgkill(this process, self, SIGUSR1)", syscall(SYS_tgkill, getpid(), gettid(), SIGUSR1));
+    printf("SIGUSR1 handler ran %d times\n", (int)usr1_count);
+    return 0;
+}
+
+/* review 1.94: SIGKILL and SIGSTOP in a handler's sa_mask are dropped when it is installed, as the kernel does. */
+static volatile int handler_blocked_kill = -1, handler_blocked_usr2 = -1;
+static void mask_handler(int signal)
+{
+    sigset_t now;
+    pthread_sigmask(SIG_BLOCK, 0, &now);
+    handler_blocked_kill = sigismember(&now, SIGKILL) || sigismember(&now, SIGSTOP);
+    handler_blocked_usr2 = sigismember(&now, SIGUSR2);
+}
+
+static int sigaction_mask(void)
+{
+    struct sigaction action = { .sa_handler = mask_handler }, old;
+    sigemptyset(&action.sa_mask);
+    sigaddset(&action.sa_mask, SIGKILL);
+    sigaddset(&action.sa_mask, SIGSTOP);
+    sigaddset(&action.sa_mask, SIGUSR2);
+    sigaction(SIGUSR1, &action, 0);
+    sigaction(SIGUSR1, 0, &old);
+    printf("installed mask: SIGKILL %d, SIGSTOP %d, SIGUSR2 %d\n", sigismember(&old.sa_mask, SIGKILL),
+        sigismember(&old.sa_mask, SIGSTOP), sigismember(&old.sa_mask, SIGUSR2));
+    raise(SIGUSR1);
+    printf("in the handler: SIGKILL or SIGSTOP blocked %d, SIGUSR2 blocked %d\n", handler_blocked_kill, handler_blocked_usr2);
+    return 0;
+}
+
+/* review 1.94: pthread_create fails with EAGAIN when no thread can be started (tests/host-threads.sh runs this check
+ * under a task limit), and works again once threads have ended. */
+static pthread_mutex_t hold = PTHREAD_MUTEX_INITIALIZER;
+static void *held(void *unused)
+{
+    pthread_mutex_lock(&hold);
+    pthread_mutex_unlock(&hold);
+    return 0;
+}
+
+static int thread_limit(void)
+{
+    static pthread_t threads[512];
+    int count = 0, error = 0;
+    pthread_mutex_lock(&hold);
+    while (count < 512 && !(error = pthread_create(&threads[count], 0, held, 0))) count++;
+    pthread_mutex_unlock(&hold);
+    for (int i = 0; i < count; i++) pthread_join(threads[i], 0);
+    printf("pthread_create at the limit: %s, after some threads started: %s\n", errno_name(error), count > 0 ? "yes" : "no");
+    pthread_t again;
+    error = pthread_create(&again, 0, held, 0);
+    if (!error) pthread_join(again, 0);
+    printf("pthread_create once they ended: %s\n", errno_name(error));
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) return 2;
@@ -502,6 +603,9 @@ int main(int argc, char **argv)
     if (!strcmp(name, "thread-atexit-keys")) return thread_atexit_keys();
     if (!strcmp(name, "sleep-remaining")) return sleep_remaining();
     if (!strcmp(name, "sleep-clocks")) return sleep_clocks();
+    if (!strcmp(name, "tkill-targets")) return tkill_targets();
+    if (!strcmp(name, "sigaction-mask")) return sigaction_mask();
+    if (!strcmp(name, "thread-limit")) return thread_limit();
     fprintf(stderr, "unknown check %s\n", name);
     return 2;
 }
