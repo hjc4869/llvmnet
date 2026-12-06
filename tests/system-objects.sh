@@ -4,7 +4,7 @@
 # an object llvmnet -c assembled, and as a member of an archive beside the program's bitcode, and a nasm kernel given as
 # .asm, are linked into the image's native library (and NativeAOT's static link) and called from translated code; the
 # kernels and the program share data both ways. Each must print what the native program prints. A native object that
-# calls a function of the program, or references a symbol nothing defines, is a compile error naming it, as are assembly
+# calls a function of the program, or references a symbol nothing defines other than weakly, is a compile error naming it, as are assembly
 # and native objects in portable mode without a kernel package.
 # The images have distinct names: one process (tests/jit-validation.sh) resolves a second lib<name>.llvmnet-host.so to the
 # first one it loaded.
@@ -73,3 +73,29 @@ printf '__attribute__((ms_abi)) int msabi_add(int, int);\nint main(void) { retur
 "$llvmnet" --runtime=system msabi.c msabi.S -o msabi/msabi.dll
 dotnet msabi/msabi.dll
 printf 'PASS: a native object function with the Microsoft x64 calling convention\n'
+# A weak reference that nothing defines (crti's __gmon_start__) is null, and one the program defines reaches its data
+# (review 1.37).
+cat >weak.S <<'EOF'
+    .text
+    .globl weak_probe
+weak_probe:
+    xor %eax, %eax
+    mov __gmon_start__@GOTPCREL(%rip), %rcx
+    test %rcx, %rcx
+    jz 1f
+    or $1, %eax
+1:  mov optional_table@GOTPCREL(%rip), %rcx
+    test %rcx, %rcx
+    jz 2f
+    add 4(%rcx), %eax
+2:  ret
+    .weak __gmon_start__
+    .weak optional_table
+    .section .note.GNU-stack,"",@progbits
+EOF
+printf 'int optional_table[2] = {5, 6};\nint weak_probe(void);\nint main(void) { return weak_probe() == 6 ? 0 : 1; }\n' >weak.c
+"$llvmnet" --runtime=system weak.c weak.S -o weak/weak.dll
+dotnet weak/weak.dll
+"$llvmnet" --runtime=system weak.c weak.S --nativeaot -o weak-aot/weak >weak-aot.log 2>&1
+./weak-aot/weak
+printf 'PASS: weak references of a native object under the JIT and NativeAOT\n'

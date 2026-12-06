@@ -58,7 +58,8 @@ internal sealed class HostInterop : IDisposable
     /// What the native objects define and reference (SV-15). Their functions are called through thunks in the image's
     /// native library, which links them. Variables they read that the program defines, and variables they define that the
     /// program uses, live in that library, as for a kernel package (Driver.KernelDataSource), so that both use one copy.
-    /// A reference to a function of the program is an error: native code calls back only through function pointers.
+    /// A reference to a function of the program is an error: native code calls back only through function pointers. A
+    /// weak reference that nothing defines stays null, as the system linker leaves it (review 1.37).
     /// </summary>
     private void ClassifyObjects()
     {
@@ -76,7 +77,8 @@ internal sealed class HostInterop : IDisposable
             if (global != 0 && Llvm.LLVMGetInitializer(global) != 0) sharedData.Add(name);
             else if (function != 0 && Llvm.LLVMIsDeclaration(function) == 0)
                 throw new NotSupportedException($"native object {options.NativeObjects.First(native => native.Undefined.Contains(name)).Source} calls {name}, a function of the program; native code calls translated code only through function pointers it is given.");
-            else if (!libraries.Any(library => NativeLibrary.TryGetExport(library.Handle, name, out _)) && name is not ("_GLOBAL_OFFSET_TABLE_" or "__dso_handle"))
+            else if (!libraries.Any(library => NativeLibrary.TryGetExport(library.Handle, name, out _)) && name is not ("_GLOBAL_OFFSET_TABLE_" or "__dso_handle") &&
+                !options.NativeObjects.Where(native => native.Undefined.Contains(name)).All(native => native.Undefined is Llvm.UndefinedSymbols symbols && symbols.Weak.Contains(name)))
                 missing.Add(name);
         }
         if (missing.Count != 0)

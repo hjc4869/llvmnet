@@ -178,7 +178,8 @@ internal static unsafe class Llvm
         string lines = Marshal.PtrToStringUTF8(listing) ?? "";
         LLVMDisposeMessage(listing);
         List<NativeObject> objects = [];
-        HashSet<string>? functions = null, data = null, undefined = null;
+        HashSet<string>? functions = null, data = null;
+        UndefinedSymbols? undefined = null;
         foreach (string line in lines.Split('\n', StringSplitOptions.RemoveEmptyEntries))
         {
             string name = line[2..];
@@ -187,10 +188,20 @@ internal static unsafe class Llvm
                 case 'F': objects.Add(new NativeObject(name, functions = [], data = [], undefined = [])); break;
                 case 'T': functions!.Add(name); break;
                 case 'D': data!.Add(name); break;
+                case 'W': undefined!.Add(name); undefined.Weak.Add(name); break;
                 default: undefined!.Add(name); break;
             }
         }
         return objects;
+    }
+
+    /// <summary>
+    /// A native object's undefined symbols (NativeObject.Undefined). The weak ones may stay undefined, and are then null
+    /// (review 1.37).
+    /// </summary>
+    internal sealed class UndefinedSymbols : HashSet<string>
+    {
+        internal HashSet<string> Weak { get; } = [];
     }
 
     internal static byte[] Bits(nint value)

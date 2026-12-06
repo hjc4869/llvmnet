@@ -17,7 +17,8 @@ bool isNativeObject(llvm::file_magic magic)
 }
 
 // Appends "F\t<file>" and a line per global symbol of the object: "T\t<name>" for a function (a symbol in an executable
-// section), "D\t<name>" for data and "U\t<name>" for an undefined symbol.
+// section), "D\t<name>" for data, "U\t<name>" for an undefined symbol and "W\t<name>" for a weak undefined one, which may
+// stay undefined and is then null, as crti's __gmon_start__ (review 1.37).
 std::string describe(llvm::MemoryBufferRef buffer, const std::string &file, std::string &listing)
 {
     auto object = llvm::object::ObjectFile::createObjectFile(buffer);
@@ -34,7 +35,7 @@ std::string describe(llvm::MemoryBufferRef buffer, const std::string &file, std:
         if (name->empty() || (*flags & llvm::object::SymbolRef::SF_FormatSpecific))
             continue;
         if (*flags & llvm::object::SymbolRef::SF_Undefined) {
-            listing += "U\t" + name->str() + "\n";
+            listing += std::string(*flags & llvm::object::SymbolRef::SF_Weak ? "W\t" : "U\t") + name->str() + "\n";
             continue;
         }
         if (!(*flags & llvm::object::SymbolRef::SF_Global))
