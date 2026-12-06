@@ -154,14 +154,14 @@ internal static class Toolchain
         {
             if (Path.GetFullPath(dependency) == Path.GetFullPath(assembly)) continue;
             Copy(dependency);
-            references.Add(new XElement("Reference", new XAttribute("Include", Path.GetFileNameWithoutExtension(dependency)),
-                new XElement("HintPath", "$(MSBuildThisFileDirectory)" + Path.GetFileName(dependency))));
+            references.Add(new XElement("Reference", new XAttribute("Include", MSBuildEscape(Path.GetFileNameWithoutExtension(dependency))),
+                new XElement("HintPath", "$(MSBuildThisFileDirectory)" + MSBuildEscape(Path.GetFileName(dependency)))));
         }
         foreach (string archive in Directory.EnumerateFiles(sourceDirectory, "*.llvmnet-host.a"))
         {
             Copy(archive);
-            references.Add(new XElement("NativeLibrary", new XAttribute("Include", "$(MSBuildThisFileDirectory)" + Path.GetFileName(archive))));
-            references.Add(new XElement("DirectPInvoke", new XAttribute("Include", Path.GetFileNameWithoutExtension(archive) + ".so")));
+            references.Add(new XElement("NativeLibrary", new XAttribute("Include", "$(MSBuildThisFileDirectory)" + MSBuildEscape(Path.GetFileName(archive)))));
+            references.Add(new XElement("DirectPInvoke", new XAttribute("Include", MSBuildEscape(Path.GetFileNameWithoutExtension(archive) + ".so"))));
         }
         // Native kernel packages (SV-13): each identifier's static library, linked when the project is published for it,
         // and its P/Invoke stubs bound directly to it.
@@ -173,17 +173,17 @@ internal static class Toolchain
                 Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(projectDirectory, copied))!);
                 File.Copy(archive, Path.Combine(projectDirectory, copied), true);
                 string condition = $"'$(RuntimeIdentifier)' == '{identifier}'";
-                references.Add(new XElement("NativeLibrary", new XAttribute("Include", "$(MSBuildThisFileDirectory)" + copied.Replace('\\', '/')), new XAttribute("Condition", condition)));
+                references.Add(new XElement("NativeLibrary", new XAttribute("Include", "$(MSBuildThisFileDirectory)" + MSBuildEscape(copied.Replace('\\', '/'))), new XAttribute("Condition", condition)));
                 references.Add(new XElement("DirectPInvoke", new XAttribute("Include", package.Library), new XAttribute("Condition", condition)));
             }
         foreach (string library in systemLibraries)
             references.Add(Path.IsPathRooted(library)
-                ? new XElement("NativeLibrary", new XAttribute("Include", library))
-                : new XElement("LinkerArg", new XAttribute("Include", "-l:" + library)));
+                ? new XElement("NativeLibrary", new XAttribute("Include", MSBuildEscape(library)))
+                : new XElement("LinkerArg", new XAttribute("Include", MSBuildEscape("-l:" + library))));
         var project = new XDocument(new XElement("Project", new XAttribute("Sdk", "Microsoft.NET.Sdk"),
             new XElement("PropertyGroup",
                 new XElement("TargetFramework", "net10.0"), new XElement("OutputType", "Exe"),
-                new XElement("AssemblyName", assemblyName), new XElement("PublishAot", "true"),
+                new XElement("AssemblyName", MSBuildEscape(assemblyName)), new XElement("PublishAot", "true"),
                 new XElement("AllowUnsafeBlocks", "true"), new XElement("StripSymbols", debug ? "false" : "true"),
                 new XElement("DebugType", debug ? "portable" : "none"),
                 new XElement("IlcGenerateMapFile", debug ? "true" : "false"),
@@ -201,7 +201,7 @@ internal static class Toolchain
                 new XElement("ObjCopyName", new XAttribute("Condition", "'$(RuntimeIdentifier)' == 'linux-arm64' and '$(NETCoreSdkRuntimeIdentifier)' == 'linux-x64'"), "aarch64-linux-gnu-objcopy")),
             new XElement("ItemGroup", new XElement("Compile", new XAttribute("Include", "NativeHost.cs"))), references,
             new XElement("Target", new XAttribute("Name", "UseEmittedCil"), new XAttribute("AfterTargets", "CoreCompile"),
-                new XElement("Copy", new XAttribute("SourceFiles", "$(MSBuildThisFileDirectory)" + image), new XAttribute("DestinationFiles", "@(IntermediateAssembly)")))));
+                new XElement("Copy", new XAttribute("SourceFiles", "$(MSBuildThisFileDirectory)" + MSBuildEscape(image)), new XAttribute("DestinationFiles", "@(IntermediateAssembly)")))));
         project.Save(projectPath);
         File.WriteAllText(Path.Combine(projectDirectory, "NativeHost.cs"), "internal static class NativeHost\n{\n    private static int Main(string[] args) => 0;\n}\n");
         // The project must build the same wherever it is placed: stop MSBuild from importing a Directory.Build.props or
@@ -219,6 +219,20 @@ internal static class Toolchain
             string destination = Path.Combine(projectDirectory, Path.GetFileName(file));
             if (Path.GetFullPath(file) != Path.GetFullPath(destination)) File.Copy(file, destination, true);
         }
+    }
+
+    /// <summary>
+    /// A name as MSBuild reads it literally (review 2.2, TC-26): the project's values are XML-escaped by XElement, but MSBuild
+    /// also expands $(...), @(...) and %(...), splits items at ';' and globs '*' and '?', so a file or library name that
+    /// holds them is written with MSBuild's %XX escapes, which it undoes where it uses the value.
+    /// </summary>
+    internal static string MSBuildEscape(string value)
+    {
+        var escaped = new StringBuilder(value.Length);
+        foreach (char character in value)
+            if (character is '%' or '$' or '@' or '\'' or ';' or '?' or '*' or '(' or ')') escaped.Append('%').Append(((int)character).ToString("X2"));
+            else escaped.Append(character);
+        return escaped.ToString();
     }
 
     /// <summary>LLVMNET_NUGET_FEED: a folder feed or URL that the NativeAOT project restores from instead of the configured sources.</summary>

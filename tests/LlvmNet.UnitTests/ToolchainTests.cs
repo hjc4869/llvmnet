@@ -89,6 +89,33 @@ public sealed class ToolchainTests
         finally { Directory.Delete(directory, true); }
     }
 
+    /// <summary>
+    /// File and library names in the NativeAOT project are MSBuild-escaped, so that MSBuild reads them as written: a
+    /// reference named l;ib$(Configuration) is one item, not two with a property expanded (review 2.2, TC-26).
+    /// </summary>
+    [Fact]
+    public void NativeAotProjectNamesAreReadLiterally()
+    {
+        string directory = Directory.CreateTempSubdirectory("llvmnet-unit-").FullName;
+        try
+        {
+            string input = Directory.CreateDirectory(Path.Combine(directory, "input")).FullName;
+            string assembly = Path.Combine(input, "program.dll");
+            File.Copy(typeof(Toolchain).Assembly.Location, assembly);
+            File.Copy(typeof(Toolchain).Assembly.Location, Path.Combine(input, "l;ib$(Configuration)%@'*.dll"));
+            string project = Path.Combine(directory, "project");
+            Toolchain.AotProject(assembly, project, "Speed", "", false, ["/opt/a;b(1).so", "libc$(x).so.6"]);
+            XDocument document = XDocument.Load(Path.Combine(project, "NativeHost.csproj"));
+            XElement reference = document.Descendants("Reference").Single();
+            Assert.Equal("l%3Bib%24%28Configuration%29%25%40%27%2A", reference.Attribute("Include")?.Value);
+            Assert.Equal("$(MSBuildThisFileDirectory)l%3Bib%24%28Configuration%29%25%40%27%2A.dll", reference.Element("HintPath")?.Value);
+            Assert.True(File.Exists(Path.Combine(project, "l;ib$(Configuration)%@'*.dll")));
+            Assert.Equal("/opt/a%3Bb%281%29.so", document.Descendants("NativeLibrary").Single().Attribute("Include")?.Value);
+            Assert.Equal("-l:libc%24%28x%29.so.6", document.Descendants("LinkerArg").Single().Attribute("Include")?.Value);
+        }
+        finally { Directory.Delete(directory, true); }
+    }
+
     /// <summary>`--aot-instruction-set x86-64-v3` (PF-08) becomes ILC's x86-64-v3 level for x64 targets only.</summary>
     [Fact]
     public void X86V3AppliesToX64Targets()
