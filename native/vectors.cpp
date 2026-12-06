@@ -445,6 +445,73 @@ bool Leaves(llvm::CallInst *reduction, llvm::SmallVectorImpl<llvm::Instruction *
     return true;
 }
 
+// How a leaf's lanes reach the reduction (review 1.1): the adds of the tree it reaches through single uses, each of
+// which holds its lanes exactly once, and, when the last of them is a loop's accumulator (a phi of the tree carries it
+// into the next iteration, where the phi's one use adds to it again, and its one other use takes it out of the loop),
+// the phi and the adds of one block that the accumulator's other use reaches through single uses.
+struct Fate
+{
+    llvm::SmallPtrSet<llvm::Instruction *, 8> sums, exits;
+    llvm::PHINode *carried = nullptr;
+    llvm::BasicBlock *exitBlock = nullptr;
+};
+
+// The instruction's one user when that is an add of the tree, or a phi of the tree with one incoming value, in block
+// (any block when null); null otherwise.
+llvm::Instruction *NextSum(llvm::Instruction *value, const llvm::SmallPtrSetImpl<llvm::Instruction *> &tree, llvm::BasicBlock *block)
+{
+    if (!value->hasOneUse()) return nullptr;
+    auto *user = llvm::cast<llvm::Instruction>(*value->user_begin());
+    auto *phi = llvm::dyn_cast<llvm::PHINode>(user);
+    bool sum = user->getOpcode() == llvm::Instruction::Add || (phi != nullptr && phi->getNumIncomingValues() == 1);
+    return sum && tree.count(user) != 0 && (block == nullptr || user->getParent() == block) ? user : nullptr;
+}
+
+Fate Follow(llvm::Instruction *leaf, const llvm::SmallPtrSetImpl<llvm::Instruction *> &tree)
+{
+    Fate fate;
+    llvm::Instruction *top = nullptr;
+    for (llvm::Instruction *value = leaf; value->hasOneUse();) {
+        auto *user = llvm::cast<llvm::Instruction>(*value->user_begin());
+        if (user->getOpcode() != llvm::Instruction::Add || tree.count(user) == 0) break;
+        fate.sums.insert(user);
+        value = top = user;
+    }
+    if (top == nullptr || !top->hasNUses(2)) return fate;
+    llvm::PHINode *carried = nullptr;
+    llvm::Instruction *exit = nullptr;
+    for (llvm::User *user : top->users()) {
+        auto *phi = llvm::dyn_cast<llvm::PHINode>(user);
+        if (phi != nullptr && carried == nullptr && phi->getNumIncomingValues() == 2 && phi->hasOneUse() && tree.count(phi) != 0 &&
+            fate.sums.count(llvm::cast<llvm::Instruction>(*phi->user_begin())) != 0 &&
+            (phi->getIncomingValue(0) == top) != (phi->getIncomingValue(1) == top))
+            carried = phi;
+        else
+            exit = llvm::cast<llvm::Instruction>(user);
+    }
+    bool sum = exit != nullptr && (exit->getOpcode() == llvm::Instruction::Add ||
+                                   (llvm::isa<llvm::PHINode>(exit) && llvm::cast<llvm::PHINode>(exit)->getNumIncomingValues() == 1));
+    if (carried == nullptr || !sum || tree.count(exit) == 0) return fate;
+    fate.carried = carried;
+    fate.exitBlock = exit->getParent();
+    for (llvm::Instruction *value = exit; value != nullptr; value = NextSum(value, tree, exit->getParent())) fate.exits.insert(value);
+    return fate;
+}
+
+// Whether two leaves of one block count the same number of times in the reduction, so that their lanes may be moved
+// between them: their sums meet in one add, which holds each once; or each is added once per iteration to an
+// accumulator of one loop, and the accumulators' values after it meet in one add (the vectorizer's interleaved sums).
+// A leaf used twice (l + l), or that a phi passes on only on some paths, may count another number of times.
+bool Together(const Fate &left, const Fate &right)
+{
+    auto meet = [](const llvm::SmallPtrSetImpl<llvm::Instruction *> &one, const llvm::SmallPtrSetImpl<llvm::Instruction *> &other) {
+        return llvm::any_of(one, [&](llvm::Instruction *value) { return other.count(value) != 0; });
+    };
+    if (meet(left.sums, right.sums)) return true;
+    return left.carried != nullptr && right.carried != nullptr && left.carried->getParent() == right.carried->getParent() &&
+           left.exitBlock == right.exitBlock && meet(left.exits, right.exits);
+}
+
 } // namespace
 
 // The widening reductions LLVM's x86 backend matches to psadbw and pmaddwd (SV-21, after X86PartialReduction): in the
@@ -484,15 +551,19 @@ extern "C" __attribute__((visibility("default"))) unsigned llvmnet_widening_redu
             Replace(idioms, fragmentBits, reduction);
             continue;
         }
-        // Pairs, in program order, of the leaves of one block, kind and type that each fill half a fragment.
+        // Pairs, in program order, of the leaves of one block, kind and type that each fill half a fragment and that the
+        // reduction counts the same number of times (Together).
         std::sort(idioms.begin(), idioms.end(), [&](const Idiom &left, const Idiom &right) { return position.lookup(left.leaf) < position.lookup(right.leaf); });
+        std::vector<Fate> fates;
+        for (const Idiom &idiom : idioms) fates.push_back(Follow(idiom.leaf, tree));
         std::vector<bool> done(idioms.size());
         for (size_t index = 0; index < idioms.size(); ++index) {
             if (done[index]) continue;
             llvm::SmallVector<Idiom, 2> group{idioms[index]};
             for (size_t other = index + 1; other < idioms.size() && OperandBytes(idioms[index]) * 2 == fragmentBits / 8; ++other)
                 if (!done[other] && idioms[other].leaf->getParent() == idioms[index].leaf->getParent() &&
-                    idioms[other].products == idioms[index].products && idioms[other].leaf->getType() == idioms[index].leaf->getType()) {
+                    idioms[other].products == idioms[index].products && idioms[other].leaf->getType() == idioms[index].leaf->getType() &&
+                    Together(fates[index], fates[other])) {
                     group.push_back(idioms[other]);
                     done[other] = true;
                     break;
