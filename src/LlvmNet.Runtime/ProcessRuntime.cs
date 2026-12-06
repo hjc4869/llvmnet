@@ -177,6 +177,7 @@ public static unsafe class ProcessRuntime
         foreach (nint pointer in argumentAllocations)
             NativeMemory.Free((void*)pointer);
         ThreadStorage.Release();
+        StackMemory.ReleaseThread();
         argumentAllocations.Clear();
         Arguments = 0;
         EnvironmentVector = 0;

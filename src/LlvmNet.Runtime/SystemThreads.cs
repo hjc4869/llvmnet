@@ -41,6 +41,7 @@ public static unsafe class SystemThreads
                     ((delegate* unmanaged[Cdecl]<nint, void>)destructor)(value);
                 }
             ThreadStorage.Release();
+            StackMemory.ReleaseThread();
             return result;
         }
         catch (Exception error)
