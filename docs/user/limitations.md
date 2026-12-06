@@ -82,7 +82,7 @@ Behavior that differs from a Linux kernel, in short ([dev/host-abi.md](../dev/ho
 - Signals raised inside the process are delivered synchronously on the raising thread; `SIGINT`, `SIGTERM`, `SIGHUP` and `SIGQUIT` from outside honor the main thread's mask and otherwise reach a handler on a .NET signal thread, which shares the main thread's `errno` and thread-local variables; faults such as `SIGSEGV` are not delivered, the CLR reports them.
 - Child processes are host processes that inherit only the standard descriptors; `system` and `popen` need `/bin/sh` on the host.
 - File mappings are copies written back at `msync` and `munmap`; there is no memory protection.
-- The process runs as user and group 1000 and owns every file it can see; inode numbers are hashes of the path.
+- The process runs as user and group 1000 and owns every file it can see; inode numbers are hashes of the path. `/dev/stdout` and `/dev/fd/N` name the program's descriptors, while `/proc/self/fd/N` on a Linux host names the .NET process's; `open` with `O_TMPFILE` fails with `EOPNOTSUPP`, as on Linux file systems without unnamed files.
 - Descriptor-relative calls (`openat` and the other `*at` calls) resolve against the directory's path, so they are not safe against a directory being replaced between calls.
 - Only the C and C.UTF-8 locales exist; the floating-point environment is fixed to round-to-nearest without exception flags.
 - `__linux__`, `__unix__` and the other host macros are not defined (ADR-14), nor `__x86_64__` unless `--isa=x86-64-v2` is given; a program that selects platform code by them needs a portable path or a documented per-program flag.

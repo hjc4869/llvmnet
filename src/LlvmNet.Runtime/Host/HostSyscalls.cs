@@ -68,7 +68,7 @@ public static unsafe partial class HostSyscalls
                 Linux.Syscall.Open => Open(AT_FDCWD, (nint)a, (int)b, (int)c),
                 Linux.Syscall.Close => Close((int)a),
                 Linux.Syscall.Stat => StatPath(AT_FDCWD, (nint)a, (nint)b, 0),
-                Linux.Syscall.Fstat => StatPath((int)a, 0, (nint)b, AT_EMPTY_PATH),
+                Linux.Syscall.Fstat => (int)a == AT_FDCWD ? -EBADF : StatPath((int)a, 0, (nint)b, AT_EMPTY_PATH),
                 Linux.Syscall.Lstat => StatPath(AT_FDCWD, (nint)a, (nint)b, AT_SYMLINK_NOFOLLOW),
                 Linux.Syscall.Poll => Poll((PollDescriptor*)a, (int)b, (int)c),
                 Linux.Syscall.Lseek => Seek((int)a, b, (int)c),
@@ -82,23 +82,26 @@ public static unsafe partial class HostSyscalls
                 Linux.Syscall.Ioctl => Control((int)a, b, (nint)c),
                 Linux.Syscall.Pread64 => ReadAt((int)a, (nint)b, c, d),
                 Linux.Syscall.Pwrite64 => WriteAt((int)a, (nint)b, c, d),
-                Linux.Syscall.Sendfile => CopyRange((int)b, (nint)c, (int)a, 0, d),
-                Linux.Syscall.CopyFileRange => f != 0 ? -EINVAL : CopyRange((int)a, (nint)b, (int)c, (nint)d, e),
-                Linux.Syscall.Readv => Vector((int)a, (nint)b, (int)c, read: true, offset: -1),
-                Linux.Syscall.Writev => Vector((int)a, (nint)b, (int)c, read: false, offset: -1),
-                Linux.Syscall.Preadv or Linux.Syscall.Preadv2 => Vector((int)a, (nint)b, (int)c, read: true, offset: d),
-                Linux.Syscall.Pwritev or Linux.Syscall.Pwritev2 => Vector((int)a, (nint)b, (int)c, read: false, offset: d),
-                Linux.Syscall.Access => Access(AT_FDCWD, (nint)a, (int)b),
+                Linux.Syscall.Sendfile => CopyRange((int)b, (nint)c, (int)a, 0, d, fileRange: false),
+                Linux.Syscall.CopyFileRange => f != 0 ? -EINVAL : CopyRange((int)a, (nint)b, (int)c, (nint)d, e, fileRange: true),
+                Linux.Syscall.Readv => Vector((int)a, (nint)b, (int)c, read: true, offset: null),
+                Linux.Syscall.Writev => Vector((int)a, (nint)b, (int)c, read: false, offset: null),
+                Linux.Syscall.Preadv => d < 0 ? -EINVAL : Vector((int)a, (nint)b, (int)c, read: true, offset: d),
+                Linux.Syscall.Pwritev => d < 0 ? -EINVAL : Vector((int)a, (nint)b, (int)c, read: false, offset: d),
+                // preadv2 and pwritev2 at offset -1 use and move the descriptor's offset.
+                Linux.Syscall.Preadv2 => d < -1 ? -EINVAL : Vector((int)a, (nint)b, (int)c, read: true, offset: d == -1 ? null : d, (int)f),
+                Linux.Syscall.Pwritev2 => d < -1 ? -EINVAL : Vector((int)a, (nint)b, (int)c, read: false, offset: d == -1 ? null : d, (int)f),
+                Linux.Syscall.Access => Access(AT_FDCWD, (nint)a, (int)b, 0),
                 Linux.Syscall.Pipe => CreatePipe((int*)a, 0),
                 Linux.Syscall.Pipe2 => CreatePipe((int*)a, (int)b),
                 Linux.Syscall.Select => Select((int)a, (ulong*)b, (ulong*)c, (ulong*)d, e == 0 ? -1 : MillisecondsFromTimeval((long*)e)),
-                Linux.Syscall.Pselect6 => Select((int)a, (ulong*)b, (ulong*)c, (ulong*)d, e == 0 ? -1 : MillisecondsFromTimespec((Timespec*)e)),
-                Linux.Syscall.Ppoll => Poll((PollDescriptor*)a, (int)b, c == 0 ? -1 : MillisecondsFromTimespec((Timespec*)c)),
+                Linux.Syscall.Pselect6 => Pselect((int)a, (ulong*)b, (ulong*)c, (ulong*)d, (Timespec*)e, (long*)f),
+                Linux.Syscall.Ppoll => Ppoll((PollDescriptor*)a, (int)b, (Timespec*)c, (ulong*)d, e),
                 Linux.Syscall.SchedYield => Yield(),
                 Linux.Syscall.Mremap => Remap((nint)a, b, c, (int)d),
                 Linux.Syscall.Msync => Synchronize((nint)a, b, (int)c),
                 Linux.Syscall.Madvise => Advise((nint)a, b, (int)c),
-                Linux.Syscall.Dup => Duplicate((int)a, -1, 0),
+                Linux.Syscall.Dup => Duplicate((int)a, null, 0),
                 Linux.Syscall.Dup2 => (int)a == (int)b ? (Lookup((int)a) is null ? -EBADF : b) : Duplicate((int)a, (int)b, 0),
                 Linux.Syscall.Dup3 => (int)a == (int)b ? -EINVAL : Duplicate((int)a, (int)b, (int)c),
                 Linux.Syscall.Nanosleep => Sleep((Timespec*)a, (Timespec*)b),
@@ -110,13 +113,14 @@ public static unsafe partial class HostSyscalls
                 Linux.Syscall.Tgkill => SendSignal((int)b, (int)c, (int)a <= 0 ? -1 : (int)a),
                 Linux.Syscall.Uname => Name((byte*)a),
                 Linux.Syscall.Fcntl => FileControl((int)a, (int)b, c),
-                Linux.Syscall.Flock => Lookup((int)a) is null ? -EBADF : 0,   // advisory locks always succeed in one process
+                Linux.Syscall.Flock => Lookup((int)a) is { PathOnly: false } ? 0 : -EBADF,   // advisory locks always succeed in one process
                 Linux.Syscall.Fsync or Linux.Syscall.Fdatasync => Flush((int)a),
-                Linux.Syscall.Sync or Linux.Syscall.Syncfs => 0,
+                Linux.Syscall.Sync => 0,
+                Linux.Syscall.Syncfs => Lookup((int)a) is { PathOnly: false } ? 0 : -EBADF,
                 Linux.Syscall.Truncate => TruncatePath((nint)a, b),
                 Linux.Syscall.Ftruncate => Truncate((int)a, b),
                 Linux.Syscall.Fallocate => Allocate((int)a, (int)b, c, d),
-                Linux.Syscall.Fadvise64 => Lookup((int)a) is null ? -EBADF : 0,
+                Linux.Syscall.Fadvise64 => Lookup((int)a) is { PathOnly: false } ? 0 : -EBADF,
                 Linux.Syscall.Getcwd => CurrentDirectory((byte*)a, b),
                 Linux.Syscall.Chdir => ChangeDirectory((nint)a),
                 Linux.Syscall.Fchdir => ChangeDirectory((int)a),
@@ -135,9 +139,10 @@ public static unsafe partial class HostSyscalls
                 Linux.Syscall.Chmod => ChangeMode(AT_FDCWD, (nint)a, (int)b),
                 Linux.Syscall.Fchmod => ChangeMode((int)a, 0, (int)b),
                 Linux.Syscall.Fchmodat => ChangeMode((int)a, (nint)b, (int)c),
-                Linux.Syscall.Chown or Linux.Syscall.Lchown => ChangeOwner(AT_FDCWD, (nint)a, (int)b, (int)c),
-                Linux.Syscall.Fchown => ChangeOwner((int)a, 0, (int)b, (int)c),
-                Linux.Syscall.Fchownat => ChangeOwner((int)a, (nint)b, (int)c, (int)d),
+                Linux.Syscall.Chown => ChangeOwner(AT_FDCWD, (nint)a, (int)b, (int)c, 0),
+                Linux.Syscall.Lchown => ChangeOwner(AT_FDCWD, (nint)a, (int)b, (int)c, AT_SYMLINK_NOFOLLOW),
+                Linux.Syscall.Fchown => ChangeOwner((int)a, 0, (int)b, (int)c, 0),
+                Linux.Syscall.Fchownat => ChangeOwner((int)a, (nint)b, (int)c, (int)d, (int)e),
                 Linux.Syscall.Umask => SetFileCreationMask((int)a),
                 Linux.Syscall.Gettimeofday => TimeOfDay((long*)a),
                 Linux.Syscall.Getrusage => ResourceUsage((int)a, (long*)b),
@@ -179,7 +184,8 @@ public static unsafe partial class HostSyscalls
                 Linux.Syscall.Utimensat => SetTimes((int)a, (nint)b, (long*)c, microseconds: false, (int)d),
                 Linux.Syscall.Openat => Open((int)a, (nint)b, (int)c, (int)d),
                 Linux.Syscall.Newfstatat => StatPath((int)a, (nint)b, (nint)c, (int)d),
-                Linux.Syscall.Faccessat or Linux.Syscall.Faccessat2 => Access((int)a, (nint)b, (int)c),
+                Linux.Syscall.Faccessat => Access((int)a, (nint)b, (int)c, 0),
+                Linux.Syscall.Faccessat2 => Access((int)a, (nint)b, (int)c, (int)d),
                 Linux.Syscall.Getrandom => Random((byte*)a, (ulong)b, (int)c),
                 Linux.Syscall.Membarrier => 0,
                 _ => -ENOSYS
@@ -258,20 +264,58 @@ public static unsafe partial class HostSyscalls
 
     private static string Text(nint pointer) => pointer == 0 ? throw new ArgumentException("null path") : Marshal.PtrToStringUTF8(pointer)!;
 
-    /// <summary>The absolute host path for a path argument relative to a directory descriptor, as the *at calls take it.</summary>
+    /// <summary>How a path argument ends, which decides what its last component may be (path_resolution(7)).</summary>
+    private enum PathEnd { Name, Slash, Dot, DotDot }
+
+    /// <summary>The most symbolic links one path resolution follows before it fails with ELOOP, as Linux (MAXSYMLINKS).</summary>
+    private const int MaxSymbolicLinks = 40;
+
+    /// <summary>
+    /// The absolute host path for a path argument relative to a directory descriptor, as the *at calls take it, for a
+    /// call that follows a final symbolic link or reads what is there (stat, lstat, open, access, readlink, chdir). A path
+    /// ending in "/", "." or ".." names a directory: a final link is followed even for lstat and readlink, the result is
+    /// the directory's path, and a file there fails with ENOTDIR.
+    /// </summary>
     private static string Resolve(int directory, nint pathPointer)
+    {
+        string path = ResolveEntry(directory, pathPointer, out PathEnd end);
+        return end == PathEnd.Name ? path : DirectoryAt(path);
+    }
+
+    /// <summary>
+    /// The absolute host path for a path argument, for a call that acts on the last component itself (unlink, rmdir,
+    /// rename, mkdir, symlink, open with O_CREAT), and how the argument ends, which each of them checks by its own rule:
+    /// a trailing slash is dropped and nothing is followed; a final "." or ".." becomes the directory it names, which must exist.
+    /// </summary>
+    private static string ResolveEntry(int directory, nint pathPointer, out PathEnd end)
     {
         string path = Text(pathPointer);
         if (path.Length == 0) throw new FileNotFoundException(path);
         if (path.Length >= 4096) throw new PathTooLongException();
-        // Repeated slashes act as one, and a trailing slash names a directory: it is dropped, and the path must then be a
-        // directory if it exists (mkdir("dir/") creates "dir"; stat("file/") is ENOTDIR). A Windows UNC path keeps its "//".
-        int keep = OperatingSystem.IsWindows() && path.StartsWith("//", StringComparison.Ordinal) ? 2 : 0;
+        // Windows separates with "\" too, which ends a path as "/" does. Repeated slashes act as one; a UNC path keeps its "//".
+        bool windows = OperatingSystem.IsWindows();
+        if (windows) path = path.Replace('\\', '/');
+        int keep = windows && path.StartsWith("//", StringComparison.Ordinal) ? 2 : 0;
         while (path.IndexOf("//", keep, StringComparison.Ordinal) is int doubled and >= 0) path = path.Remove(doubled, 1);
-        bool directoryOnly = path.Length > 1 && path.EndsWith('/');
-        if (directoryOnly) path = path[..^1];
-        // The paths the host layer serves itself (/dev, /etc/passwd, /proc/self/exe, zoneinfo) keep their Linux names.
-        if (HostPaths.IsVirtual(path)) return path;
+        end = PathEnd.Name;
+        // "C:/" is a drive's root, not "C:" (that drive's current directory) with a slash.
+        if (path.Length > 1 && path.EndsWith('/') && !(windows && path.Length == 3 && path[1] == ':'))
+        {
+            path = path[..^1];
+            end = PathEnd.Slash;
+        }
+        string last = path[(path.LastIndexOf('/') + 1)..];
+        if (last == ".") end = PathEnd.Dot;
+        else if (last == "..") end = PathEnd.DotDot;
+        // The paths the host layer serves itself (/dev, /etc/passwd, /proc/self/exe, zoneinfo) keep their Linux names; a "."
+        // or ".." after one of its files is ENOTDIR, and after a directory ("/dev/.") resolves on the host.
+        if (HostPaths.IsVirtual(path))
+        {
+            // /dev/stdout and the like name the program's descriptor: a file or directory it opened by name is that file.
+            if (end is PathEnd.Name or PathEnd.Slash && NamedDescriptor(path) is >= 0 and int named && Lookup(named)?.Path is string opened) return opened;
+            if (end is PathEnd.Name or PathEnd.Slash) return path;
+            if (IsVirtualFile(path[..path.LastIndexOf('/')])) throw new HostException(ENOTDIR);
+        }
         path = HostPaths.ToHost(path);
         if (!Path.IsPathRooted(path))
         {
@@ -284,20 +328,48 @@ public static unsafe partial class HostSyscalls
             }
             path = Path.Combine(start, path);
         }
-        // Path.GetFullPath removes ".." textually; the kernel resolves the components before it first.
-        string resolved = HostPaths.Split(path).Components.Contains("..") ? ResolveParents(path, 0) : Path.GetFullPath(path);
-        if (directoryOnly && !Directory.Exists(resolved) && File.Exists(resolved)) throw new HostException(ENOTDIR);
-        return resolved;
+        // Path.GetFullPath removes "." and ".." textually; the kernel looks up the components before them first.
+        return end is PathEnd.Dot or PathEnd.DotDot || HostPaths.Split(path).Components.Contains("..") ? ResolveParents(path, 0) : Path.GetFullPath(path);
     }
 
     /// <summary>
-    /// Resolves an absolute path containing ".." as Linux does: each directory component is looked up in order, a
-    /// symbolic link among them is followed before a later "..", and a missing or non-directory component is an
-    /// error. The last component itself is left unresolved, so callers can still treat a final link either way.
+    /// The directory that a path ending in "/", "." or ".." names, following a final symbolic link: ENOTDIR when a file is
+    /// there, and the path the link leads to when nothing is (the caller then fails with ENOENT).
     /// </summary>
-    private static string ResolveParents(string path, int depth)
+    private static string DirectoryAt(string path)
     {
-        if (depth > 40) throw new HostException(ELOOP);
+        if (HostPaths.IsVirtual(path)) return IsVirtualFile(path) ? throw new HostException(ENOTDIR) : path;
+        string final = FinalPath(path);
+        return Directory.Exists(final) || !File.Exists(final) ? final : throw new HostException(ENOTDIR);
+    }
+
+    /// <summary>
+    /// The path a symbolic link at <paramref name="path"/> leads to, following a chain of links as the kernel does (ELOOP
+    /// after <see cref="MaxSymbolicLinks"/>), or the path itself when it is no link; the result may not exist. The host's
+    /// own link resolution is not used, because it fails with an error that has no errno for a loop on every host.
+    /// </summary>
+    private static string FinalPath(string path)
+    {
+        for (int links = 0; SymbolicLinkAt(path)?.LinkTarget is string linkTarget; links++)
+        {
+            if (links == MaxSymbolicLinks) throw new HostException(ELOOP);
+            string target = HostPaths.ToHost(linkTarget);
+            path = Path.IsPathRooted(target) ? target : Path.Combine(Path.GetDirectoryName(path)!, target);
+            // A ".." in the target is the parent of what the components before it lead to.
+            if (HostPaths.Split(path).Components.Contains("..")) path = ResolveParents(path, links + 1);
+        }
+        return path;
+    }
+
+    /// <summary>
+    /// Resolves an absolute path containing "." or ".." as Linux does: each directory component is looked up in order, a
+    /// symbolic link among them is followed (its whole chain, and its target's own components) before a later "..", and a
+    /// missing or non-directory component is an error. The last component itself is left unresolved unless
+    /// <paramref name="followLast"/>, so callers can still treat a final link either way.
+    /// </summary>
+    private static string ResolveParents(string path, int depth, bool followLast = false)
+    {
+        if (depth > MaxSymbolicLinks) throw new HostException(ELOOP);
         (string root, string[] components) = HostPaths.Split(path);
         string current = root;
         for (int index = 0; index < components.Length; index++)
@@ -311,12 +383,13 @@ public static unsafe partial class HostSyscalls
                 continue;
             }
             string next = Path.Combine(current, component);
-            if (last) return next;
+            if (last && !followLast) return next;
             if (SymbolicLinkAt(next)?.LinkTarget is string linkTarget)
             {
                 string target = HostPaths.ToHost(linkTarget);
-                next = ResolveParents(Path.IsPathRooted(target) ? target : Path.Combine(current, target), depth + 1);
+                next = ResolveParents(Path.IsPathRooted(target) ? target : Path.Combine(current, target), depth + 1, followLast: true);
             }
+            if (last) return next;
             if (!Directory.Exists(next))
             {
                 long error = File.Exists(next) ? -ENOTDIR : Missing(next);

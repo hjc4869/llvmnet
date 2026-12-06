@@ -38,7 +38,8 @@ public static class HostRandom
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or NotSupportedException)
             {
-                deviceUnavailable = true;
+                // A host without the device stops trying; a passing failure (EMFILE, EINTR, EIO) falls back for this call only.
+                deviceUnavailable = error is FileNotFoundException or DirectoryNotFoundException or UnauthorizedAccessException or NotSupportedException;
                 device?.Dispose();
                 device = null;
                 return false;

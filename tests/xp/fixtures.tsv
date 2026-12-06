@@ -10,6 +10,9 @@ intrinsics	-	c/intrinsics.c	-O1	-	-
 byval	-	c/byval.c	-O0	-	-
 runtime	-	c/runtime.c	-O1	payload	LLVMNET_RUNTIME_TEST_VALUE=managed
 io	aot	c/io.c	-O1	data.bin	-
+renames	-	c/renames.c	-O1	-	-
+proc-self	-	c/proc-self.c	-O1	-	-
+stat-modes	-	c/stat-modes.c	-O1	-	-
 threads	aot	c/threads.c	-O1 -pthread	-	-
 thread-stack	-	c/thread-stack.c	-O1 -pthread	-	-
 atomics	-	c/atomics.c	-O1	-	-

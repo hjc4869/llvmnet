@@ -6,6 +6,7 @@
 #include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <fenv.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
@@ -16,13 +17,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/random.h>
 #include <sys/resource.h>
 #include <sys/select.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/statvfs.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/uio.h>
 #include <sys/utsname.h>
@@ -58,6 +62,10 @@ static const char *name(int error)
     case ENOSYS: return "ENOSYS";
     case ENOTEMPTY: return "ENOTEMPTY";
     case ELOOP: return "ELOOP";
+    case ENXIO: return "ENXIO";
+    case EOPNOTSUPP: return "EOPNOTSUPP";
+    case EBUSY: return "EBUSY";
+    case EFBIG: return "EFBIG";
     default: return "other";
     }
 }
@@ -80,8 +88,14 @@ static void write_file(const char *path, const char *text)
 static void files(void)
 {
     char buffer[64];
+    struct stat metadata;
     write_file("file", "abcdef");
     mkdir("dir", 0755);
+    /* Both runs inherit one umask from the shell. */
+    stat("file", &metadata);
+    printf("%-44s %o\n", "fopen mode under the inherited umask", (unsigned)(metadata.st_mode & 07777));
+    stat("dir", &metadata);
+    printf("%-44s %o\n", "mkdir 0755 under the inherited umask", (unsigned)(metadata.st_mode & 07777));
     CHECK("open missing", open("missing", O_RDONLY));
     CHECK("open directory for writing", open("dir", O_WRONLY));
     CHECK("open below a file", open("file/x", O_RDONLY));
@@ -100,6 +114,13 @@ static void files(void)
     CHECK("write to read-only descriptor", write(reader, "x", 1));
     CHECK("ftruncate read-only descriptor", ftruncate(reader, 1));
     CHECK("lseek negative", lseek(reader, -1, SEEK_SET));
+    CHECK("lseek to -2", lseek(reader, -2, SEEK_SET));
+    CHECK("lseek before the start from the end", lseek(reader, -7, SEEK_END));
+    CHECK("SEEK_DATA at -1", lseek(reader, -1, SEEK_DATA));
+    CHECK("SEEK_HOLE at -1", lseek(reader, -1, SEEK_HOLE));
+    CHECK("SEEK_DATA at the end", lseek(reader, 6, SEEK_DATA));
+    CHECK("SEEK_HOLE at 2", lseek(reader, 2, SEEK_HOLE));
+    CHECK("SEEK_DATA at 2", lseek(reader, 2, SEEK_DATA));
     CHECK("lseek end", lseek(reader, 0, SEEK_END));
     CHECK("pread at offset 2", pread(reader, buffer, 3, 2));
     FACT("pread data", memcmp(buffer, "cde", 3) == 0);
@@ -108,6 +129,8 @@ static void files(void)
     struct winsize size;
     CHECK("TIOCGWINSZ on a file", ioctl(reader, TIOCGWINSZ, &size));
     CHECK("dup2 bad source", dup2(99, 20));
+    CHECK("dup2 to a negative descriptor", dup2(reader, -1));
+    CHECK("dup3 to a negative descriptor", dup3(reader, -1, 0));
     CHECK("dup2 to 20", dup2(reader, 20));
     CHECK("read through the duplicate", read(20, buffer, 2));
     CHECK("shared offset after the read", lseek(reader, 0, SEEK_CUR));
@@ -137,7 +160,6 @@ static void files(void)
     CHECK("ftruncate negative", ftruncate(updater, -1));
     close(updater);
     CHECK("truncate path to 3", truncate("file", 3));
-    struct stat metadata;
     stat("file", &metadata);
     CHECK("size after truncate", metadata.st_size);
     /* sendfile and copy_file_range, which std::filesystem::copy_file uses. */
@@ -205,6 +227,11 @@ static void pipes(void)
     CHECK("read empty non-blocking pipe", read(ends[0], buffer, 1));
     close(ends[0]);
     close(ends[1]);
+    pipe(ends);
+    struct iovec one = {buffer, 1};
+    CHECK("preadv2 RWF_NOWAIT on an empty pipe", preadv2(ends[0], &one, 1, -1, RWF_NOWAIT));
+    close(ends[0]);
+    close(ends[1]);
 }
 
 static char pattern(long index) { return (char)('a' + index % 23); }
@@ -251,6 +278,21 @@ static void vectors(void)
     CHECK("preadv 7 bytes before the end", preadv(file, tail, 2, 150001));
     FACT("preadv data", memcmp(back, data + 150001, 7) == 0);
     CHECK("position unchanged by preadv", lseek(file, 0, SEEK_CUR));
+    CHECK("preadv at a negative offset", preadv(file, tail, 2, -5));
+    CHECK("pwritev at a negative offset", pwritev(file, tail, 2, -5));
+    CHECK("position unchanged by them", lseek(file, 0, SEEK_CUR));
+    CHECK("preadv past the largest offset", preadv(file, tail, 2, LLONG_MAX - 50));
+    CHECK("preadv2 at -1 reads at the position", preadv2(file, tail, 2, -1, 0));
+    CHECK("position moved by preadv2 at -1", lseek(file, 0, SEEK_CUR));
+    CHECK("preadv2 at -2", preadv2(file, tail, 2, -2, 0));
+    CHECK("preadv2 with an unknown flag", preadv2(file, tail, 2, 0, 0x10000));
+    CHECK("pwritev2 with an unknown flag", pwritev2(file, tail, 2, 0, 0x10000));
+    CHECK("preadv2 RWF_HIPRI", preadv2(file, tail, 2, 150001, RWF_HIPRI));
+    CHECK("pwritev2 RWF_DSYNC at the end", pwritev2(file, tail, 2, 160000, RWF_DSYNC));
+    CHECK("pwritev2 RWF_APPEND ignores the offset", pwritev2(file, tail, 2, 0, RWF_APPEND));
+    CHECK("size after RWF_APPEND", lseek(file, 0, SEEK_END));
+    ftruncate(file, 150008);
+    lseek(file, 70741, SEEK_SET);
     struct iovec patch[2] = {{(void *)"XY", 2}, {(void *)"Z", 1}};
     CHECK("pwritev 3 bytes at 1", pwritev(file, patch, 2, 1));
     CHECK("pread the patch", pread(file, back, 5, 0));
@@ -307,6 +349,109 @@ static void vectors(void)
     close(ends[0]);
     CHECK("writev without a reader", writev(ends[1], two, 2));
     close(ends[1]);
+}
+
+static int polled_pipe[2];
+
+/* Waits in poll before each read until the pipe has given 200000 bytes. */
+static void *poll_reader(void *argument)
+{
+    static char buffer[65536];
+    long total = 0, got = 1;
+    while (total < 200000 && got > 0) {
+        struct pollfd watch = {polled_pipe[0], POLLIN, 0};
+        if (poll(&watch, 1, -1) != 1) break;
+        if ((got = read(polled_pipe[0], buffer, sizeof buffer)) > 0) total += got;
+    }
+    return (void *)total;
+}
+
+static volatile int raced_descriptor, race_over;
+
+/* Reads the descriptor the main thread keeps closing and reopening. */
+static void *race_reader(void *argument)
+{
+    char buffer[4096];
+    while (!race_over) {
+        pread(raced_descriptor, buffer, sizeof buffer, 0);
+        read(raced_descriptor, buffer, sizeof buffer);
+        lseek(raced_descriptor, 0, SEEK_SET);
+    }
+    return 0;
+}
+
+struct appender { int descriptor; char letter; };
+
+/* Appends 2000 records of 100 bytes. */
+static void *append_records(void *argument)
+{
+    struct appender *appender = argument;
+    char record[100];
+    memset(record, appender->letter, sizeof record);
+    for (int index = 0; index < 2000; index++)
+        if (write(appender->descriptor, record, sizeof record) != sizeof record) return (void *)1;
+    return 0;
+}
+
+/* Several threads on one descriptor: a write that blocks wakes a reader waiting in poll (review 1.70); a close on
+ * another thread does not break a read in progress, and O_APPEND writes stay whole (review 1.72). */
+static void concurrent_descriptors(void)
+{
+    static char data[200000];
+    memset(data, 'p', sizeof data);
+    pipe(polled_pipe);
+    pthread_t thread;
+    pthread_create(&thread, 0, poll_reader, 0);
+    usleep(50000);
+    CHECK("write 200000 bytes to a polled pipe", write(polled_pipe[1], data, sizeof data));
+    void *total;
+    pthread_join(thread, &total);
+    CHECK("bytes the polling reader got", (long)total);
+    close(polled_pipe[0]);
+    close(polled_pipe[1]);
+
+    write_file("raced", "some data to read");
+    raced_descriptor = open("raced", O_RDONLY);
+    pthread_t readers[2];
+    for (int index = 0; index < 2; index++) pthread_create(&readers[index], 0, race_reader, 0);
+    int reopened = 1;
+    for (int round = 0; round < 5000 && reopened; round++) {
+        close(raced_descriptor);
+        reopened = (raced_descriptor = open("raced", O_RDONLY)) >= 0;
+    }
+    race_over = 1;
+    for (int index = 0; index < 2; index++) pthread_join(readers[index], 0);
+    FACT("close while other threads read", reopened);
+    close(raced_descriptor);
+    unlink("raced");
+
+    int shared = open("appended", O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0644);
+    int separate = open("appended", O_WRONLY | O_APPEND);
+    struct appender appenders[4] = {{shared, 'a'}, {shared, 'b'}, {shared, 'c'}, {separate, 'd'}};
+    pthread_t threads[4];
+    for (int index = 0; index < 4; index++) pthread_create(&threads[index], 0, append_records, &appenders[index]);
+    int failed = 0;
+    for (int index = 0; index < 4; index++) {
+        void *result;
+        pthread_join(threads[index], &result);
+        failed |= result != 0;
+    }
+    struct stat metadata;
+    fstat(shared, &metadata);
+    CHECK("size after 8000 concurrent O_APPEND records", failed ? -1 : (long)metadata.st_size);
+    close(shared);
+    close(separate);
+    FILE *records = fopen("appended", "r");
+    char record[100];
+    int torn = 0;
+    while (fread(record, 1, sizeof record, records) == sizeof record) {
+        int whole = 1;
+        for (int index = 1; index < (int)sizeof record; index++) whole &= record[index] == record[0];
+        torn += !whole;
+    }
+    fclose(records);
+    CHECK("torn O_APPEND records", torn);
+    unlink("appended");
 }
 
 static int names(const void *left, const void *right) { return strcmp(*(char *const *)left, *(char *const *)right); }
@@ -408,6 +553,357 @@ static void filesystem(void)
     CHECK("rmdir with a trailing slash", rmdir("slashed/"));
 }
 
+/* Path resolution as Linux does it: a trailing slash follows a final link and needs a directory, a final "." or ".."
+ * has a meaning of its own for each call, ".." after a link goes to the link target's parent, and link chains end in
+ * ELOOP after 40 links. */
+static void paths(void)
+{
+    struct stat metadata;
+    char buffer[PATH_MAX];
+    int descriptor;
+    mkdir("paths", 0755);
+    chdir("paths");
+    write_file("file", "abc");
+    mkdir("dir", 0755);
+    mkdir("dir/sub", 0755);
+    symlink("dir", "dirlink");
+    symlink("file", "filelink");
+    symlink("missing-target", "dangling");
+    symlink("loop", "loop");
+    symlink("loopb", "loopa");
+    symlink("loopa", "loopb");
+    CHECK("open a link to itself", open("loop", O_RDONLY));
+    CHECK("open a two-link loop", open("loopa", O_RDONLY));
+    CHECK("stat a link loop", stat("loop", &metadata));
+    CHECK("truncate a link loop", truncate("loop", 0));
+    CHECK("access a link loop", access("loop", F_OK));
+    CHECK("chdir a link loop", chdir("loop"));
+    CHECK("lstat a link loop", lstat("loop", &metadata));
+    CHECK("fstat AT_FDCWD", syscall(SYS_fstat, AT_FDCWD, &metadata));
+    /* ".." after a link is the parent of its target, through chains of links and links with ".." in them. */
+    symlink("dir/sub", "sublink");
+    symlink("sublink", "subchain");
+    mkdir("a", 0755);
+    symlink("../subchain", "a/up");
+    write_file("dir/x", "x");
+    CHECK("stat a/up/../x (two links, then ..)", stat("a/up/../x", &metadata));
+    CHECK("stat subchain/../x", stat("subchain/../x", &metadata));
+    CHECK("stat sublink/../../file", stat("sublink/../../file", &metadata));
+    symlink("../file", "dir/upfile");
+    symlink("dir/upfile", "chain");
+    CHECK("stat a link chain with .. in a target", stat("chain", &metadata) == 0 ? (long)metadata.st_size : -1);
+    FACT("realpath of the chain is file", realpath("chain", buffer) && strcmp(strrchr(buffer, '/'), "/file") == 0);
+    FACT("realpath sublink/.. is dir", realpath("sublink/..", buffer) && strcmp(strrchr(buffer, '/'), "/dir") == 0);
+    CHECK("stat loop/../file", stat("loop/../file", &metadata));
+    CHECK("stat file/.", stat("file/.", &metadata));
+    CHECK("stat file/..", stat("file/..", &metadata));
+    CHECK("open file/.", open("file/.", O_RDONLY));
+    CHECK("open file/. with O_CREAT", open("file/.", O_WRONLY | O_CREAT, 0644));
+    CHECK("open dir/. with O_CREAT", open("dir/.", O_WRONLY | O_CREAT, 0644));
+    descriptor = open("dir/..", O_RDONLY);
+    CHECK("open dir/..", descriptor >= 0 ? close(descriptor) : -1);
+    CHECK("open /dev/null/.", open("/dev/null/.", O_RDONLY));
+    CHECK("open /dev/null/", open("/dev/null/", O_RDONLY));
+    CHECK("stat /dev/null/", stat("/dev/null/", &metadata));
+    /* A final "." or "..": each call has its own error. */
+    CHECK("mkdir dir/.", mkdir("dir/.", 0755));
+    CHECK("mkdir dir/..", mkdir("dir/..", 0755));
+    CHECK("mkdir missing/.", mkdir("missing/.", 0755));
+    CHECK("rmdir dir/sub/.", rmdir("dir/sub/."));
+    CHECK("rmdir dir/sub/..", rmdir("dir/sub/.."));
+    CHECK("rmdir .", rmdir("."));
+    CHECK("unlink dir/.", unlink("dir/."));
+    CHECK("rename dir/. to new", rename("dir/.", "new"));
+    CHECK("rename file to dir/..", rename("file", "dir/.."));
+    CHECK("symlink at dir/.", symlink("x", "dir/."));
+    CHECK("readlink dir/.", readlink("dir/.", buffer, sizeof buffer));
+    /* A trailing slash follows a final link and names a directory. */
+    CHECK("open newfile/ with O_CREAT", open("newfile/", O_WRONLY | O_CREAT, 0644));
+    CHECK("newfile was not created", access("newfile", F_OK));
+    CHECK("open missing/", open("missing/", O_RDONLY));
+    CHECK("open filelink/", open("filelink/", O_RDONLY));
+    descriptor = open("dirlink/", O_RDONLY);
+    CHECK("open dirlink/", descriptor >= 0 ? close(descriptor) : -1);
+    CHECK("lstat dirlink/ follows the link", lstat("dirlink/", &metadata) == 0 ? (long)S_ISDIR(metadata.st_mode) : -1);
+    CHECK("lstat dangling/", lstat("dangling/", &metadata));
+    CHECK("readlink dirlink/", readlink("dirlink/", buffer, sizeof buffer));
+    CHECK("access file/", access("file/", F_OK));
+    CHECK("chmod file/", chmod("file/", 0644));
+    CHECK("truncate file/", truncate("file/", 0));
+    CHECK("truncate dirlink", truncate("dirlink", 0));
+    CHECK("truncate dangling", truncate("dangling", 0));
+    CHECK("mkdir file/", mkdir("file/", 0755));
+    CHECK("mkdir dangling/", mkdir("dangling/", 0755));
+    CHECK("symlink at newlink/", symlink("x", "newlink/"));
+    CHECK("symlink at file/", symlink("x", "file/"));
+    CHECK("unlink file/", unlink("file/"));
+    CHECK("unlink filelink/", unlink("filelink/"));
+    CHECK("unlink dirlink/", unlink("dirlink/"));
+    CHECK("unlink dir/", unlink("dir/"));
+    CHECK("unlink missing/", unlink("missing/"));
+    CHECK("unlinkat with an unknown flag", unlinkat(AT_FDCWD, "file", 1));
+    CHECK("rmdir dirlink/", rmdir("dirlink/"));
+    CHECK("rename file to new/", rename("file", "new/"));
+    CHECK("rename file/ to new", rename("file/", "new"));
+    CHECK("rename dirlink/ to new", rename("dirlink/", "new"));
+    CHECK("rename dir/sub/ to dir/sub2/", rename("dir/sub/", "dir/sub2/"));
+    CHECK("rename dir/sub2 to dir/sub/", rename("dir/sub2", "dir/sub/"));
+    /* Opening a dangling link with O_CREAT creates its target; with O_EXCL it is EEXIST. */
+    CHECK("open dangling with O_CREAT|O_EXCL", open("dangling", O_WRONLY | O_CREAT | O_EXCL, 0644));
+    descriptor = open("dangling", O_WRONLY | O_CREAT, 0644);
+    CHECK("open dangling with O_CREAT", descriptor >= 0 ? close(descriptor) : -1);
+    CHECK("its target now exists", access("missing-target", F_OK));
+    /* Removing or replacing an empty directory needs no permission on it; a full one is ENOTEMPTY whatever its mode. */
+    mkdir("locked", 0);
+    CHECK("rmdir an empty mode-0000 directory", rmdir("locked"));
+    mkdir("moving", 0755);
+    write_file("moving/kept", "x");
+    mkdir("locked", 0);
+    CHECK("rename over an empty mode-0000 directory", rename("moving", "locked"));
+    CHECK("the moved directory's file", access("locked/kept", F_OK));
+    mkdir("full", 0755);
+    write_file("full/kept", "x");
+    chmod("full", 0);
+    mkdir("moving", 0755);
+    CHECK("rename over a full mode-0000 directory", rename("moving", "full"));
+    CHECK("rmdir a full mode-0000 directory", rmdir("full"));
+    chmod("full", 0755);
+    CHECK("the source is still there", access("moving", F_OK));
+    write_file("plain", "x");
+    CHECK("rename a file over a directory link", rename("plain", "dirlink"));
+    CHECK("which replaced the link", lstat("dirlink", &metadata) == 0 ? (long)S_ISREG(metadata.st_mode) : -1);
+    chdir("..");
+}
+
+/* An O_PATH descriptor names a file without opening it: fstat, fstatfs, fchdir, dup and fcntl's descriptor flags take it,
+ * every other call fails with EBADF. With O_NOFOLLOW it names a symbolic link itself. (fchmod and fchown are left out:
+ * musl retries them through /proc/self/fd and succeeds, glibc fails with EBADF.) */
+static void path_descriptors(void)
+{
+    struct stat metadata;
+    struct statfs volume;
+    char buffer[64];
+    int count, descriptor;
+    mkdir("opath", 0755);
+    write_file("opath/file", "abc");
+    symlink("file", "opath/link");
+    symlink("dir", "opath/dirlink");
+    symlink("nowhere", "opath/dangling");
+    mkdir("opath/dir", 0755);
+    descriptor = open("opath/dangling", O_PATH | O_NOFOLLOW);
+    CHECK("O_PATH|O_NOFOLLOW on a dangling link", descriptor >= 0 ? close(descriptor) : -1);
+    CHECK("O_PATH|O_NOFOLLOW|O_DIRECTORY on a link", open("opath/dirlink", O_PATH | O_NOFOLLOW | O_DIRECTORY));
+    descriptor = open("opath/dirlink", O_PATH | O_NOFOLLOW);
+    CHECK("fstat of an O_PATH link is the link", fstat(descriptor, &metadata) == 0 ? (long)S_ISLNK(metadata.st_mode) : -1);
+    CHECK("fchdir to an O_PATH link", fchdir(descriptor));
+    close(descriptor);
+    descriptor = open("opath/dir", O_PATH);
+    CHECK("getdents64 on an O_PATH directory", syscall(SYS_getdents64, descriptor, buffer, sizeof buffer));
+    CHECK("fstatfs on an O_PATH directory", fstatfs(descriptor, &volume));
+    CHECK("fchdir to an O_PATH directory", fchdir(descriptor));
+    chdir("../..");
+    close(descriptor);
+    descriptor = open("opath/file", O_PATH);
+    CHECK("fstat on O_PATH", fstat(descriptor, &metadata) == 0 ? (long)metadata.st_size : -1);
+    CHECK("read on O_PATH", read(descriptor, buffer, 1));
+    CHECK("write on O_PATH", write(descriptor, "x", 1));
+    CHECK("lseek on O_PATH", lseek(descriptor, 0, SEEK_SET));
+    CHECK("futimens on O_PATH", futimens(descriptor, 0));
+    CHECK("fsync on O_PATH", fsync(descriptor));
+    CHECK("syncfs on O_PATH", syncfs(descriptor));
+    CHECK("ioctl FIONREAD on O_PATH", ioctl(descriptor, FIONREAD, &count));
+    CHECK("ftruncate on O_PATH", ftruncate(descriptor, 0));
+    CHECK("fallocate on O_PATH", fallocate(descriptor, 0, 0, 10));
+    CHECK("flock on O_PATH", flock(descriptor, LOCK_SH));
+    CHECK("posix_fadvise on O_PATH", -posix_fadvise(descriptor, 0, 0, POSIX_FADV_NORMAL));
+    CHECK("fcntl F_GETFL on O_PATH has O_PATH", (fcntl(descriptor, F_GETFL) & O_PATH) != 0);
+    CHECK("fcntl F_SETFD on O_PATH", fcntl(descriptor, F_SETFD, FD_CLOEXEC));
+    CHECK("fcntl F_SETFL on O_PATH", fcntl(descriptor, F_SETFL, O_NONBLOCK));
+    CHECK("fcntl F_SETLK on O_PATH", fcntl(descriptor, F_SETLK, &(struct flock){ .l_type = F_RDLCK }));
+    count = dup(descriptor);
+    CHECK("dup on O_PATH", count >= 0 ? close(count) : -1);
+    close(descriptor);
+    CHECK("syncfs on a closed descriptor", syncfs(descriptor));
+}
+
+/* A created file or directory gets the requested mode less the program's umask, whatever the host's own umask is. */
+static void creation_modes(void)
+{
+    struct stat metadata;
+    mode_t inherited = umask(0);
+    close(open("mode-0666", O_WRONLY | O_CREAT, 0666));
+    mkdir("mode-0777", 0777);
+    umask(077);
+    close(open("mode-077", O_WRONLY | O_CREAT, 0666));
+    umask(022);
+    close(open("mode-022", O_WRONLY | O_CREAT, 0666));
+    stat("mode-0666", &metadata);
+    printf("%-44s %o\n", "umask 0: open 0666", (unsigned)(metadata.st_mode & 07777));
+    stat("mode-0777", &metadata);
+    printf("%-44s %o\n", "umask 0: mkdir 0777", (unsigned)(metadata.st_mode & 07777));
+    stat("mode-077", &metadata);
+    printf("%-44s %o\n", "umask 077: open 0666", (unsigned)(metadata.st_mode & 07777));
+    stat("mode-022", &metadata);
+    printf("%-44s %o\n", "umask 022: open 0666", (unsigned)(metadata.st_mode & 07777));
+    CHECK("umask returns the previous mask", umask(inherited));
+}
+
+/* sendfile and copy_file_range, fallocate and fcntl at their limits, the files the host serves itself, and the flags of
+ * utimensat, faccessat2 and the chown family. */
+static void copies_and_devices(void)
+{
+    struct stat metadata;
+    char buffer[256];
+    mkdir("edges", 0755);
+    chdir("edges");
+    char *data = malloc(61440);
+    memset(data, 'q', 61440);
+    int source = open("source", O_RDWR | O_CREAT, 0644);
+    write(source, data, 20000);
+    lseek(source, 0, SEEK_SET);
+    int ends[2];
+    pipe2(ends, O_NONBLOCK);
+    write(ends[1], data, 61440);
+    long sent = sendfile(ends[1], source, 0, 20000);
+    CHECK("sendfile into a pipe with one page free", sent);
+    FACT("the input moved by what was sent", lseek(source, 0, SEEK_CUR) == sent);
+    close(ends[0]);
+    close(ends[1]);
+    free(data);
+    loff_t from = 0, to = 10;
+    CHECK("copy_file_range overlapping in one file", copy_file_range(source, &from, source, &to, 100, 0));
+    from = 0, to = 5000;
+    CHECK("copy_file_range apart in one file", copy_file_range(source, &from, source, &to, 100, 0));
+    int appended = open("appended", O_WRONLY | O_CREAT | O_APPEND, 0644);
+    from = 0;
+    CHECK("copy_file_range to O_APPEND", copy_file_range(source, &from, appended, 0, 10, 0));
+    off_t offset = 0;
+    CHECK("sendfile to O_APPEND", sendfile(appended, source, &offset, 10));
+    close(appended);
+    int plain = open("plain", O_WRONLY | O_CREAT, 0644);
+    from = -1;
+    CHECK("copy_file_range at -1, 0 bytes", copy_file_range(source, &from, plain, 0, 0, 0));
+    offset = -1;
+    CHECK("sendfile at -1, 0 bytes", sendfile(plain, source, &offset, 0));
+    close(plain);
+    int grown = open("grown", O_RDWR | O_CREAT, 0644);
+    CHECK("fallocate past the largest offset", fallocate(grown, 0, LLONG_MAX - 1, 10));
+    lseek(grown, 5000, SEEK_SET);
+    CHECK("fallocate 0..100", fallocate(grown, 0, 0, 100));
+    CHECK("the position stays past the end", lseek(grown, 0, SEEK_CUR));
+    close(grown);
+    struct rlimit limit;
+    getrlimit(RLIMIT_NOFILE, &limit);
+    CHECK("F_DUPFD at RLIMIT_NOFILE", fcntl(source, F_DUPFD, (long)limit.rlim_cur));
+    int lowest = syscall(SYS_fcntl, source, F_DUPFD, 1L << 40);
+    CHECK("F_DUPFD takes an int (2^40 is 0)", lowest >= 0 ? close(lowest) : -1);
+    CHECK("F_GETPIPE_SZ on a file", fcntl(source, F_GETPIPE_SZ));
+    /* O_TMPFILE is __O_TMPFILE (020000000) with O_DIRECTORY; the bit alone is EINVAL. A full O_TMPFILE open succeeds
+     * natively and fails with EOPNOTSUPP in portable mode (docs/user/limitations.md), so it is not compared here. */
+    CHECK("open with O_TMPFILE's bit but not O_DIRECTORY", open(".", 020000000 | O_RDWR, 0600));
+    /* The identity files are read-only, devices are not executable, and neither is created or opened as a directory. */
+    CHECK("open /etc/passwd for writing", open("/etc/passwd", O_WRONLY));
+    CHECK("open /etc/passwd for reading and writing", open("/etc/passwd", O_RDWR));
+    CHECK("access /etc/passwd W_OK", access("/etc/passwd", W_OK));
+    CHECK("access /dev/null W_OK", access("/dev/null", W_OK));
+    CHECK("access /dev/null X_OK", access("/dev/null", X_OK));
+    CHECK("open /dev/null with O_CREAT|O_EXCL", open("/dev/null", O_WRONLY | O_CREAT | O_EXCL, 0644));
+    CHECK("open /dev/null with O_DIRECTORY", open("/dev/null", O_RDONLY | O_DIRECTORY));
+    int null = open("/dev/null", O_WRONLY), zero = open("/dev/zero", O_RDONLY);
+    CHECK("pwrite to /dev/null", pwrite(null, "abc", 3, 100));
+    CHECK("pread from /dev/zero", pread(zero, buffer, 8, 100));
+    close(null);
+    close(zero);
+    /* /dev/stdout and /dev/fd/N name the program's descriptors, so they follow dup2. */
+    int saved = dup(1), redirected = open("redirected", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    dup2(redirected, 1);
+    int reopened = open("/dev/stdout", O_WRONLY);
+    write(reopened, "via /dev/stdout\n", 16);
+    close(reopened);
+    reopened = open("/dev/fd/1", O_WRONLY | O_APPEND);
+    write(reopened, "via /dev/fd/1\n", 14);
+    close(reopened);
+    int regular = stat("/dev/stdout", &metadata) == 0 && S_ISREG(metadata.st_mode);
+    dup2(saved, 1);
+    close(saved);
+    close(redirected);
+    FILE *written = fopen("redirected", "r");
+    size_t length = fread(buffer, 1, sizeof buffer - 1, written);
+    buffer[length] = 0;
+    fclose(written);
+    FACT("/dev/stdout and /dev/fd/1 after dup2", strcmp(buffer, "via /dev/stdout\nvia /dev/fd/1\n") == 0);
+    FACT("stat /dev/stdout after dup2 is the file", regular);
+    CHECK("open /dev/fd/ of a closed descriptor", open("/dev/fd/99", O_RDONLY));
+    /* utimensat: AT_SYMLINK_NOFOLLOW sets the link's own times, and a bad time changes neither. */
+    write_file("timed", "x");
+    symlink("timed", "timedlink");
+    struct timespec times[2] = {{1000, 0}, {2000, 0}};
+    CHECK("utimensat AT_SYMLINK_NOFOLLOW", utimensat(AT_FDCWD, "timedlink", times, AT_SYMLINK_NOFOLLOW));
+    lstat("timedlink", &metadata);
+    CHECK("the link's modification time", metadata.st_mtime);
+    stat("timed", &metadata);
+    FACT("the target's is unchanged", metadata.st_mtime != 2000);
+    CHECK("utimensat with an unknown flag", utimensat(AT_FDCWD, "timed", times, 0x4));
+    struct timespec bad[2] = {{3000, 0}, {4000, 2000000000}};
+    CHECK("utimensat with a bad modification time", utimensat(AT_FDCWD, "timed", bad, 0));
+    stat("timed", &metadata);
+    FACT("the access time is unchanged", metadata.st_atime != 3000);
+    /* faccessat2 and the chown family follow links or not as asked, take AT_EMPTY_PATH, and refuse other flags. */
+    symlink("nowhere", "dangling");
+    symlink("loop", "loop");
+    CHECK("faccessat2 AT_SYMLINK_NOFOLLOW, dangling", syscall(SYS_faccessat2, AT_FDCWD, "dangling", F_OK, AT_SYMLINK_NOFOLLOW));
+    CHECK("faccessat2 with an unknown flag", syscall(SYS_faccessat2, AT_FDCWD, "timed", F_OK, 0x4));
+    CHECK("faccessat2 AT_EMPTY_PATH", syscall(SYS_faccessat2, source, "", R_OK, AT_EMPTY_PATH));
+    CHECK("chown of a dangling link", chown("dangling", -1, -1));
+    CHECK("lchown of a dangling link", lchown("dangling", -1, -1));
+    CHECK("chown of a link loop", chown("loop", -1, -1));
+    CHECK("lchown of a link loop", lchown("loop", -1, -1));
+    CHECK("fchownat AT_SYMLINK_NOFOLLOW, dangling", fchownat(AT_FDCWD, "dangling", -1, -1, AT_SYMLINK_NOFOLLOW));
+    CHECK("fchownat with an unknown flag", fchownat(AT_FDCWD, "timed", -1, -1, 0x4));
+    CHECK("fchownat AT_EMPTY_PATH", fchownat(source, "", -1, -1, AT_EMPTY_PATH));
+    int unlinked = open("gone", O_RDWR | O_CREAT, 0644);
+    unlink("gone");
+    CHECK("fchown of an unlinked file", fchown(unlinked, -1, -1));
+    struct statfs volume;
+    CHECK("fstatfs of an unlinked file", fstatfs(unlinked, &volume));
+    close(unlinked);
+    close(source);
+    chdir("..");
+}
+
+/* Two libc ports: fdopen refuses an empty mode, and fegetenv stores the environment it reports. */
+static void libc_ports(void)
+{
+    int descriptor = open("/dev/null", O_RDONLY);
+    errno = 0;
+    FILE *stream = fdopen(descriptor, "");
+    printf("%-44s %s %s\n", "fdopen with an empty mode", stream ? "stream" : "null", name(errno));
+    if (stream) fclose(stream); else close(descriptor);
+    errno = 0;
+    stream = fopen("empty-mode", "");
+    printf("%-44s %s %s\n", "fopen with an empty mode", stream ? "stream" : "null", name(errno));
+    if (stream) fclose(stream);
+    FACT("fopen with an empty mode creates no file", access("empty-mode", F_OK) != 0);
+    char buffer[16];
+    errno = 0;
+    stream = fmemopen(buffer, sizeof buffer, "");
+    printf("%-44s %s %s\n", "fmemopen with an empty mode", stream ? "stream" : "null", name(errno));
+    if (stream) fclose(stream);
+    errno = 0;
+    stream = fopencookie(0, "", (cookie_io_functions_t){ 0 });
+    printf("%-44s %s %s\n", "fopencookie with an empty mode", stream ? "stream" : "null", name(errno));
+    if (stream) fclose(stream);
+    fenv_t first, second;
+    memset(&first, 0xa5, sizeof first);
+    memset(&second, 0x5a, sizeof second);
+    CHECK("fegetenv", fegetenv(&first));
+    fegetenv(&second);
+    printf("%-44s %#x %#x\n", "fegetenv control word and MXCSR", first.__control_word, first.__mxcsr);
+    FACT("fegetenv twice stores the same", first.__control_word == second.__control_word &&
+        first.__mxcsr == second.__mxcsr && first.__status_word == second.__status_word);
+    CHECK("fesetenv what fegetenv stored", fesetenv(&first));
+}
+
 static void memory(void)
 {
     char *anonymous = mmap(0, 1 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -500,6 +996,102 @@ static void process(void)
     CHECK("getrandom", getrandom(random, sizeof random, 0));
 }
 
+/* ppoll and pselect wait with the signal mask they are given: a pending signal it unblocks ends the call with EINTR after
+ * its handler ran, unless a descriptor is ready, and the thread's own mask is back afterwards. select checks every
+ * descriptor before it changes the sets. */
+static void masked_waits(void)
+{
+    int ends[2], other[2];
+    pipe(ends);
+    pipe(other);
+    struct sigaction action = {0};
+    action.sa_handler = handler;
+    sigaction(SIGUSR1, &action, 0);
+    sigset_t blocked, empty, current, pending;
+    sigemptyset(&blocked);
+    sigaddset(&blocked, SIGUSR1);
+    sigemptyset(&empty);
+    sigprocmask(SIG_BLOCK, &blocked, 0);
+    received = 0;
+    raise(SIGUSR1);
+    struct timespec zero = {0, 0};
+    struct pollfd entry = { .fd = ends[0], .events = POLLIN };
+    CHECK("ppoll with a mask that blocks the pending signal", ppoll(&entry, 1, &zero, &blocked));
+    CHECK("its handler has not run", received);
+    write(other[1], "x", 1);
+    struct pollfd ready = { .fd = other[0], .events = POLLIN };
+    CHECK("ppoll unblocking it with a ready descriptor", ppoll(&ready, 1, &zero, &empty));
+    sigpending(&pending);
+    FACT("the signal is still pending", sigismember(&pending, SIGUSR1));
+    CHECK("ppoll unblocking it", ppoll(&entry, 1, &zero, &empty));
+    CHECK("its handler ran", received);
+    sigprocmask(SIG_SETMASK, 0, &current);
+    FACT("SIGUSR1 is blocked again after ppoll", sigismember(&current, SIGUSR1));
+    CHECK("ppoll with a 4-byte mask", syscall(SYS_ppoll, &entry, 1, &zero, &empty, 4));
+    received = 0;
+    raise(SIGUSR1);
+    fd_set readable;
+    FD_ZERO(&readable);
+    FD_SET(ends[0], &readable);
+    CHECK("pselect unblocking a pending signal", pselect(ends[0] + 1, &readable, 0, 0, &zero, &empty));
+    CHECK("its handler ran", received);
+    sigprocmask(SIG_SETMASK, 0, &current);
+    FACT("SIGUSR1 is blocked again after pselect", sigismember(&current, SIGUSR1));
+    sigprocmask(SIG_UNBLOCK, &blocked, 0);
+    signal(SIGUSR1, SIG_DFL);
+    /* A closed descriptor after an open one: EBADF, and the open one stays in the set. */
+    int closed = other[1] + 1;
+    close(dup2(ends[0], closed));
+    fd_set readers, writers, exceptions;
+    FD_ZERO(&readers);
+    FD_ZERO(&writers);
+    FD_ZERO(&exceptions);
+    FD_SET(ends[0], &readers);
+    FD_SET(closed, &readers);
+    FD_SET(ends[1], &writers);
+    FD_SET(ends[0], &exceptions);
+    struct timeval none = {0, 0};
+    CHECK("select with a closed descriptor", select(closed + 1, &readers, &writers, &exceptions, &none));
+    FACT("the sets are unchanged", FD_ISSET(ends[0], &readers) && FD_ISSET(closed, &readers) && FD_ISSET(ends[1], &writers) && FD_ISSET(ends[0], &exceptions));
+    FD_CLR(closed, &readers);
+    CHECK("select on a writable pipe", select(closed + 1, &readers, &writers, &exceptions, &none));
+    FACT("only the writer is set", !FD_ISSET(ends[0], &readers) && FD_ISSET(ends[1], &writers) && !FD_ISSET(ends[0], &exceptions));
+    close(ends[0]);
+    close(ends[1]);
+    close(other[0]);
+    close(other[1]);
+}
+
+/* getdents64 and lseek on one directory descriptor from two threads at once. */
+static volatile int listing_over;
+static int listed_directory;
+
+static void *rewind_listing(void *argument)
+{
+    (void)argument;
+    while (!listing_over) lseek(listed_directory, 0, SEEK_SET);
+    return 0;
+}
+
+static void shared_listing(void)
+{
+    char entry[32], buffer[256];
+    mkdir("listed", 0755);
+    for (int index = 0; index < 100; index++) {
+        snprintf(entry, sizeof entry, "listed/f%03d", index);
+        close(open(entry, O_CREAT | O_WRONLY, 0644));
+    }
+    listed_directory = open("listed", O_RDONLY | O_DIRECTORY);
+    pthread_t thread;
+    pthread_create(&thread, 0, rewind_listing, 0);
+    long failures = 0;
+    for (int round = 0; round < 50000; round++) failures += syscall(SYS_getdents64, listed_directory, buffer, sizeof buffer) < 0;
+    listing_over = 1;
+    pthread_join(thread, 0);
+    close(listed_directory);
+    CHECK("getdents64 while another thread rewinds", failures);
+}
+
 static long long nanoseconds(void)
 {
     struct timespec now;
@@ -546,6 +1138,30 @@ static void clocks(void)
     CHECK("clock_gettime bad clock", clock_gettime(99, &first));
     struct timespec negative = {-1, 0};
     CHECK("nanosleep negative", nanosleep(&negative, 0));
+    /* Times before 1970 (review 1.90): stat reports them with tv_nsec in [0, 10^9), so they can be set again. */
+    write_file("old", "");
+    struct timespec before_epoch[2] = {{-100, 250000000}, {-100, 250000000}};
+    CHECK("utimensat before 1970", utimensat(AT_FDCWD, "old", before_epoch, 0));
+    struct stat metadata;
+    stat("old", &metadata);
+    printf("%-44s %ld %ld\n", "stat modification time before 1970", (long)metadata.st_mtim.tv_sec, (long)metadata.st_mtim.tv_nsec);
+    struct timespec reported[2] = {metadata.st_atim, metadata.st_mtim};
+    CHECK("utimensat with the times stat reported", utimensat(AT_FDCWD, "old", reported, 0));
+    unlink("old");
+    /* Timeouts beyond the host's TimeSpan (review 1.90) wait without limit instead of failing. */
+    int ends[2];
+    pipe(ends);
+    write(ends[1], "x", 1);
+    struct pollfd ready = {ends[0], POLLIN, 0};
+    struct timespec ages = {922337203686L, 0};
+    CHECK("ppoll with a timeout of 29000 years", ppoll(&ready, 1, &ages, 0));
+    fd_set readable;
+    FD_ZERO(&readable);
+    FD_SET(ends[0], &readable);
+    struct timeval eons = {9223372036854775L, 0};
+    CHECK("select with a timeout of 290000 years", select(ends[0] + 1, &readable, 0, 0, &eons));
+    close(ends[0]);
+    close(ends[1]);
     CHECK("clock_gettime PROCESS_CPUTIME_ID", clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &first));
     CHECK("clock_gettime THREAD_CPUTIME_ID", clock_gettime(CLOCK_THREAD_CPUTIME_ID, &first));
     struct timeval now;
@@ -590,9 +1206,17 @@ int main(void)
     files();
     pipes();
     vectors();
+    concurrent_descriptors();
     filesystem();
+    paths();
+    path_descriptors();
+    creation_modes();
+    copies_and_devices();
+    libc_ports();
     memory();
     process();
+    masked_waits();
+    shared_listing();
     clocks();
     loading();
     return 0;

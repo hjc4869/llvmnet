@@ -10,28 +10,39 @@ internal static class Linux
 {
     internal const int EPERM = 1, ENOENT = 2, ESRCH = 3, EINTR = 4, EIO = 5, ENXIO = 6, E2BIG = 7, ENOEXEC = 8, EBADF = 9,
         ECHILD = 10, EAGAIN = 11, ENOMEM = 12, EACCES = 13, EFAULT = 14, EBUSY = 16, EEXIST = 17, EXDEV = 18, ENODEV = 19,
-        ENOTDIR = 20, EISDIR = 21, EINVAL = 22, ENFILE = 23, EMFILE = 24, ENOTTY = 25, EFBIG = 27, ENOSPC = 28, ESPIPE = 29,
-        EROFS = 30, EMLINK = 31, EPIPE = 32, ERANGE = 34, ENAMETOOLONG = 36, ENOSYS = 38, ENOTEMPTY = 39, ELOOP = 40,
+        ENOTDIR = 20, EISDIR = 21, EINVAL = 22, EMFILE = 24, ENOTTY = 25, EFBIG = 27, ENOSPC = 28, ESPIPE = 29,
+        EROFS = 30, EPIPE = 32, ERANGE = 34, ENAMETOOLONG = 36, ENOSYS = 38, ENOTEMPTY = 39, ELOOP = 40,
         EDEADLK = 35, EOPNOTSUPP = 95, ETIMEDOUT = 110;
 
     // open(2) flags.
     internal const int O_ACCMODE = 3, O_RDONLY = 0, O_WRONLY = 1, O_RDWR = 2, O_CREAT = 0x40, O_EXCL = 0x80, O_TRUNC = 0x200,
         O_APPEND = 0x400, O_NONBLOCK = 0x800, O_DIRECTORY = 0x10000, O_NOFOLLOW = 0x20000, O_CLOEXEC = 0x80000, O_PATH = 0x200000,
-        O_TMPFILE = 0x400000;
+        __O_TMPFILE = 0x400000, O_TMPFILE = __O_TMPFILE | O_DIRECTORY;
+
+    // lseek(2) whence.
+    internal const int SEEK_SET = 0, SEEK_CUR = 1, SEEK_END = 2, SEEK_DATA = 3, SEEK_HOLE = 4;
+
+    // preadv2(2) and pwritev2(2) flags.
+    internal const int RWF_HIPRI = 1, RWF_DSYNC = 2, RWF_SYNC = 4, RWF_NOWAIT = 8, RWF_APPEND = 0x10;
 
     // *at(2) arguments.
-    internal const int AT_FDCWD = -100, AT_SYMLINK_NOFOLLOW = 0x100, AT_REMOVEDIR = 0x200, AT_EMPTY_PATH = 0x1000;
+    internal const int AT_FDCWD = -100, AT_SYMLINK_NOFOLLOW = 0x100, AT_REMOVEDIR = 0x200, AT_EACCESS = 0x200, AT_EMPTY_PATH = 0x1000;
+
+    // renameat2(2) flags.
+    internal const int RENAME_NOREPLACE = 1;
 
     // fcntl(2).
     internal const int F_DUPFD = 0, F_GETFD = 1, F_SETFD = 2, F_GETFL = 3, F_SETFL = 4, F_GETLK = 5, F_SETLK = 6, F_SETLKW = 7,
-        F_OFD_GETLK = 36, F_OFD_SETLK = 37, F_OFD_SETLKW = 38, F_DUPFD_CLOEXEC = 1030, FD_CLOEXEC = 1;
+        F_OFD_GETLK = 36, F_OFD_SETLK = 37, F_OFD_SETLKW = 38, F_DUPFD_CLOEXEC = 1030, F_SETPIPE_SZ = 1031, F_GETPIPE_SZ = 1032,
+        FD_CLOEXEC = 1, F_UNLCK = 2;
 
     // ioctl(2) requests.
-    internal const long TCGETS = 0x5401, TIOCGWINSZ = 0x5413, FIONREAD = 0x541B, FIONBIO = 0x5421;
+    internal const long TCGETS = 0x5401, TCSETS = 0x5402, TCSETSW = 0x5403, TCSETSF = 0x5404, TIOCGWINSZ = 0x5413, FIONREAD = 0x541B,
+        FIONBIO = 0x5421;
 
     // st_mode file types and d_type values.
     internal const uint S_IFIFO = 0x1000, S_IFCHR = 0x2000, S_IFDIR = 0x4000, S_IFREG = 0x8000, S_IFLNK = 0xA000;
-    internal const byte DT_FIFO = 1, DT_CHR = 2, DT_DIR = 4, DT_REG = 8, DT_LNK = 10;
+    internal const byte DT_DIR = 4, DT_REG = 8, DT_LNK = 10;
 
     // mmap(2), mremap(2), msync(2), madvise(2).
     internal const int PROT_WRITE = 2, MAP_SHARED = 1, MAP_PRIVATE = 2, MAP_FIXED = 0x10, MAP_ANONYMOUS = 0x20,
@@ -85,7 +96,7 @@ internal static class Linux
     {
         Read = 0, Write = 1, Open = 2, Close = 3, Stat = 4, Fstat = 5, Lstat = 6, Poll = 7, Lseek = 8, Mmap = 9, Mprotect = 10,
         Munmap = 11, Brk = 12, RtSigaction = 13, RtSigprocmask = 14, Ioctl = 16, Pread64 = 17, Pwrite64 = 18, Readv = 19,
-        Writev = 20, Access = 21, Pipe = 22, Select = 23, SchedYield = 24, Mremap = 25, Msync = 26, Mincore = 27, Madvise = 28,
+        Writev = 20, Access = 21, Pipe = 22, Select = 23, SchedYield = 24, Mremap = 25, Msync = 26, Madvise = 28,
         Dup = 32, Dup2 = 33, Nanosleep = 35, Getpid = 39, Sendfile = 40, Fork = 57, Vfork = 58, Execve = 59, Exit = 60, Wait4 = 61, Kill = 62,
         Uname = 63, Fcntl = 72, Flock = 73, Fsync = 74, Fdatasync = 75, Truncate = 76, Ftruncate = 77, Getcwd = 79, Chdir = 80,
         Fchdir = 81, Rename = 82, Mkdir = 83, Rmdir = 84, Link = 86, Unlink = 87, Symlink = 88, Readlink = 89, Chmod = 90,
@@ -139,14 +150,24 @@ internal static class Linux
         internal long Seconds;
         internal long Nanoseconds;
 
-        internal static Timespec From(TimeSpan sinceEpoch) =>
-            new() { Seconds = Math.DivRem(sinceEpoch.Ticks, TimeSpan.TicksPerSecond, out long remainder), Nanoseconds = remainder * 100 };
+        /// <summary>A time as the kernel states it: whole seconds rounded down, so before 1970 the nanoseconds stay positive.</summary>
+        internal static Timespec From(TimeSpan sinceEpoch)
+        {
+            long seconds = Math.DivRem(sinceEpoch.Ticks, TimeSpan.TicksPerSecond, out long remainder);
+            if (remainder < 0) (seconds, remainder) = (seconds - 1, remainder + TimeSpan.TicksPerSecond);
+            return new() { Seconds = seconds, Nanoseconds = remainder * 100 };
+        }
 
         internal static Timespec From(DateTime utc) => From(utc - DateTime.UnixEpoch);
 
-        /// <summary>The duration, or null when the nanoseconds are out of range or the value is negative (EINVAL).</summary>
+        /// <summary>
+        /// The duration, rounded up to .NET's 100 ns tick (a wait lasts at least its timeout) and at most TimeSpan.MaxValue
+        /// (29,000 years); null when the nanoseconds are out of range or the value is negative (EINVAL).
+        /// </summary>
         internal readonly TimeSpan? Duration =>
-            Seconds < 0 || Nanoseconds is < 0 or >= 1_000_000_000 ? null : TimeSpan.FromTicks(Seconds * TimeSpan.TicksPerSecond + Nanoseconds / 100);
+            Seconds < 0 || Nanoseconds is < 0 or >= 1_000_000_000 ? null
+            : Seconds >= TimeSpan.MaxValue.Ticks / TimeSpan.TicksPerSecond ? TimeSpan.MaxValue
+            : TimeSpan.FromTicks(Seconds * TimeSpan.TicksPerSecond + (Nanoseconds + 99) / 100);
     }
 
     /// <summary>struct statfs on x86-64 (120 bytes).</summary>

@@ -18,7 +18,7 @@ internal static class HostZoneInfo
     private const string LocalTime = "/etc/localtime";
     private static readonly string[] directories = ["/usr/share/zoneinfo/", "/share/zoneinfo/", "/etc/zoneinfo/"];
     private static readonly string? mode = Environment.GetEnvironmentVariable("LLVMNET_ZONEINFO");
-    private static readonly ConcurrentDictionary<string, byte[]?> images = new();
+    private static readonly ConcurrentDictionary<string, byte[]> images = new();
 
     /// <summary>The generated TZif image for a zoneinfo path the host cannot serve, or null when the host's own file (or ENOENT) answers.</summary>
     internal static byte[]? Image(string path)
@@ -32,17 +32,17 @@ internal static class HostZoneInfo
         if (name is null || mode != "managed" && File.Exists(path)) return null;
         // musl's own restrictions on a TZ name, plus nothing that escapes the directory.
         if (name.Length > 0 && (name.Contains("..", StringComparison.Ordinal) || name.StartsWith('/') || name.Contains('\\'))) return null;
-        return images.GetOrAdd(name, static name =>
+        if (images.TryGetValue(name, out byte[]? image)) return image;
+        // Only zones that exist are kept: a program may ask for any number of names that do not.
+        try
         {
-            try
-            {
-                return Generate(name.Length == 0 ? TimeZoneInfo.Local : TimeZoneInfo.FindSystemTimeZoneById(name));
-            }
-            catch (Exception exception) when (exception is TimeZoneNotFoundException or InvalidTimeZoneException or ArgumentException)
-            {
-                return null;
-            }
-        });
+            image = Generate(name.Length == 0 ? TimeZoneInfo.Local : TimeZoneInfo.FindSystemTimeZoneById(name));
+        }
+        catch (Exception exception) when (exception is TimeZoneNotFoundException or InvalidTimeZoneException or ArgumentException)
+        {
+            return null;
+        }
+        return images.GetOrAdd(name, image);
     }
 
     private static readonly DateTimeOffset first = new(1900, 1, 1, 0, 0, 0, TimeSpan.Zero);
@@ -107,30 +107,38 @@ internal static class HostZoneInfo
     /// <summary>A POSIX offset, which counts west of Greenwich as positive: UTC+1 is -1, UTC-3:30 is 3:30.</summary>
     private static string PosixOffset(int offset) => (offset > 0 ? "-" : "") + Clock(Math.Abs(offset));
 
-    /// <summary>A POSIX Mm.w.d[/time] rule; the time is the wall clock before the transition, as .NET also states it, and 02:00 is the default.</summary>
+    /// <summary>
+    /// A POSIX Mm.w.d[/time] rule, or Jn[/time] for a fixed date (n counts the days of a year without February 29). The
+    /// time is the wall clock before the transition, as .NET also states it, to the nearest second, so Windows'
+    /// 23:59:59.999 is 24 (midnight at the day's end); 02:00 is the default.
+    /// </summary>
     private static string PosixRule(TimeZoneInfo.TransitionTime transition)
     {
-        string rule = $"M{transition.Month}.{transition.Week}.{(int)transition.DayOfWeek}";
-        int time = (int)transition.TimeOfDay.TimeOfDay.TotalSeconds;
+        string rule = transition.IsFixedDateRule
+            ? $"J{new DateTime(2001, transition.Month, Math.Min(transition.Day, DateTime.DaysInMonth(2001, transition.Month)), 0, 0, 0, DateTimeKind.Unspecified).DayOfYear}"
+            : $"M{transition.Month}.{transition.Week}.{(int)transition.DayOfWeek}";
+        int time = (int)Math.Round(transition.TimeOfDay.TimeOfDay.TotalSeconds);
         return time == 7200 ? rule : rule + "/" + Clock(time);
     }
 
     /// <summary>
-    /// The POSIX rule musl applies after the last transition: the zone's final adjustment rule when it is a recurring
-    /// (month, week, day) rule, otherwise the final standard offset without daylight time.
+    /// The POSIX rule musl applies after the last transition: the zone's final adjustment rule when it still holds in
+    /// 2038 and has daylight time (recurring or on fixed dates), otherwise the final standard offset without daylight
+    /// time. A zone in daylight time at the start of 2038 (the southern hemisphere) ends there on its standard offset.
     /// </summary>
     private static string Footer(TimeZoneInfo zone, ZoneState final)
     {
         TimeZoneInfo.AdjustmentRule[] rules = zone.GetAdjustmentRules();
-        if (rules.Length > 0 && rules[^1] is { } rule && rule.DateEnd >= last.Date && rule.DaylightDelta != TimeSpan.Zero &&
-            !rule.DaylightTransitionStart.IsFixedDateRule && !rule.DaylightTransitionEnd.IsFixedDateRule)
+        TimeZoneInfo.AdjustmentRule? rule = rules.Length > 0 && rules[^1].DateEnd >= last.Date ? rules[^1] : null;
+        if (rule is not null && rule.DaylightDelta != TimeSpan.Zero)
         {
             int standard = (int)(zone.BaseUtcOffset + rule.BaseUtcOffsetDelta).TotalSeconds;
             int daylight = standard + (int)rule.DaylightDelta.TotalSeconds;
             return $"<{Abbreviation(standard)}>{PosixOffset(standard)}<{Abbreviation(daylight)}>{PosixOffset(daylight)}," +
                 $"{PosixRule(rule.DaylightTransitionStart)},{PosixRule(rule.DaylightTransitionEnd)}";
         }
-        return $"<{Abbreviation(final.Offset)}>{PosixOffset(final.Offset)}";
+        int offset = final.Daylight ? (int)(zone.BaseUtcOffset + (rule?.BaseUtcOffsetDelta ?? TimeSpan.Zero)).TotalSeconds : final.Offset;
+        return $"<{Abbreviation(offset)}>{PosixOffset(offset)}";
     }
 
     private static byte[] Build(List<(long Time, byte Type)> transitions, List<ZoneState> types, string footer)
