@@ -3249,6 +3249,9 @@ internal sealed class FunctionEmitter : ValueEmitter
         ParameterInfo[] parameters = helper.GetParameters();
         if (parameters.Length != Llvm.LLVMGetNumArgOperands(instruction))
             throw new NotSupportedException($"{name} has {Llvm.LLVMGetNumArgOperands(instruction)} operands where its runtime helper takes {parameters.Length}.");
+        Type result = Types.Map(Llvm.LLVMTypeOf(instruction));
+        if (IsVector(helper.ReturnType) && !IsVector(result) && VectorEmitter.Halves(result) is null)
+            throw new NotSupportedException($"{name} needs the typed vector lowering, which --vector-lowering=scalar turns off.");
         for (uint index = 0; index < parameters.Length; index++)
         {
             nint operand = Llvm.LLVMGetOperand(instruction, index);
@@ -3262,7 +3265,7 @@ internal sealed class FunctionEmitter : ValueEmitter
             if (IsVector(expected)) Vectors.Convert(actual, expected);
         }
         Il.Emit(OpCodes.Call, helper);
-        if (IsVector(helper.ReturnType)) Vectors.Convert(helper.ReturnType, Types.Map(Llvm.LLVMTypeOf(instruction)));
+        if (IsVector(helper.ReturnType)) Vectors.Convert(helper.ReturnType, result);
     }
 
     /// <summary>
