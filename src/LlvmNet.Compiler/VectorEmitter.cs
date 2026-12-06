@@ -246,8 +246,6 @@ internal sealed class VectorEmitter(ValueEmitter values, ILGenerator il, TypeSys
 
     /// <summary>A fragment of <paramref name="bits"/> of <paramref name="lane"/>: Vector128 or Vector256.</summary>
     private static Type V(Type lane, int bits) => (bits == 256 ? typeof(Vector256<>) : typeof(Vector128<>)).MakeGenericType(lane);
-    /// <summary>Half a fragment: Vector64 or Vector128.</summary>
-    private static Type Half(Type lane, int bits) => (bits == 256 ? typeof(Vector128<>) : typeof(Vector64<>)).MakeGenericType(lane);
 
     /// <summary>A generic Vector128 (or Vector256) operation on fragments of <paramref name="lane"/>, such as Add or ConditionalSelect.</summary>
     private void Call(string name, Type lane, int arity, int bits) => il.Emit(OpCodes.Call, Api(bits, name, lane, Enumerable.Repeat(V(lane, bits), arity).ToArray()));
@@ -556,10 +554,7 @@ internal sealed class VectorEmitter(ValueEmitter values, ILGenerator il, TypeSys
     internal void Reinterpret(Type from, Type to)
     {
         if (from == to || !CilCompiler.Reinterpretable(from, to)) return;
-        Type owner = from.GetGenericTypeDefinition() == typeof(Vector256<>) ? typeof(Vector256) : typeof(Vector128);
-        Type source = from.GetGenericArguments()[0], target = to.GetGenericArguments()[0];
-        il.Emit(OpCodes.Call, Methods.GetOrAdd((owner, "As", source, target.FullName!), _ =>
-            owner.GetMethods().Single(method => method.Name == "As" && method.GetGenericArguments().Length == 2).MakeGenericMethod(source, target)));
+        As(from.GetGenericArguments()[0], to.GetGenericArguments()[0], from.GetGenericTypeDefinition() == typeof(Vector256<>) ? 256 : 128);
     }
 
     /// <summary>
@@ -1611,7 +1606,7 @@ internal sealed class VectorEmitter(ValueEmitter values, ILGenerator il, TypeSys
                 if (bits == 256)
                 {
                     foreach ((int operand, int fragment, bool high) in new[] { lower, upper }) Source(operand, 2 * fragment + (high ? 1 : 0), 128);
-                    il.Emit(OpCodes.Call, Api(256, "Create", result.Lane, Half(result.Lane, 256), Half(result.Lane, 256)));
+                    il.Emit(OpCodes.Call, Api(256, "Create", result.Lane, V(result.Lane, 128), V(result.Lane, 128)));
                 }
                 else
                 {

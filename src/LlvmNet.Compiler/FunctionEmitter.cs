@@ -1517,7 +1517,7 @@ internal sealed class FunctionEmitter : ValueEmitter
                 >= 8 and <= 25 or 29 or >= 30 and <= 41 or 60 or 69 => Scalar(Llvm.LLVMTypeOf(user)) && Operands(user),
                 27 => PlainMemory(user, Llvm.LLVMTypeOf(user)),
                 28 => PlainMemory(user, Llvm.LLVMTypeOf(Llvm.LLVMGetOperand(user, 0))),
-                1 => Llvm.LLVMGetNumOperands(user) == 1 && Scalar(Llvm.LLVMTypeOf(Llvm.LLVMGetOperand(user, 0))) && !Types.ReturnsBytes(Llvm.LLVMTypeOf(Llvm.LLVMGetOperand(user, 0))),
+                1 => Llvm.LLVMGetNumOperands(user) == 1 && Scalar(Llvm.LLVMTypeOf(Llvm.LLVMGetOperand(user, 0))),
                 _ => false
             };
         }
@@ -1674,11 +1674,14 @@ internal sealed class FunctionEmitter : ValueEmitter
                 }
             }
         }
+        // Only the set bits: a value is live in few of a large function's blocks (BE-49).
         for (int block = 0; block < blocks.Length; block++)
-            for (int index = 0; index < global.Length; index++)
+            for (int word = 0; word < words; word++)
             {
-                if ((liveIn[block][index >> 6] & 1UL << index) != 0) Extend(global[index], start[block]);
-                if ((liveOut[block][index >> 6] & 1UL << index) != 0) Extend(global[index], end[block]);
+                for (ulong bits = liveIn[block][word]; bits != 0; bits &= bits - 1)
+                    Extend(global[word * 64 + System.Numerics.BitOperations.TrailingZeroCount(bits)], start[block]);
+                for (ulong bits = liveOut[block][word]; bits != 0; bits &= bits - 1)
+                    Extend(global[word * 64 + System.Numerics.BitOperations.TrailingZeroCount(bits)], end[block]);
             }
         // Where each phi and copied value is live: in each block it is defined in or live into, from its definition
         // (a phi's at the block's start) or the block's start to its last use there or the block's end, as sorted
@@ -1689,6 +1692,8 @@ internal sealed class FunctionEmitter : ValueEmitter
         var segments = new List<(int From, int To)>?[values.Count];
         for (int value = 0; value < values.Count; value++)
             if (coalescing[value]) segments[value] = [];
+        bool[] isPhi = new bool[values.Count];
+        foreach (int phi in phis) isPhi[phi] = true;
         int segmentIndex = 0;
         for (int block = 0; block < blocks.Length; block++)
         {
@@ -1696,7 +1701,7 @@ internal sealed class FunctionEmitter : ValueEmitter
             {
                 if (!coalescing[segmentIndex]) continue;
                 bool liveAfter = bit.TryGetValue(segmentIndex, out int index) && (liveOut[block][index >> 6] & 1UL << index) != 0;
-                int from = 2 * definition[segmentIndex] + (isPhiValue(segmentIndex) || !ReadsBeforeWriting(values[segmentIndex]) ? 0 : 1);
+                int from = 2 * definition[segmentIndex] + (isPhi[segmentIndex] || !ReadsBeforeWriting(values[segmentIndex]) ? 0 : 1);
                 int through = lastUse.TryGetValue((segmentIndex, block), out int at) ? Math.Max(2 * at, from) : from;
                 segments[segmentIndex]!.Add((from, liveAfter ? 2 * end[block] + 1 : through));
             }
@@ -1710,7 +1715,6 @@ internal sealed class FunctionEmitter : ValueEmitter
                     segments[value]!.Add((2 * start[block], liveAfter || !lastUse.TryGetValue((value, block), out int at) ? 2 * end[block] + 1 : 2 * at));
                 }
         }
-        bool isPhiValue(int value) => Llvm.LLVMGetInstructionOpcode(values[value]) == 44;
         // A phi joins the class of a value it copies, as LLVM's register coalescer joins a copy's intervals, when no
         // member of one class is live where a member of the other is (SSA interference); a class then has one local
         // and its edge copies are not emitted. An edge loads every value it copies before it stores any phi, so a
@@ -1726,8 +1730,6 @@ internal sealed class FunctionEmitter : ValueEmitter
         // Copies of phis go first: a dispatch loop forwards its values through chains of phis, which one class can
         // take whole, and a value computed from a phi of the chain (an induction variable's next value), joined first,
         // would keep the chain apart.
-        bool[] isPhi = new bool[values.Count];
-        foreach (int phi in phis) isPhi[phi] = true;
         foreach (bool forwarding in (bool[])[true, false])
             foreach (int phi in phis)
                 for (uint index = 0; index < Llvm.LLVMCountIncoming(values[phi]); index++)
@@ -2235,8 +2237,6 @@ internal sealed class FunctionEmitter : ValueEmitter
             Il.Emit(OpCodes.Call, callee);
         else if (Llvm.LLVMIsAFunction(target) != 0)
             Il.Emit(OpCodes.Call, Compiler.ResolveFunction(target));
-        else if (Llvm.LLVMIsAInlineAsm(target) != 0)
-            throw new NotSupportedException("Inline assembly is not supported; " + InlineAssemblyAdvice);
         else
         {
             Load(target);
@@ -2750,6 +2750,8 @@ internal sealed class FunctionEmitter : ValueEmitter
             throw new NotSupportedException($"Wide integer intrinsic not implemented: {name}");
         if (operation == "fmuladd")
         {
+            // llvm.fmuladd may fuse or not: a rounded product and an add, as native code without FMA computes it, and
+            // as x87, which has no fused multiply-add, always does.
             nint type = Llvm.LLVMTypeOf(instruction);
             Load(Llvm.LLVMGetOperand(instruction, 0));
             Load(Llvm.LLVMGetOperand(instruction, 1));
@@ -2837,8 +2839,7 @@ internal sealed class FunctionEmitter : ValueEmitter
         }
         if (TypeSystem.Kind(Llvm.LLVMTypeOf(instruction)) == 4)
         {
-            // llvm.fmuladd may fuse or not; x87 has no fused multiply-add, so native code rounds the product first.
-            string helper = operation switch { "fmuladd" => nameof(Float80.MultiplyAdd), "fma" => nameof(Float80.FusedMultiplyAdd), "fabs" => nameof(Float80.Abs), "copysign" => nameof(Float80.CopySign), "floor" => nameof(Float80.Floor), "maxnum" => nameof(Float80.MaxNumber), "minnum" => nameof(Float80.MinNumber), _ => throw new NotSupportedException($"Unsupported extended floating intrinsic: {name}") };
+            string helper = operation switch { "fma" => nameof(Float80.FusedMultiplyAdd), "fabs" => nameof(Float80.Abs), "copysign" => nameof(Float80.CopySign), "floor" => nameof(Float80.Floor), "maxnum" => nameof(Float80.MaxNumber), "minnum" => nameof(Float80.MinNumber), _ => throw new NotSupportedException($"Unsupported extended floating intrinsic: {name}") };
             for (uint index = 0; index < Llvm.LLVMGetNumArgOperands(instruction); index++)
                 Load(Llvm.LLVMGetOperand(instruction, index));
             Il.Emit(OpCodes.Call, typeof(Float80).GetMethod(helper)!);
@@ -3248,7 +3249,7 @@ internal sealed class FunctionEmitter : ValueEmitter
             "ceil" => "Ceiling",
             "trunc" => "Truncate",
             "roundeven" or "rint" or "nearbyint" => "Round",
-            "fma" or "fmuladd" => "FusedMultiplyAdd",
+            "fma" => "FusedMultiplyAdd",
             "copysign" => "CopySign",
             "minnum" => "MinNumber",
             "maxnum" => "MaxNumber",

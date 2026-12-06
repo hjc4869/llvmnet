@@ -17,7 +17,4 @@ internal static class TargetIntrinsics
         .ToDictionary(pair => pair.Name, pair => pair.Method, StringComparer.Ordinal);
 
     internal static MethodInfo? Helper(string name) => Helpers.GetValueOrDefault(name);
-
-    /// <summary>Every intrinsic name with a helper, for the conformance test's coverage check.</summary>
-    internal static IEnumerable<string> Names => Helpers.Keys;
 }
