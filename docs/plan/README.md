@@ -27,11 +27,11 @@ A static review of the toolchain at master `c965333` (`artifacts/toolchain-code-
 - **CX-14 (done).** The runtime and the C++ ABI. Shifts of wide integers by their width or more threw instead of giving poison (1.55). Fixed in system mode: static-initialization guards (1.56), catch matching and `dynamic_cast` (1.59, 1.60), `new_handler` (1.62), and thread memory leaks (1.63).
 - **LC-34 (done).** The host's threads, signals, processes and memory. A main-thread `pthread_exit` and `PTHREAD_EXPLICIT_SCHED` hung (1.68), and so did priority-inheritance mutexes (1.69). `PRI*FAST16/32` formats were wrong (1.71). Signals from outside ignored the main thread's mask (1.73). `posix_spawn` file actions and `mmap` ranges are also fixed. Results are checked against native by the new `host-threads` test.
 - **LC-35 (done).** The host's files, paths and time. A pipe write over 64 KiB hung a reader in `poll` (1.70). A `close` on another thread ended the process (1.72). Path resolution got `..` after links, trailing slashes and loops wrong. Also fixed: umask, `O_PATH`, and the `ppoll` and `pselect` masks. The cross-platform bundle passes on Windows and macOS.
-- **Proposed for the owner** in [decisions.md](decisions.md):
-  - System mode's native objects called without the GC transition (1.3, ADR-16; option 2 recommended).
-  - The ARM64 `*Unsafe` vector forms (2.5, ADR-16).
-  - A musl thread descriptor for the signal thread (1.73, ADR-07).
-  - Vector signatures in library exports, and the export-count limit (ADR-09).
+- **Decided by the owner** the same day ([decisions.md](decisions.md)):
+  - System mode's native objects keep the leaf contract without the GC transition, with `--native-not-leaf=<symbol>` as the opt-out (1.3, ADR-16; SA-15).
+  - The ARM64 `*Unsafe` vector forms stay, checked by `VectorsTests` on ARM64 whenever they or the .NET version change (2.5, ADR-16).
+  - The signal thread gets its own musl thread state (1.73, ADR-07; LC-36).
+  - Vector signatures in library exports stay outside the 1.0 stable surface. A library over one class's method limit puts the excess exports in further classes, and libraries that fit keep `Program` (ADR-09; BE-50).
 - **Not reproduced.** About 20 findings, each with its reason in its evidence file.
 - **Open.**
   - Refactors with no failing case (2.4, typed LLVM enums, the three LLVM-C wrappers).

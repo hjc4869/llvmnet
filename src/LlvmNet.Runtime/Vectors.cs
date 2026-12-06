@@ -18,7 +18,9 @@ public static unsafe class Vectors
     /// <summary>Reads <paramref name="size"/> bytes (1 to 15) into the low lanes of a vector, zero above.</summary>
     /// <remarks>On ARM64 8 and 4 bytes are one ldr d or ldr s, which zeroes the rest of the register (as the 12 bytes'
     /// ldr d does before ld1 fills lane 2); CreateScalar of an integer was movi, ldr x and ins (SV-34). ToVector128Unsafe
-    /// and CreateScalarUnsafe keep that register as it is, where ToVector128 would add a mov.</remarks>
+    /// and CreateScalarUnsafe keep that register as it is, where ToVector128 would add a mov. The zero upper lanes are then
+    /// what RyuJIT emits, not what .NET promises: whenever these helpers or the .NET version change, run VectorsTests on an
+    /// ARM64 host, and use the safe forms once it fails (ADR-16, decided 2026-12-06; the narrowings below likewise).</remarks>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static Vector128<byte> Load(nint address, int size)
     {
