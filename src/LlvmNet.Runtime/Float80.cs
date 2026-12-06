@@ -395,8 +395,12 @@ public readonly struct Float80
     public static Float80 MultiplyAdd(Float80 left, Float80 right, Float80 addend) => Add(Multiply(left, right), addend);
     public static Float80 FusedMultiplyAdd(Float80 left, Float80 right, Float80 addend)
     {
-        if (left.IsInfinity || left.IsNan || right.IsInfinity || right.IsNan || addend.IsInfinity || addend.IsNan)
+        if (left.IsInfinity || left.IsNan || right.IsInfinity || right.IsNan || addend.IsNan)
             return Add(Multiply(left, right), addend);
+        // The exact product of finite operands is finite even where its rounding would overflow, so an infinite
+        // addend is the sum (C F.10.10.1); adding it to the rounded product would make inf - inf a NaN.
+        if (addend.IsInfinity)
+            return addend;
         bool productNegative = left.Negative != right.Negative;
         ulong productHigh = Math.BigMul(left.Significand, right.Significand, out ulong productLow);
         UInt128 product = new(productHigh, productLow);
