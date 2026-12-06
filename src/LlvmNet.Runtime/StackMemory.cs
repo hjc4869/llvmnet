@@ -15,6 +15,13 @@ namespace LlvmNet.Runtime;
 public static unsafe class StackMemory
 {
     private const nuint ChunkSize = 64 << 10;
+    /// <summary>
+    /// Bytes allocated past a chunk's end. A mark at a chunk's end (the chunk was full) and a mark at another chunk's
+    /// start (that chunk was empty) would be the same address if an allocator placed the two blocks back to back, as
+    /// tcmalloc and jemalloc's slabs do; then restoring the empty chunk's start stayed in the full one. With the gap no
+    /// block starts where a chunk ends, so a mark belongs to one chunk.
+    /// </summary>
+    private const nuint Gap = 16;
 
     /// <summary>A block of arena memory; the current chunk is the newest, and older ones follow Previous.</summary>
     private sealed class Chunk(nint start, nuint size, Chunk? previous)
@@ -22,7 +29,7 @@ public static unsafe class StackMemory
         internal readonly nint Start = start;
         internal readonly nint End = start + (nint)size;
         internal readonly Chunk? Previous = previous;
-        internal bool Contains(nint mark) => mark >= Start && mark <= End;
+        internal bool Contains(nint mark) => (nuint)(mark - Start) <= (nuint)(End - Start);
     }
 
     /// <summary>
@@ -71,7 +78,7 @@ public static unsafe class StackMemory
         }
         else
         {
-            memory = (nint)NativeMemory.Alloc(length);
+            memory = (nint)NativeMemory.Alloc(length + Gap);
             Interlocked.Increment(ref liveChunks);
         }
         state.Current = current = new Chunk(memory, length, current);

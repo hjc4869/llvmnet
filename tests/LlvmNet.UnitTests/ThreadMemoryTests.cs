@@ -44,6 +44,37 @@ public sealed unsafe class ThreadMemoryTests
         Assert.Equal(blocks, ThreadStorage.LiveBlocks);
     }
 
+    [Fact]
+    public void RestoringTheStartOfAnEmptyChunkReturnsToIt()
+    {
+        // Review 1.64: with an allocator that puts blocks back to back (tcmalloc, jemalloc's slabs), a new chunk can end
+        // where the empty chunk holding a mark starts. The mark must then name the older chunk, or the arena stays in
+        // the full new chunk and grows on every later allocation. glibc's block headers keep blocks apart, so this
+        // reproduces only under such an allocator (LD_PRELOAD=libtcmalloc_minimal.so.4 dotnet test).
+        long grown = 0;
+        var thread = new Thread(() =>
+        {
+            nint below = (nint)NativeMemory.Alloc(64 << 10);    // a block of the chunk size that the next chunk reuses
+            nint mark = StackMemory.Allocate(0);                // the thread's first chunk, empty: the mark is its start
+            NativeMemory.Free((void*)below);
+            StackMemory.Allocate(100);
+            StackMemory.Allocate(65500);                        // does not fit: a second chunk, maybe right below the first
+            StackMemory.Restore(mark);
+            long chunks = StackMemory.LiveChunks;
+            for (int index = 0; index < 4; index++)
+            {
+                nint saved = StackMemory.Save();
+                StackMemory.Allocate(16);
+                StackMemory.Restore(saved);
+            }
+            grown = StackMemory.LiveChunks - chunks;
+            StackMemory.ReleaseThread();
+        });
+        thread.Start();
+        thread.Join();
+        Assert.Equal(0, grown);
+    }
+
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
     private static nint Routine(nint argument)
     {
