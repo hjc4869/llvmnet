@@ -102,6 +102,16 @@ public sealed class DriverTests
         Assert.Equal(values, parsed.Where(argument => argument.Spec is not null).Select(argument => argument.Value).Take(values.Length));
     }
 
+    /// <summary>A joined-and-separate option reaches the frontend as the two arguments it was given (review 1.11, TC-26).</summary>
+    [Theory]
+    [InlineData("-Xarch_x86_64", "-Wall")]
+    [InlineData("-Xopenmp-target=x86_64-pc-linux-gnu", "-march=znver4")]
+    public void JoinedAndSeparateOptionsAreForwardedAsGiven(string option, string value)
+    {
+        var invocation = new Invocation(DriverOptions.Parse(["--runtime=system", option, value, "input.c"]), "clang");
+        Assert.Equal([option, value], invocation.Frontend);
+    }
+
     [Fact]
     public void EveryTableRowIsDocumentedOnce()
     {

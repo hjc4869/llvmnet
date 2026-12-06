@@ -65,9 +65,15 @@ internal sealed record OptionSpec(string Name, OptionKind Kind, string Group, st
 internal sealed record ParsedArgument(OptionSpec? Spec, string Text, string? Value)
 {
     internal bool Is(string name) => Spec?.Name == name;
-    /// <summary>The option and its value as given, for forwarding to the frontend.</summary>
-    internal IEnumerable<string> AsGiven => Spec is { TakesNext: true } && Text == Spec.Name || Spec is { Kind: OptionKind.JoinedAndSeparate }
-        ? [Text, Value ?? ""] : [Text];
+    /// <summary>The option and its value as given, for forwarding to the frontend. A joined-and-separate option's
+    /// <see cref="Value"/> is its joined part and the next argument separated by NUL; the joined part is already in
+    /// <see cref="Text"/>, so the second argument is the separate one alone.</summary>
+    internal IEnumerable<string> AsGiven => Spec switch
+    {
+        { Kind: OptionKind.JoinedAndSeparate } => [Text, Value is null ? "" : Value[(Value.IndexOf('\0') + 1)..]],
+        { TakesNext: true } when Text == Spec.Name => [Text, Value ?? ""],
+        _ => [Text]
+    };
 }
 
 internal static class DriverOptions

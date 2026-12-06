@@ -150,7 +150,7 @@ internal sealed class Invocation
                     if (Options.Verbose || arguments.Any(other => other.Is("-v"))) Console.Error.WriteLine("llvmnet: note: " + DriverOptions.IgnoredNote(spec, argument.Text, Options.Runtime));
                     continue;
                 case Handling.Forwarded:
-                    Frontend.AddRange(argument.AsGiven.Select(text => text.Replace("\0", "", StringComparison.Ordinal)));
+                    Frontend.AddRange(argument.AsGiven);
                     if (spec.Name is "-module-dir" or "-J") ModuleDirectoryGiven = true;
                     continue;
             }
