@@ -50,3 +50,13 @@ long external_unpack(int kind, ...)
 }
 /* Called through a cast function pointer with an extra argument, which the call site's type passes (review 1.28). */
 int external_twice(int value) { return value * 2; }
+/* Through pointers too (BE-49, review 1.49): an sret result, the pointer the native callee takes first; a byval
+ * argument, a copy natively, which a call through a pointer rejects; narrow integers through musttail calls. */
+static struct large external_fill(long value)
+{
+    struct large result = {{value, value + 1, value + 2, value + 3, value + 4}};
+    return result;
+}
+static long external_sum(struct large value) { return value.fields[0] + value.fields[4]; }
+struct large (*external_fill_pointer(void))(long) { return external_fill; }
+long (*external_sum_pointer(void))(struct large) { return external_sum; }

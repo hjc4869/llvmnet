@@ -103,6 +103,23 @@ fi
 # vectorizer's loops (masks built by insertelement chains, early exits) as native computes them.
 "$llvmnet" --runtime=portable --vector-lowering=scalar "$test_output/shifts.bc" -o "$test_output/shifts-scalar.dll"
 dotnet "$test_output/shifts-scalar.dll"
+# Element accesses at variable indices out of range and of i128, loads and stores of vectors with padding, and vector
+# constants that global initializers read (BE-49): with the scalar lowering they go through the vector's memory.
+for runtime in portable system; do
+    for name in vector-element-index vector-padded-memory global-vector-bitcast; do
+        tag_ir "$runtime" "$root/tests/ir/$name.ll" "$test_output/$name-$runtime.bc"
+        "$llvmnet" --runtime="$runtime" --vector-lowering=scalar "$test_output/$name-$runtime.bc" -o "$test_output/$name-$runtime.dll"
+        dotnet "$test_output/$name-$runtime.dll"
+    done
+done
+# A target intrinsic that returns a vector needs the typed lowering (BE-49).
+tag_ir portable "$root/tests/ir/rejected/target-intrinsic-scalar.ll" "$test_output/target-intrinsic.bc"
+if "$llvmnet" --runtime=portable --vector-lowering=scalar "$test_output/target-intrinsic.bc" -o "$test_output/target-intrinsic.dll" \
+    >"$test_output/target-intrinsic.log" 2>&1; then
+    printf 'FAIL: a vector-returning target intrinsic was accepted under the scalar lowering\n' >&2
+    exit 1
+fi
+grep -q 'llvm.x86.sse3.ldu.dq needs the typed vector lowering' "$test_output/target-intrinsic.log"
 clang-22 -O3 "$root/tests/c/vector-loops.c" -o "$test_output/loops-native"
 "$llvmnet" --runtime=portable -O3 --vector-lowering=scalar "$root/tests/c/vector-loops.c" -o "$test_output/loops-scalar.dll"
 dotnet "$test_output/loops-scalar.dll" | diff -u <("$test_output/loops-native") -

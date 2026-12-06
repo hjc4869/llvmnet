@@ -277,6 +277,17 @@ public readonly struct Float80
         if (value.Negative && fraction) integer++;
         return integer == 0 ? Zero(value.Negative) : Normal(value.Negative, integer, 0);
     }
+    /// <summary>
+    /// llvm.ldexp on x86_fp80 with an exponent the linker does not turn into ldexpl (one that is not i32): the value
+    /// times two to the exponent, rounded once to nearest, ties to even; a NaN comes back quiet with its payload.
+    /// </summary>
+    public static Float80 Ldexp(Float80 value, int exponent)
+    {
+        if (value.IsNan) return new(unchecked((long)(value.Significand | 1UL << 62)), value.SignExponent);
+        if (value.IsInfinity || value.IsZero) return value;
+        // Past these bounds every finite value overflows or rounds to zero; they keep the scale's sum in range.
+        return Round(value.Negative, value.Significand, value.Scale + Math.Clamp(exponent, -65536, 65536));
+    }
     public static Float80 Add(Float80 left, Float80 right)
     {
         if (left.IsNan || right.IsNan || left.IsInfinity && right.IsInfinity && left.Negative != right.Negative)

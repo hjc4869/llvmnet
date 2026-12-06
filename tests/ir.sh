@@ -15,6 +15,16 @@ for source in "$root"/tests/ir/*.ll; do
     done
     printf 'PASS: native and CIL (system and portable) LLVM IR %s\n' "$name"
 done
+# LangRef semantics where clang-22's x86 backend differs: llvmnet follows LangRef, so these have no native oracle.
+for source in "$root"/tests/ir/langref/*.ll; do
+    name="langref-$(basename "$source" .ll)"
+    for runtime in system portable; do
+        tag_ir "$runtime" "$source" "$output/$name-$runtime.bc"
+        "$llvmnet" --runtime="$runtime" "$output/$name-$runtime.bc" -o "$output/$name-$runtime.dll"
+        dotnet "$output/$name-$runtime.dll"
+    done
+    printf 'PASS: CIL (system and portable) LLVM IR %s\n' "$name"
+done
 tag_ir portable "$root/tests/ir/rejected/used-void-return.ll" "$output/rejected.bc"
 if "$llvmnet" "$output/rejected.bc" -o "$output/rejected.dll" > "$output/used-void-return.log" 2>&1; then
     printf 'FAIL: consumed return from a void definition was accepted\n' >&2

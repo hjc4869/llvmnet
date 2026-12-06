@@ -213,6 +213,23 @@ All notable user-visible changes are recorded here. The format follows [Keep a C
 - `lround`/`llrint`/`is.fpclass` on `long double` produced invalid IL.
 - Output names such as `System.dll` collided with framework assemblies at run time; they are now rejected.
 - `scripts/build-sysroot.sh` compiled only the ports' own musl sources where `awk` is mawk (Debian's default, so the dev container and CI), leaving the portable libc without `stdout`, `environ` or `atexit`; the source selection no longer depends on awk's evaluation order.
+- A 16-byte vector passed through `...` took two 8-byte slots, and integer vectors general-purpose ones, so `va_arg` read the wrong bytes; it now takes one XMM slot. Arguments aligned to more than 16 bytes in a variadic call's overflow area (a `byval` structure with `align 64`, a 32-byte vector) are placed where `va_arg` looks for them (BE-49).
+- In functions of more than 32,768 values, a local could be reused while the code generator still had to read its old value (a compare's operands at the `select` on it, a lane of an `insertelement` chain, a splat's scalar), so the program computed with another value (BE-49).
+- A C++ `catch (...)` that followed an exception filter in one landing pad caught the exceptions the filter rejected; landing pad clauses are now tried in their order (BE-49).
+- `llvm.scmp` and `llvm.ucmp` with a 33- to 64-bit result produced invalid IL, and `llvm.ldexp` truncated 8-, 16- and 64-bit exponents and failed on `x86_fp80` with an exponent other than `i32` (BE-49).
+- `extractelement` and `insertelement` of a vector held in memory with a variable index out of range wrote past the vector, and an `i128` index was invalid IL; out-of-range indices now read or write lane 0 (BE-49).
+- `llvm.abs`, `llvm.sadd.sat` and `llvm.ssub.sat` on vectors of `i1` gave lanes other than all ones or zero (BE-49).
+- A library export returning a vector of 16 bytes or less returned a type private to the library, which a program referencing it rejected; it now returns `Vector128<T>`. A call without arguments to a runtime export returning a vector no longer traps, and a `musttail` call to a managed function of another CIL signature no longer produces an invalid tail call (BE-49).
+- Loads and stores of padded vectors such as `<3 x float>`, under `--vector-lowering=scalar` or when volatile, wrote the 4 bytes after the vector (BE-49).
+- Under `--vector-lowering=scalar`, a global initialized with a bitcast of a vector constant crashed the program in its type initializer (BE-49).
+- In system mode, a call through a pointer to a native function with a `byval` argument passed the argument's address instead of a copy; it is now a compile error, as for other aggregates. A `musttail` call through such a pointer now extends narrow integer arguments and masks a narrow result (BE-49).
+- A library dropped a public alias of a static or hidden function; it now exports it (BE-49).
+- A library with tens of thousands of exports did not load in the program using it; exports now count against the class's method limit, and more than one class holds is a compile-time error (BE-49).
+- Static constructors in `llvm.global_ctors` that name an alias were rejected, `undef` entries crashed the compiler, priorities of 2^31 and over ran first, and a C++ exception leaving a static constructor did not call `std::terminate` (BE-49).
+- `--check-indirect-calls` did not tell vector types apart by lane type, so a call passing `Vector128<long>` to a function taking `Vector128<float>` was not reported (BE-49).
+- A target intrinsic returning a vector, such as `llvm.x86.sse3.ldu.dq`, crashed the compiler under `--vector-lowering=scalar` instead of reporting that it needs the typed lowering (BE-49).
+- The `element.unordered.atomic` forms of `llvm.memcpy`, `llvm.memmove` and `llvm.memset` copied blocks without reading and writing each element in one access; they now do (BE-49).
+- `load atomic` and `store atomic` of `float` and `double` were rejected (BE-49).
 
 ## [0.2.0] - 2026-09-08
 

@@ -33,11 +33,14 @@ internal sealed class CilCompiler(CompilerOptions options)
     // The CLR also refuses a type with more than 65,535 methods (Clang has about 146,000 functions), so internal
     // methods beyond this many (translated functions, thread-local getters, system mode's host wrappers and callback
     // entry points) go to further internal classes, also named Program (in namespaces LlvmNet.Methods<n>). Exports and
-    // the entry methods stay on Program, whose type initializer every entry into the image runs first; the methods are
-    // internal rather than private so they can call one another across these classes.
+    // the entry methods stay on Program, whose type initializer every entry into the image runs first, and take its room
+    // first (ProgramMethods); the methods are internal rather than private so they can call one another across these
+    // classes.
     private const int MethodsPerType = 32768;
+    private const int MethodsInType = 65535;
     private readonly List<TypeBuilder> methodHolders = [];
     private int methodsInHolder;
+    private int programMethods;
     internal HostInterop? Host { get; private set; }
     internal bool TrapMissingArguments => options.TrapMissingArguments;
     internal bool CheckIndirectCalls => options.CheckIndirectCalls;
@@ -47,8 +50,13 @@ internal sealed class CilCompiler(CompilerOptions options)
 
     /// <summary>CIL-level signature text used by --check-indirect-calls; calli compatibility is decided at this level.</summary>
     internal static string CilSignature(Type returnType, IEnumerable<Type> parameters) =>
-        $"{returnType.Name}({string.Join(",", parameters.Select(parameter => parameter.Name))})";
+        $"{CilName(returnType)}({string.Join(",", parameters.Select(CilName))})";
+
+    /// <summary>A type's name with its generic arguments, so that Vector128&lt;float&gt; and Vector128&lt;long&gt; differ (BE-49).</summary>
+    private static string CilName(Type type) => type.IsGenericType
+        ? $"{type.Name[..type.Name.IndexOf('`')]}<{string.Join(",", type.GetGenericArguments().Select(CilName))}>" : type.Name;
     private readonly Dictionary<nint, FieldBuilder> constants = [];
+    private ILGenerator? constantInitializer;
     private readonly List<(MethodBuilder Method, int Offset, Type ReturnType, Type[] Parameters)> indirectCalls = [];
     private TypeBuilder? calliHelper;
     private readonly Dictionary<string, MethodBuilder> calliStubs = [];
@@ -140,13 +148,30 @@ internal sealed class CilCompiler(CompilerOptions options)
     {
         string name = Llvm.Name(function);
         if (IsSetJump(function)) return $"{name} with its jump buffer";
-        MethodInfo? method = Host is not null && Host.IsSystem(function) ? null
-            : Host is not null && HostInterop.Adapter(name) is MethodInfo adapter ? adapter
-            : runtimeExports.TryGetValue(name, out MethodInfo? export) && (options.Runtime != "portable" || MuslVisible(name, export)) ? export : null;
-        if (method is null) return null;
+        if (Host is not null && Host.IsSystem(function)) return null;
+        MethodInfo? adapter = Host is not null ? HostInterop.Adapter(name) : null;
+        MethodInfo? method = adapter
+            ?? (runtimeExports.TryGetValue(name, out MethodInfo? export) && (options.Runtime != "portable" || MuslVisible(name, export)) ? export : null);
+        if (method is null || (adapter is not null ? AdapterSignature(method, signature) : RuntimeSignature(method, signature))) return null;
         Type[] parameters = method.GetParameters().Select(parameter => parameter.ParameterType).ToArray();
-        return Types.Return(Llvm.LLVMGetReturnType(signature)) == method.ReturnType && Types.Parameters(signature).SequenceEqual(parameters)
-            ? null : $"{method.DeclaringType!.Name}.{method.Name} {CilSignature(method.ReturnType, parameters)}";
+        return $"{method.DeclaringType!.Name}.{method.Name} {CilSignature(method.ReturnType, parameters)}";
+    }
+
+    /// <summary>Whether a system-mode adapter takes and returns the CIL types of the LLVM function type, exactly.</summary>
+    private bool AdapterSignature(MethodInfo adapter, nint signature) => Types.Return(Llvm.LLVMGetReturnType(signature)) == adapter.ReturnType &&
+        Types.Parameters(signature).SequenceEqual(adapter.GetParameters().Select(parameter => parameter.ParameterType));
+
+    /// <summary>
+    /// Whether a runtime export, or an export of a library the program references, takes and returns the CIL types of the
+    /// LLVM function type, or vectors that a call reinterprets (<see cref="Reinterpretable"/>). Such a method returns a
+    /// vector as its CIL vector type, not as the bytes translated functions return one as (TypeSystem.Return).
+    /// </summary>
+    private bool RuntimeSignature(MethodInfo method, nint signature)
+    {
+        Type[] parameters = Types.Parameters(signature);
+        ParameterInfo[] actual = method.GetParameters();
+        return Reinterpretable(Types.Map(Llvm.LLVMGetReturnType(signature)), method.ReturnType) && parameters.Length == actual.Length &&
+            parameters.Zip(actual, (value, parameter) => Reinterpretable(value, parameter.ParameterType)).All(match => match);
     }
 
     internal static bool IsSetJump(nint function) => Llvm.LLVMIsAFunction(function) != 0 && Llvm.LLVMIsDeclaration(function) != 0 &&
@@ -306,8 +331,7 @@ internal sealed class CilCompiler(CompilerOptions options)
             return Host.Resolve(function);
         if (Host is not null && HostInterop.Adapter(name) is MethodInfo adapter)
         {
-            if (Types.Return(Llvm.LLVMGetReturnType(signature)) != adapter.ReturnType ||
-                !Types.Parameters(signature).SequenceEqual(adapter.GetParameters().Select(parameter => parameter.ParameterType)))
+            if (!AdapterSignature(adapter, signature))
                 throw new NotSupportedException($"System runtime adapter ABI mismatch for {name}");
             Methods[function] = adapter;
             return adapter;
@@ -318,9 +342,7 @@ internal sealed class CilCompiler(CompilerOptions options)
             return Methods[function] = kernel;
         if (!runtimeExports.TryGetValue(name, out method) || options.Runtime == "portable" && !MuslVisible(name, method))
             throw new NotSupportedException($"Unresolved function: {name}");
-        if (!Reinterpretable(Types.Map(Llvm.LLVMGetReturnType(signature)), method.ReturnType) ||
-            !Types.Parameters(signature).Zip(method.GetParameters().Select(parameter => parameter.ParameterType), Reinterpretable).All(match => match) ||
-            Types.Parameters(signature).Length != method.GetParameters().Length)
+        if (!RuntimeSignature(method, signature))
             throw new NotSupportedException($"Runtime ABI mismatch for {name}: {Llvm.PrintType(signature)}");
         Methods[function] = method;
         return method;
@@ -346,6 +368,7 @@ internal sealed class CilCompiler(CompilerOptions options)
         ModuleBuilder cilModule = assembly.DefineDynamicModule("program");
         Program = cilModule.DefineType("Program", TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed);
         fieldHolders.Add(Program);
+        programMethods = ProgramMethods(module);
         using var types = new TypeSystem(module, cilModule, options.TypedVectors, options.VectorWidth);
         Types = types;
         List<(string Function, string? Reason)> scalarized = [];
@@ -427,15 +450,15 @@ internal sealed class CilCompiler(CompilerOptions options)
             // A library exports its external, default-visibility definitions as public CExport methods (-fvisibility and
             // visibility attributes decide, as for a native library); the rest, and everything in an executable, is private.
             bool exported = options.Library && Llvm.IsExported(function) && (options.EmbeddedExports is null || options.EmbeddedExports.Contains(Llvm.Name(function)));
-            // A library that embeds the C library exports a wrapper that gives the calling .NET thread musl's thread state
-            // on its first call (NativeCallbacks.Enter) and calls the function, which the library's own code calls directly.
-            bool wrapped = exported && options.EmbedLibc;
+            // A library that embeds the C library, or whose function returns a vector of at most 16 bytes, exports a
+            // wrapper (ExportWrapper) of the function, which the library's own code calls directly.
+            bool wrapped = exported && (options.EmbedLibc || Types.ReturnsBytes(Llvm.LLVMGetReturnType(signature)));
             MethodBuilder method;
             try
             {
                 method = (exported && !wrapped ? Program : MethodHolder()).DefineMethod(Llvm.Name(function), (exported && !wrapped ? MethodAttributes.Public : MethodAttributes.Assembly) | MethodAttributes.Static,
                     Types.Return(Llvm.LLVMGetReturnType(signature)), Types.Parameters(signature));
-                if (wrapped) exportWrappers[function] = ExportWrapper(Llvm.Name(function), method, Types.Return(Llvm.LLVMGetReturnType(signature)), Types.Parameters(signature));
+                if (wrapped) exportWrappers[function] = ExportWrapper(Llvm.Name(function), function, method);
             }
             catch (Exception error) { throw CompilationError.InFunction(error, function); }
             if (exported) (wrapped ? exportWrappers[function] : method).SetCustomAttribute(new CustomAttributeBuilder(typeof(CExportAttribute).GetConstructor([typeof(string)])!, [Llvm.Name(function)]));
@@ -443,11 +466,19 @@ internal sealed class CilCompiler(CompilerOptions options)
         }
         for (nint alias = Llvm.LLVMGetFirstGlobalAlias(module); alias != 0; alias = Llvm.LLVMGetNextGlobalAlias(alias))
         {
-            // Library builds export each public alias of an exported function under its own name too.
-            if (options.Library && Methods.TryGetValue(ResolveAlias(alias), out MethodInfo? aliased) && aliased is MethodBuilder builder &&
-                (exportWrappers.GetValueOrDefault(ResolveAlias(alias)) ?? builder) is MethodBuilder export && export.IsPublic && Llvm.IsExported(alias) &&
-                (options.EmbeddedExports is null || options.EmbeddedExports.Contains(Llvm.Name(alias))))
-                export.SetCustomAttribute(new CustomAttributeBuilder(typeof(CExportAttribute).GetConstructor([typeof(string)])!, [Llvm.Name(alias)]));
+            // Library builds export each public alias of a function under its own name too: on the function's export,
+            // or, for a static or hidden function, on a wrapper of the alias's name (BE-49).
+            nint aliasee = ResolveAlias(alias);
+            if (!options.Library || !Llvm.IsExported(alias) || options.EmbeddedExports is not null && !options.EmbeddedExports.Contains(Llvm.Name(alias)) ||
+                !Methods.TryGetValue(aliasee, out MethodInfo? aliased) || aliased is not MethodBuilder builder)
+                continue;
+            MethodBuilder export = exportWrappers.GetValueOrDefault(aliasee) ?? builder;
+            if (!export.IsPublic)
+            {
+                try { export = ExportWrapper(Llvm.Name(alias), aliasee, builder); }
+                catch (Exception error) { throw CompilationError.InFunction(error, aliasee); }
+            }
+            export.SetCustomAttribute(new CustomAttributeBuilder(typeof(CExportAttribute).GetConstructor([typeof(string)])!, [Llvm.Name(alias)]));
         }
         for (nint ifunc = Llvm.LLVMGetFirstGlobalIFunc(module); ifunc != 0; ifunc = Llvm.LLVMGetNextGlobalIFunc(ifunc))
             if (Llvm.LLVMGetFirstUse(ifunc) != 0)
@@ -569,10 +600,34 @@ internal sealed class CilCompiler(CompilerOptions options)
             : throw new InvalidOperationException($"native extension '{extension.Name}': {extension.Assembly} must define one public NativeExtension subclass with a public parameterless constructor, not {providers.Length}.");
     }
 
+    /// <summary>
+    /// How many methods Program holds besides internal ones, at most: its entry and initialization methods and, in a
+    /// library, one public method (the function or its wrapper) per exported definition and one per public alias. Internal
+    /// methods leave Program for further classes once these and they fill <see cref="MethodsPerType"/>, so that a library
+    /// with tens of thousands of exports still loads (BE-49).
+    /// </summary>
+    private int ProgramMethods(nint module)
+    {
+        const int entries = 8;
+        if (!options.Library) return entries;
+        bool exported(nint global) => Llvm.IsExported(global) && (options.EmbeddedExports is null || options.EmbeddedExports.Contains(Llvm.Name(global)));
+        int exports = Llvm.Functions(module).Count(function => Llvm.LLVMIsDeclaration(function) == 0 && exported(function));
+        for (nint alias = Llvm.LLVMGetFirstGlobalAlias(module); alias != 0; alias = Llvm.LLVMGetNextGlobalAlias(alias))
+            if (exported(alias)) exports++;
+        if (entries + exports > MethodsInType)
+            throw new NotSupportedException($"This library exports {exports} functions and aliases, but the CLR allows at most {MethodsInType} methods in one class, " +
+                $"and a library's exports are public methods of its Program class: export at most {MethodsInType - entries} (-fvisibility=hidden and visibility attributes select them).");
+        return entries + exports;
+    }
+
     /// <summary>The class for the next <paramref name="methods"/> internal methods (see <see cref="MethodsPerType"/>).</summary>
     internal TypeBuilder MethodHolder(int methods = 1)
     {
-        if (methodHolders.Count == 0) methodHolders.Add(Program);
+        if (methodHolders.Count == 0)
+        {
+            methodHolders.Add(Program);
+            methodsInHolder = programMethods;
+        }
         if (methodsInHolder + methods > MethodsPerType)
         {
             methodHolders.Add(((ModuleBuilder)Program.Module).DefineType($"LlvmNet.Methods{methodHolders.Count}.Program", TypeAttributes.NotPublic | TypeAttributes.Abstract | TypeAttributes.Sealed));
@@ -616,6 +671,14 @@ internal sealed class CilCompiler(CompilerOptions options)
         {
             field = AddressField($"__constant{constants.Count}", threadLocal: false);
             constants[value] = field;
+            // Registered while the initializer fills the globals: a relocation that reads an aggregate constant from
+            // memory, as a bitcast of a vector constant does under the scalar lowering. The constant is allocated and
+            // filled there, before the relocation reads it; both leave the evaluation stack as they found it (BE-49).
+            if (constantInitializer is ILGenerator il)
+            {
+                AllocateGlobal(il, Llvm.LLVMTypeOf(value), field, 0);
+                InitializeGlobal(il, value, field);
+            }
         }
         return field;
     }
@@ -731,18 +794,25 @@ internal sealed class CilCompiler(CompilerOptions options)
     }
 
     /// <summary>
-    /// The public CExport method of a function that a library embedding the C library exports: it gives a .NET thread
-    /// that has no musl thread state yet one (NativeCallbacks.Enter, a thread-local test on later calls) and calls the
-    /// translated function.
+    /// The public CExport method <paramref name="name"/> of a library's function, or of a public alias of a static or
+    /// hidden one, that calls the translated function. In a library that embeds
+    /// the C library it first gives a .NET thread that has no musl thread state yet one (NativeCallbacks.Enter, a
+    /// thread-local test on later calls). A vector of at most 16 bytes, which translated code returns as its bytes
+    /// (TypeSystem.Return), a type of the library's own, it returns as its CIL vector type, as the runtime's exports
+    /// return vectors, so that a program referencing the library (--cil-reference) resolves and calls it (BE-49).
     /// </summary>
-    private MethodBuilder ExportWrapper(string name, MethodBuilder implementation, Type returnType, Type[] parameters)
+    private MethodBuilder ExportWrapper(string name, nint function, MethodBuilder implementation)
     {
-        MethodBuilder wrapper = Program.DefineMethod(name, MethodAttributes.Public | MethodAttributes.Static, returnType, parameters);
+        nint signature = Llvm.LLVMGlobalGetValueType(function);
+        nint returnType = Llvm.LLVMGetReturnType(signature);
+        Type[] parameters = Types.Parameters(signature);
+        MethodBuilder wrapper = Program.DefineMethod(name, MethodAttributes.Public | MethodAttributes.Static, Types.Map(returnType), parameters);
         ILGenerator il = wrapper.GetILGenerator();
-        il.Emit(OpCodes.Call, typeof(NativeCallbacks).GetMethod(nameof(NativeCallbacks.Enter))!);
+        if (options.EmbedLibc) il.Emit(OpCodes.Call, typeof(NativeCallbacks).GetMethod(nameof(NativeCallbacks.Enter))!);
         for (int index = 0; index < parameters.Length; index++)
             il.Emit(OpCodes.Ldarg, (short)index);
         il.Emit(OpCodes.Call, implementation);
+        if (Types.ReturnsBytes(returnType)) new ValueEmitter(this, il).Vectors.FromBoundary(returnType);
         il.Emit(OpCodes.Ret);
         return wrapper;
     }
@@ -874,18 +944,21 @@ internal sealed class CilCompiler(CompilerOptions options)
                 il.Emit(OpCodes.Stsfld, field);
             }
             else
-                Allocate(Llvm.LLVMGlobalGetValueType(global), field, checked((int)Llvm.LLVMGetAlignment(global)));
+                AllocateGlobal(il, Llvm.LLVMGlobalGetValueType(global), field, checked((int)Llvm.LLVMGetAlignment(global)));
         }
-        foreach ((nint value, FieldBuilder field) in constants)
-            Allocate(Llvm.LLVMTypeOf(value), field, 0);
+        nint[] registered = [.. constants.Keys];
+        foreach (nint value in registered)
+            AllocateGlobal(il, Llvm.LLVMTypeOf(value), constants[value], 0);
+        constantInitializer = il;
         foreach ((nint global, FieldBuilder field) in Globals)
             if (Llvm.LLVMGetInitializer(global) != 0 && !ThreadGlobals.ContainsKey(global))
             {
                 try { InitializeGlobal(il, Llvm.LLVMGetInitializer(global), field); }
                 catch (Exception error) { throw CompilationError.InGlobal(error, global); }
             }
-        foreach ((nint value, FieldBuilder field) in constants)
-            InitializeGlobal(il, value, field);
+        foreach (nint value in registered)
+            InitializeGlobal(il, value, constants[value]);
+        constantInitializer = null;
         // Before any translated code runs, so pointers taken anywhere resolve to their methods (PF-13).
         foreach ((nint function, (MethodInfo identity, MethodInfo target)) in AddressTaken)
         {
@@ -910,6 +983,9 @@ internal sealed class CilCompiler(CompilerOptions options)
         else if (libcMain == 0) il.Emit(OpCodes.Call, constructors);
         il.Emit(OpCodes.Ret);
         ILGenerator lifecycle = constructors.GetILGenerator();
+        // A C++ exception that leaves a constructor calls std::terminate, as natively, where no handler is above the
+        // constructors (BE-49).
+        Label constructed = lifecycle.BeginExceptionBlock();
         foreach (nint function in LifecycleFunctions("llvm.global_dtors"))
         {
             MethodInfo destructor = ResolveFunction(function);
@@ -930,6 +1006,9 @@ internal sealed class CilCompiler(CompilerOptions options)
             lifecycle.Emit(OpCodes.Call, constructor);
             if (constructor.ReturnType != typeof(void)) lifecycle.Emit(OpCodes.Pop);
         }
+        lifecycle.Emit(OpCodes.Leave, constructed);
+        EmitUncaughtTerminate(lifecycle, constructed);
+        lifecycle.EndExceptionBlock();
         lifecycle.Emit(OpCodes.Ret);
 
         IEnumerable<nint> LifecycleFunctions(string name)
@@ -938,27 +1017,31 @@ internal sealed class CilCompiler(CompilerOptions options)
             if (global == 0)
                 return [];
             nint initializer = Llvm.LLVMGetInitializer(global);
-            List<(long Priority, nint Function)> functions = [];
+            List<(ulong Priority, nint Function)> functions = [];
             for (uint index = 0; index < Types.ElementCount(Llvm.LLVMTypeOf(initializer)); index++)
             {
                 nint entry = Llvm.LLVMGetAggregateElement(initializer, index);
-                nint function = Llvm.LLVMGetAggregateElement(entry, 1);
-                if (Llvm.LLVMIsNull(function) != 0)
+                nint function = ResolveAlias(Llvm.LLVMGetAggregateElement(entry, 1));
+                // A null entry runs nothing, nor does an undefined one, whose call would be undefined behavior.
+                if (Llvm.LLVMIsNull(function) != 0 || Llvm.LLVMIsUndef(function) != 0 || Llvm.LLVMIsPoison(function) != 0)
                     continue;
-                if (Llvm.LLVMCountParams(function) != 0 || name == "llvm.global_dtors" && Types.Map(Llvm.LLVMGetReturnType(Llvm.LLVMGlobalGetValueType(function))) != typeof(void))
-                    throw new NotSupportedException($"Unsupported global constructor/destructor signature: {Llvm.Name(function)}");
-                functions.Add((Llvm.LLVMConstIntGetSExtValue(Llvm.LLVMGetAggregateElement(entry, 0)), function));
+                if (Llvm.LLVMIsAFunction(function) == 0 || Llvm.LLVMCountParams(function) != 0 ||
+                    name == "llvm.global_dtors" && Types.Map(Llvm.LLVMGetReturnType(Llvm.LLVMGlobalGetValueType(function))) != typeof(void))
+                    throw new NotSupportedException($"Unsupported global constructor/destructor: {Llvm.Print(Llvm.LLVMGetAggregateElement(entry, 1))}");
+                // An unsigned i32 priority, of which native code counts at most 65535, the default's (AsmPrinter's
+                // getLimitedValue): higher ones run among the default's entries, in their order (BE-49).
+                functions.Add((Math.Min(unchecked((uint)Llvm.LLVMConstIntGetSExtValue(Llvm.LLVMGetAggregateElement(entry, 0))), 65535UL), function));
             }
             return functions.OrderBy(item => item.Priority).Select(item => item.Function);
         }
+    }
 
-        void Allocate(nint type, FieldBuilder field, int alignment)
-        {
-            il.Emit(OpCodes.Ldc_I8, Types.Size(type));
-            il.Emit(OpCodes.Ldc_I4, Math.Max(alignment, Types.Alignment(type)));
-            il.Emit(OpCodes.Call, typeof(Memory).GetMethod(nameof(Memory.AllocateGlobal))!);
-            il.Emit(OpCodes.Stsfld, field);
-        }
+    private void AllocateGlobal(ILGenerator il, nint type, FieldBuilder field, int alignment)
+    {
+        il.Emit(OpCodes.Ldc_I8, Types.Size(type));
+        il.Emit(OpCodes.Ldc_I4, Math.Max(alignment, Types.Alignment(type)));
+        il.Emit(OpCodes.Call, typeof(Memory).GetMethod(nameof(Memory.AllocateGlobal))!);
+        il.Emit(OpCodes.Stsfld, field);
     }
 
     private void InitializeGlobal(ILGenerator il, nint value, FieldBuilder field)

@@ -5,7 +5,8 @@ type, for tests/many-functions.sh. Usage: many-functions.py <count> <program.c> 
 Function f<i> calls f<i-1> unless i is a multiple of 8, so calls cross every boundary between the classes the backend
 spreads functions over; all of them are reached through a table of function pointers, count their calls in a
 thread-local variable and read an initialized global. The program's last functions call the C library: printf, and
-qsort with a callback."""
+qsort with a callback. The library exports every odd-numbered function, more exports than Program has room for beside
+half of its internal methods (BE-49), and the consumer calls the last one too."""
 import sys
 
 library = sys.argv[1] == '--library'
@@ -19,7 +20,8 @@ def functions(out):
     out.write('static const unsigned char salt[256] = {%s};\n' % ', '.join(str((i * 167 + 13) & 255) for i in range(256)))
     for i in range(count):
         body = f'f{i - 1}(x ^ {i}ul)' if i % 8 else 'x * 31ul'
-        out.write(f'__attribute__((noinline)) static unsigned long f{i}(unsigned long x) '
+        linkage = '__attribute__((noinline, visibility("default")))' if library and i % 2 else '__attribute__((noinline)) static'
+        out.write(f'{linkage} unsigned long f{i}(unsigned long x) '
                   f'{{ calls++; return {body} + salt[{i & 255}]; }}\n')
     out.write('static const step table[%d] = {%s};\n' % (count, ', '.join(f'f{i}' for i in range(count))))
     out.write('static unsigned long sum_all(void) {\n'
@@ -34,8 +36,9 @@ if library:
         functions(out)
         out.write('__attribute__((visibility("default"))) unsigned long many_sum(void) { return sum_all() ^ calls; }\n')
     with open(args[2], 'w') as out:
-        out.write('#include <stdio.h>\nunsigned long many_sum(void);\n'
-                  'int main(void) { printf("%lu\\n", many_sum()); return 0; }\n')
+        last = count - 1 if (count - 1) % 2 else count - 2
+        out.write(f'#include <stdio.h>\nunsigned long many_sum(void);\nunsigned long f{last}(unsigned long);\n'
+                  f'int main(void) {{ printf("%lu\\n", many_sum()); printf("%lu\\n", f{last}(5)); return 0; }}\n')
 else:
     with open(args[1], 'w') as out:
         out.write('#include <stdio.h>\n#include <stdlib.h>\n')

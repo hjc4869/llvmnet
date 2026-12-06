@@ -773,10 +773,24 @@ internal sealed class FunctionEmitter : ValueEmitter
         Il.Emit(OpCodes.Stloc, copy);
         Il.Emit(OpCodes.Ldloca, copy);
         Il.Emit(OpCodes.Conv_I);
-        Load(Llvm.LLVMGetOperand(value, insert ? 2u : 1u));
+        // The lane index, of any width, unsigned; one out of range gives poison (LangRef), and lane 0 keeps the access
+        // inside the copy, as native code clamps the index (review 1.44). Clang marks every function optnone at -O0,
+        // which the scalarizer leaves alone, so variable indices reach here with --vector-lowering=scalar.
+        nint position = Llvm.LLVMGetOperand(value, insert ? 2u : 1u);
+        Load(position);
+        if (TypeSystem.Width(Llvm.LLVMTypeOf(position)) > 64) Il.Emit(OpCodes.Call, typeof(WideInteger).GetMethod(nameof(WideInteger.Low))!);
+        Il.Emit(OpCodes.Conv_U8);
+        LocalBuilder index = Scratch(typeof(ulong));
+        Il.Emit(OpCodes.Stloc, index);
+        Il.Emit(OpCodes.Ldloc, index);
+        Il.Emit(OpCodes.Ldloc, index);
+        Il.Emit(OpCodes.Ldc_I8, (long)Llvm.LLVMGetVectorSize(vectorType));
+        Il.Emit(OpCodes.Clt_Un);
+        Il.Emit(OpCodes.Conv_U8);
+        Il.Emit(OpCodes.Neg);
+        Il.Emit(OpCodes.And);
         if (width > 0 && width is not (8 or 16 or 32 or 64 or 128))
         {
-            Il.Emit(OpCodes.Conv_I8);
             if (insert)
             {
                 Load(Llvm.LLVMGetOperand(value, 1));
@@ -1013,9 +1027,13 @@ internal sealed class FunctionEmitter : ValueEmitter
     private void Atomic(nint instruction, int opcode)
     {
         nint type = opcode == 27 ? Llvm.LLVMTypeOf(instruction) : Llvm.LLVMTypeOf(Llvm.LLVMGetOperand(instruction, opcode == 28 ? 0u : 1u));
+        if (TypeSystem.Kind(type) is 2 or 3 && opcode is 27 or 28)
+        {
+            FloatingAtomic(instruction, opcode, type);
+            return;
+        }
         if (TypeSystem.Kind(type) is 2 or 3)
         {
-            if (opcode != 57) throw new NotSupportedException($"Floating atomic opcode {opcode}");
             int operation = Llvm.LLVMGetAtomicRMWBinOp(instruction);
             if (operation is not (0 or 11 or 12 or 13 or 14)) throw new NotSupportedException($"Floating atomic RMW operation {operation}");
             Load(Llvm.LLVMGetOperand(instruction, 0));
@@ -1098,6 +1116,28 @@ internal sealed class FunctionEmitter : ValueEmitter
         Normalize(type);
         if (opcode == 56)
             CompareExchangeResult(instruction, type);
+    }
+
+    /// <summary>
+    /// load atomic and store atomic of a float or double, which Clang writes as integer atomics but LangRef allows: they
+    /// go through the integer of the type's width, as LLVM's AtomicExpand lowers them (BE-49). (cmpxchg takes integers
+    /// and pointers only.)
+    /// </summary>
+    private void FloatingAtomic(nint instruction, int opcode, nint type)
+    {
+        bool single = TypeSystem.Kind(type) == 2;
+        Load(Llvm.LLVMGetOperand(instruction, opcode == 28 ? 1u : 0u));
+        if (opcode == 28)
+        {
+            Load(Llvm.LLVMGetOperand(instruction, 0));
+            Il.Emit(OpCodes.Call, typeof(BitConverter).GetMethod(single ? nameof(BitConverter.SingleToInt32Bits) : nameof(BitConverter.DoubleToInt64Bits))!);
+            if (single) Il.Emit(OpCodes.Conv_I8);
+        }
+        Il.Emit(OpCodes.Ldc_I4, single ? 32 : 64);
+        Il.Emit(OpCodes.Call, typeof(Atomics).GetMethod(opcode == 27 ? nameof(Atomics.Load) : nameof(Atomics.Store))!);
+        if (opcode == 28) return;
+        if (single) Il.Emit(OpCodes.Conv_I4);
+        Il.Emit(OpCodes.Call, typeof(BitConverter).GetMethod(single ? nameof(BitConverter.Int32BitsToSingle) : nameof(BitConverter.Int64BitsToDouble))!);
     }
 
     /// <summary>The { previous, success } pair of a cmpxchg from the previous value on the stack.</summary>
@@ -1214,31 +1254,48 @@ internal sealed class FunctionEmitter : ValueEmitter
         Il.Emit(OpCodes.Ldloca, result);
         Il.Emit(OpCodes.Conv_I);
         Offset(Types.Offset(type, 1));
+        // The clauses in their order, as the personality tries them (review 1.41): a run of catch clauses is one
+        // Selector call, the type id of the first that matches; a filter is a Filter call, negative when the exception
+        // violates it. The first nonzero result is the selector; with none, it is 0 (a cleanup).
         uint count = Llvm.LLVMGetNumClauses(instruction);
         nint[] clauses = Enumerable.Range(0, checked((int)count)).Select(index => Llvm.LLVMGetClause(instruction, (uint)index)).ToArray();
-        nint[] catches = clauses.Where(clause => TypeSystem.Kind(Llvm.LLVMTypeOf(clause)) == 12).ToArray();
-        Il.Emit(OpCodes.Ldloc, currentException);
-        Il.Emit(OpCodes.Ldc_I4, catches.Length);
-        Il.Emit(OpCodes.Newarr, typeof(nint));
-        for (int index = 0; index < catches.Length; index++)
-        {
-            Il.Emit(OpCodes.Dup);
-            Il.Emit(OpCodes.Ldc_I4, index);
-            Load(catches[index]);
-            Il.Emit(OpCodes.Stelem_I);
-        }
-        Il.Emit(OpCodes.Call, typeof(Cxx).GetMethod(nameof(Cxx.Selector))!);
         LocalBuilder selector = Il.DeclareLocal(typeof(int));
-        Il.Emit(OpCodes.Stloc, selector);
         Label selected = Il.DefineLabel();
-        foreach (nint clause in clauses.Where(clause => TypeSystem.Kind(Llvm.LLVMTypeOf(clause)) != 12))
+        if (clauses.Length == 0)
         {
+            Il.Emit(OpCodes.Ldc_I4_0);
+            Il.Emit(OpCodes.Stloc, selector);
+        }
+        for (int start = 0; start < clauses.Length;)
+        {
+            if (start > 0)
+            {
+                Il.Emit(OpCodes.Ldloc, selector);
+                Il.Emit(OpCodes.Brtrue, selected);
+            }
+            Il.Emit(OpCodes.Ldloc, currentException);
+            if (TypeSystem.Kind(Llvm.LLVMTypeOf(clauses[start])) == 12)
+            {
+                int end = start;
+                while (end < clauses.Length && TypeSystem.Kind(Llvm.LLVMTypeOf(clauses[end])) == 12) end++;
+                Il.Emit(OpCodes.Ldc_I4, end - start);
+                Il.Emit(OpCodes.Newarr, typeof(nint));
+                for (int index = start; index < end; index++)
+                {
+                    Il.Emit(OpCodes.Dup);
+                    Il.Emit(OpCodes.Ldc_I4, index - start);
+                    Load(clauses[index]);
+                    Il.Emit(OpCodes.Stelem_I);
+                }
+                Il.Emit(OpCodes.Call, typeof(Cxx).GetMethod(nameof(Cxx.Selector))!);
+                Il.Emit(OpCodes.Stloc, selector);
+                start = end;
+                continue;
+            }
+            nint clause = clauses[start++];
             nint filterType = Llvm.LLVMTypeOf(clause);
             if (TypeSystem.Kind(filterType) != 11 || TypeSystem.Kind(Llvm.LLVMGetElementType(filterType)) != 12)
                 throw new NotSupportedException($"Unsupported C++ exception filter: {Llvm.Print(clause)}");
-            Il.Emit(OpCodes.Ldloc, selector);
-            Il.Emit(OpCodes.Brtrue, selected);
-            Il.Emit(OpCodes.Ldloc, currentException);
             int length = checked((int)Llvm.LLVMGetArrayLength2(filterType));
             Il.Emit(OpCodes.Ldc_I4, length);
             Il.Emit(OpCodes.Newarr, typeof(nint));
@@ -1460,7 +1517,7 @@ internal sealed class FunctionEmitter : ValueEmitter
                 >= 8 and <= 25 or 29 or >= 30 and <= 41 or 60 or 69 => Scalar(Llvm.LLVMTypeOf(user)) && Operands(user),
                 27 => PlainMemory(user, Llvm.LLVMTypeOf(user)),
                 28 => PlainMemory(user, Llvm.LLVMTypeOf(Llvm.LLVMGetOperand(user, 0))),
-                1 => Llvm.LLVMGetNumOperands(user) == 1 && Scalar(Llvm.LLVMTypeOf(Llvm.LLVMGetOperand(user, 0))) && !Types.ReturnsBytes(Llvm.LLVMTypeOf(Llvm.LLVMGetOperand(user, 0))),
+                1 => Llvm.LLVMGetNumOperands(user) == 1 && Scalar(Llvm.LLVMTypeOf(Llvm.LLVMGetOperand(user, 0))),
                 _ => false
             };
         }
@@ -1484,7 +1541,8 @@ internal sealed class FunctionEmitter : ValueEmitter
     /// operands of a comparison, a shuffle or an insertelement where those are used (Order, LoadMask, SplatScalar, a
     /// chain of insertelements built at its end), so they count as used there too, as do the operands of a value
     /// computed where it is used (ChooseUseSiteValues), which gets no local, and the values a vector lowering reads
-    /// besides its operands (VectorEmitter.Reads: a widening add's narrow operands). Only functions of more than 512
+    /// besides its operands (VectorEmitter.Reads: a widening add's narrow operands); <see cref="Reads"/> lists them all.
+    /// Only functions of more than 512
     /// values share: RyuJIT allocates registers per local, so values sharing one share an allocation, which added
     /// moves to small hot loops (heapsort and lpbench 10 to 15% slower). A function with setjmp keeps a local for
     /// each value, as the jump dispatch re-enters the body at its call sites.
@@ -1538,23 +1596,18 @@ internal sealed class FunctionEmitter : ValueEmitter
         }
         // Uses in another block than the definition's are the ones liveness carries between blocks.
         var uses = new List<(int Value, int Block)>();
+        var reads = new List<nint>();
         var seen = new HashSet<nint>();
-        void Use(nint operand, int block, int at)
+        void Use(int block, int at)
         {
-            if (atUse.Contains(operand))
+            foreach (nint read in reads)
             {
-                for (int index = 0; index < Llvm.LLVMGetNumOperands(operand); index++)
-                    Use(Llvm.LLVMGetOperand(operand, (uint)index), block, at);
-                return;
+                if (!valueIndex.TryGetValue(read, out int value)) continue;
+                Extend(value, at);
+                if (block != home[value]) uses.Add((value, block));
+                if (coalescing[value])
+                    lastUse[(value, block)] = lastUse.TryGetValue((value, block), out int last) ? Math.Max(last, at) : at;
             }
-            if (!valueIndex.TryGetValue(operand, out int value)) return;
-            Extend(value, at);
-            if (block != home[value]) uses.Add((value, block));
-            if (coalescing[value])
-                lastUse[(value, block)] = lastUse.TryGetValue((value, block), out int last) ? Math.Max(last, at) : at;
-            if (Llvm.LLVMGetInstructionOpcode(operand) is 42 or 43 or 51 or 52 && seen.Add(operand))
-                for (int index = 0; index < Llvm.LLVMGetNumOperands(operand); index++)
-                    Use(Llvm.LLVMGetOperand(operand, (uint)index), block, at);
         }
         int[][] successors = new int[blocks.Length][];
         for (int block = 0; block < blocks.Length; block++)
@@ -1572,17 +1625,18 @@ internal sealed class FunctionEmitter : ValueEmitter
                         // The predecessor's edge loads the incoming value and stores the phi's local.
                         int from = blockIndex[Llvm.LLVMGetIncomingBlock(instruction, index)];
                         Extend(phi, end[from]);
+                        reads.Clear();
                         seen.Clear();
-                        Use(Llvm.LLVMGetIncomingValue(instruction, index), from, end[from]);
+                        Reads(Llvm.LLVMGetIncomingValue(instruction, index), seen, reads);
+                        Use(from, end[from]);
                     }
                 }
                 else if (!atUse.Contains(instruction))
                 {
+                    reads.Clear();
                     seen.Clear();
-                    for (int index = 0; index < Llvm.LLVMGetNumOperands(instruction); index++)
-                        Use(Llvm.LLVMGetOperand(instruction, (uint)index), block, at);
-                    if (Types.Vector(Llvm.LLVMTypeOf(instruction)) is not null)
-                        foreach (nint read in Vectors.Reads(instruction)) Use(read, block, at);
+                    InstructionReads(instruction, seen, reads);
+                    Use(block, at);
                 }
                 at++;
             }
@@ -1620,11 +1674,14 @@ internal sealed class FunctionEmitter : ValueEmitter
                 }
             }
         }
+        // Only the set bits: a value is live in few of a large function's blocks (BE-49).
         for (int block = 0; block < blocks.Length; block++)
-            for (int index = 0; index < global.Length; index++)
+            for (int word = 0; word < words; word++)
             {
-                if ((liveIn[block][index >> 6] & 1UL << index) != 0) Extend(global[index], start[block]);
-                if ((liveOut[block][index >> 6] & 1UL << index) != 0) Extend(global[index], end[block]);
+                for (ulong bits = liveIn[block][word]; bits != 0; bits &= bits - 1)
+                    Extend(global[word * 64 + System.Numerics.BitOperations.TrailingZeroCount(bits)], start[block]);
+                for (ulong bits = liveOut[block][word]; bits != 0; bits &= bits - 1)
+                    Extend(global[word * 64 + System.Numerics.BitOperations.TrailingZeroCount(bits)], end[block]);
             }
         // Where each phi and copied value is live: in each block it is defined in or live into, from its definition
         // (a phi's at the block's start) or the block's start to its last use there or the block's end, as sorted
@@ -1635,6 +1692,8 @@ internal sealed class FunctionEmitter : ValueEmitter
         var segments = new List<(int From, int To)>?[values.Count];
         for (int value = 0; value < values.Count; value++)
             if (coalescing[value]) segments[value] = [];
+        bool[] isPhi = new bool[values.Count];
+        foreach (int phi in phis) isPhi[phi] = true;
         int segmentIndex = 0;
         for (int block = 0; block < blocks.Length; block++)
         {
@@ -1642,7 +1701,7 @@ internal sealed class FunctionEmitter : ValueEmitter
             {
                 if (!coalescing[segmentIndex]) continue;
                 bool liveAfter = bit.TryGetValue(segmentIndex, out int index) && (liveOut[block][index >> 6] & 1UL << index) != 0;
-                int from = 2 * definition[segmentIndex] + (isPhiValue(segmentIndex) || !ReadsBeforeWriting(values[segmentIndex]) ? 0 : 1);
+                int from = 2 * definition[segmentIndex] + (isPhi[segmentIndex] || !ReadsBeforeWriting(values[segmentIndex]) ? 0 : 1);
                 int through = lastUse.TryGetValue((segmentIndex, block), out int at) ? Math.Max(2 * at, from) : from;
                 segments[segmentIndex]!.Add((from, liveAfter ? 2 * end[block] + 1 : through));
             }
@@ -1656,7 +1715,6 @@ internal sealed class FunctionEmitter : ValueEmitter
                     segments[value]!.Add((2 * start[block], liveAfter || !lastUse.TryGetValue((value, block), out int at) ? 2 * end[block] + 1 : 2 * at));
                 }
         }
-        bool isPhiValue(int value) => Llvm.LLVMGetInstructionOpcode(values[value]) == 44;
         // A phi joins the class of a value it copies, as LLVM's register coalescer joins a copy's intervals, when no
         // member of one class is live where a member of the other is (SSA interference); a class then has one local
         // and its edge copies are not emitted. An edge loads every value it copies before it stores any phi, so a
@@ -1672,8 +1730,6 @@ internal sealed class FunctionEmitter : ValueEmitter
         // Copies of phis go first: a dispatch loop forwards its values through chains of phis, which one class can
         // take whole, and a value computed from a phi of the chain (an induction variable's next value), joined first,
         // would keep the chain apart.
-        bool[] isPhi = new bool[values.Count];
-        foreach (int phi in phis) isPhi[phi] = true;
         foreach (bool forwarding in (bool[])[true, false])
             foreach (int phi in phis)
                 for (uint index = 0; index < Llvm.LLVMCountIncoming(values[phi]); index++)
@@ -1746,16 +1802,90 @@ internal sealed class FunctionEmitter : ValueEmitter
         }
     }
 
+    /// <summary>
+    /// Adds to <paramref name="reads"/> the values the emitter reads where an instruction is emitted: its operands
+    /// (<see cref="Reads(nint, HashSet{nint}, List{nint})"/>) and the values its vector lowering reads besides them
+    /// (VectorEmitter.Reads). The local allocators keep a value's local until the last of these (review 1.40).
+    /// </summary>
+    private void InstructionReads(nint instruction, HashSet<nint> seen, List<nint> reads)
+    {
+        for (int index = 0; index < Llvm.LLVMGetNumOperands(instruction); index++)
+            Reads(Llvm.LLVMGetOperand(instruction, (uint)index), seen, reads);
+        if (Types.Vector(Llvm.LLVMTypeOf(instruction)) is not null)
+            foreach (nint read in Vectors.Reads(instruction)) Reads(read, seen, reads);
+    }
+
+    /// <summary>
+    /// Adds to <paramref name="reads"/> the instruction values an operand reads where it is used: the operand itself,
+    /// or the operands of one computed at its use (ChooseUseSiteValues, FrameSlots), which has no local; and the
+    /// operands of a comparison, an insertelement or a shufflevector operand, which a select (Order, LessMask), the last
+    /// insertelement of a chain (VectorEmitter.Insert) and a splat (SplatScalar) read again there.
+    /// </summary>
+    private void Reads(nint operand, HashSet<nint> seen, List<nint> reads)
+    {
+        if (atUse.Contains(operand))
+        {
+            for (int index = 0; index < Llvm.LLVMGetNumOperands(operand); index++)
+                Reads(Llvm.LLVMGetOperand(operand, (uint)index), seen, reads);
+            return;
+        }
+        if (Llvm.LLVMIsAInstruction(operand) == 0) return;
+        reads.Add(operand);
+        if (Llvm.LLVMGetInstructionOpcode(operand) is 42 or 43 or 51 or 52 && seen.Add(operand))
+            for (int index = 0; index < Llvm.LLVMGetNumOperands(operand); index++)
+                Reads(Llvm.LLVMGetOperand(operand, (uint)index), seen, reads);
+    }
+
+    /// <summary>
+    /// Gives each instruction value a local of its own, or with <paramref name="reuse"/> (functions of more than 32,768
+    /// values, which <see cref="ShareFunctionLocals"/> would take too long for) recycles the local of a primitive value
+    /// read only in its own block after its last read there (<see cref="InstructionReads"/>), and keeps each other
+    /// primitive value in an array element.
+    /// </summary>
     private void AllocateFunctionLocals(bool reuse)
     {
         var available = new Dictionary<Type, Stack<LocalBuilder>>();
         var arrays = new Dictionary<Type, (LocalBuilder Array, LocalBuilder Temporary, int Count)>();
+        // Where each instruction is, and the position of its last read in its own block; -1 when a phi or another block
+        // reads it.
+        var positions = new Dictionary<nint, (nint Block, int Position)>();
+        var lastRead = new Dictionary<nint, int>();
+        if (reuse)
+        {
+            foreach (nint block in Llvm.Blocks(function))
+            {
+                int index = 0;
+                foreach (nint instruction in Llvm.Instructions(block)) positions.Add(instruction, (block, index++));
+            }
+            var reads = new List<nint>();
+            var seen = new HashSet<nint>();
+            foreach (nint block in Llvm.Blocks(function))
+            {
+                int index = 0;
+                foreach (nint instruction in Llvm.Instructions(block))
+                {
+                    int at = index++;
+                    if (atUse.Contains(instruction)) continue;
+                    reads.Clear();
+                    seen.Clear();
+                    bool phi = Llvm.LLVMGetInstructionOpcode(instruction) == 44;
+                    if (phi)
+                        for (uint incoming = 0; incoming < Llvm.LLVMCountIncoming(instruction); incoming++)
+                            Reads(Llvm.LLVMGetIncomingValue(instruction, incoming), seen, reads);
+                    else
+                        InstructionReads(instruction, seen, reads);
+                    foreach (nint read in reads)
+                    {
+                        if (!positions.TryGetValue(read, out var defined)) continue;
+                        bool local = !phi && defined.Block == block && defined.Position < at;
+                        lastRead[read] = !local || lastRead.TryGetValue(read, out int last) && last < 0 ? -1 : Math.Max(at, lastRead.GetValueOrDefault(read));
+                    }
+                }
+            }
+        }
         foreach (nint block in Llvm.Blocks(function))
         {
             nint[] instructions = Llvm.Instructions(block).ToArray();
-            var positions = new Dictionary<nint, int>();
-            if (reuse)
-                for (int index = 0; index < instructions.Length; index++) positions.Add(instructions[index], index);
             var expired = new Dictionary<int, List<LocalBuilder>>();
             for (int index = 0; index < instructions.Length; index++)
             {
@@ -1767,19 +1897,7 @@ internal sealed class FunctionEmitter : ValueEmitter
                 Type managed = Types.Map(type);
                 int lastUse = -1;
                 if (reuse && managed.IsPrimitive && Llvm.LLVMGetInstructionOpcode(instruction) != 44)
-                {
-                    lastUse = index;
-                    for (nint use = Llvm.LLVMGetFirstUse(instruction); use != 0; use = Llvm.LLVMGetNextUse(use))
-                    {
-                        nint user = Llvm.LLVMGetUser(use);
-                        if (!positions.TryGetValue(user, out int position) || position <= index || Llvm.LLVMGetInstructionOpcode(user) == 44)
-                        {
-                            lastUse = -1;
-                            break;
-                        }
-                        lastUse = Math.Max(lastUse, position);
-                    }
-                }
+                    lastUse = lastRead.TryGetValue(instruction, out int last) ? last : index;
                 if (reuse && managed.IsPrimitive && lastUse < 0)
                 {
                     if (!arrays.TryGetValue(managed, out var arrayStorage))
@@ -2119,8 +2237,6 @@ internal sealed class FunctionEmitter : ValueEmitter
             Il.Emit(OpCodes.Call, callee);
         else if (Llvm.LLVMIsAFunction(target) != 0)
             Il.Emit(OpCodes.Call, Compiler.ResolveFunction(target));
-        else if (Llvm.LLVMIsAInlineAsm(target) != 0)
-            throw new NotSupportedException("Inline assembly is not supported; " + InlineAssemblyAdvice);
         else
         {
             Load(target);
@@ -2143,38 +2259,7 @@ internal sealed class FunctionEmitter : ValueEmitter
                 ManagedCalli(Types.Return(Llvm.LLVMGetReturnType(signature)), Types.Parameters(signature));
                 Il.Emit(OpCodes.Br, complete);
                 Il.MarkLabel(native);
-                Type returnType = Types.Return(Llvm.LLVMGetReturnType(signature));
-                Type[] parameters = Types.Parameters(signature);
-                bool scalar(Type type) => type == typeof(void) || type == typeof(int) || type == typeof(long) || type == typeof(nint) || type == typeof(float) || type == typeof(double);
-                if (!scalar(returnType) || parameters.Any(type => !scalar(type)))
-                {
-                    for (int index = 0; index <= parameters.Length; index++) Il.Emit(OpCodes.Pop);
-                    Il.Emit(OpCodes.Ldstr, "Indirect native aggregate calls are not supported; compile the callback to bitcode.");
-                    Il.Emit(OpCodes.Newobj, typeof(NotSupportedException).GetConstructor([typeof(string)])!);
-                    Il.Emit(OpCodes.Throw);
-                }
-                else
-                {
-                    // Native code expects a narrow integer argument extended to 32 bits as its signext or zeroext attribute
-                    // says, and leaves the upper bits of a narrow result undefined, while llvmnet keeps narrow integers
-                    // zero-extended: the arguments are loaded again, extended, and the result is masked.
-                    if (Enumerable.Range(0, parameters.Length).Any(index => NarrowInteger(Llvm.LLVMTypeOf(Llvm.LLVMGetOperand(instruction, (uint)index)))))
-                    {
-                        for (int index = 0; index <= parameters.Length; index++) Il.Emit(OpCodes.Pop);
-                        uint signext = Llvm.LLVMGetEnumAttributeKindForName("signext", 7);
-                        for (uint index = 0; index < parameters.Length; index++)
-                        {
-                            nint argument = Llvm.LLVMGetOperand(instruction, index);
-                            Load(argument);
-                            if (!NarrowInteger(Llvm.LLVMTypeOf(argument))) continue;
-                            if (Llvm.LLVMGetCallSiteEnumAttribute(instruction, index + 1, signext) != 0) SignExtend(Llvm.LLVMTypeOf(argument));
-                            else Normalize(Llvm.LLVMTypeOf(argument));
-                        }
-                        Load(target);
-                    }
-                    Il.EmitCalli(OpCodes.Calli, System.Runtime.InteropServices.CallingConvention.Cdecl, returnType, parameters);
-                    if (NarrowInteger(Llvm.LLVMGetReturnType(signature))) Normalize(Llvm.LLVMGetReturnType(signature));
-                }
+                NativeIndirectCall(instruction, target);
                 Il.MarkLabel(complete);
             }
         }
@@ -2210,7 +2295,8 @@ internal sealed class FunctionEmitter : ValueEmitter
     /// caller's frame, forwarded variadic arguments, and calls through a prototype other than the callee's. Windows x64
     /// also passes 16-byte values (vectors, long double, i128) by reference, so there NativeAOT makes a call with one an
     /// ordinary call; Skia's skcms passes &lt;4 x float&gt;. Returns false for the calls made as ordinary calls: an
-    /// undefined weak callee, which traps, and in system mode a native callee.
+    /// undefined weak callee, which traps, in system mode a native callee, and a managed callee of another CIL signature
+    /// (a runtime export or a referenced library's export that returns a vector).
     /// </summary>
     private bool MustTailCall(nint instruction)
     {
@@ -2228,6 +2314,13 @@ internal sealed class FunctionEmitter : ValueEmitter
             throw new NotSupportedException($"musttail call to {name}: calls that forward variadic arguments cannot be tail calls.");
         if (direct && signature != Llvm.LLVMGlobalGetValueType(target))
             throw new NotSupportedException($"musttail call to {name} through another prototype: {Llvm.PrintType(signature)} versus {Llvm.PrintType(Llvm.LLVMGlobalGetValueType(target))}");
+        // A runtime export or an export of a referenced library returns a vector as its CIL vector type, not as the bytes
+        // this method returns, and may take vectors of other lanes: a tail. call needs the same CIL signature, so such a
+        // call is an ordinary one, a frame that ends the chain.
+        if (direct && (Compiler.Methods.TryGetValue(target, out MethodInfo? resolved) ? resolved : Compiler.ResolveFunction(target)) is MethodInfo callee &&
+            callee is not MethodBuilder && (callee.ReturnType != method.ReturnType ||
+                !callee.GetParameters().Select(parameter => parameter.ParameterType).SequenceEqual(Types.Parameters(signature))))
+            return false;
         nint[] types = [Llvm.LLVMGetReturnType(signature), .. Enumerable.Range(0, checked((int)Llvm.LLVMCountParamTypes(signature)))
             .Select(index => Llvm.LLVMTypeOf(Llvm.LLVMGetOperand(instruction, (uint)index)))];
         if (Types.Return(types[0]) != method.ReturnType || types.Any(type => !CilCompiler.NativeScalar(Types.Map(type)) && Types.Size(type) > 16))
@@ -2284,19 +2377,52 @@ internal sealed class FunctionEmitter : ValueEmitter
                 ManagedCalli(returnType, parameters, tail: true);
                 Il.Emit(OpCodes.Ret);
                 Il.MarkLabel(native);
-                if (CilCompiler.NativeScalar(returnType) && parameters.All(CilCompiler.NativeScalar))
-                    Il.EmitCalli(OpCodes.Calli, System.Runtime.InteropServices.CallingConvention.Cdecl, returnType, parameters);
-                else
-                {
-                    for (int index = 0; index <= parameters.Length; index++) Il.Emit(OpCodes.Pop);
-                    Il.Emit(OpCodes.Ldstr, "Indirect native aggregate calls are not supported; compile the callback to bitcode.");
-                    Il.Emit(OpCodes.Newobj, typeof(NotSupportedException).GetConstructor([typeof(string)])!);
-                    Il.Emit(OpCodes.Throw);
-                    return;
-                }
+                if (!NativeIndirectCall(instruction, target)) return;
             }
         }
         Il.Emit(OpCodes.Ret);
+    }
+
+    /// <summary>
+    /// The native branch of a system-mode call through a pointer, with the arguments and the target on the stack: a cdecl
+    /// calli with the CIL types. Native code expects a narrow integer argument extended to 32 bits as its signext or
+    /// zeroext attribute says, and leaves the upper bits of a narrow result undefined, while llvmnet keeps narrow integers
+    /// zero-extended: the arguments are loaded again, extended, and the result is masked. A call with an aggregate, or
+    /// with a byval argument, whose native callee expects a copy of the aggregate among its arguments rather than a
+    /// pointer to it, throws instead, and this returns false. (An sret pointer is the first argument natively too.)
+    /// </summary>
+    private bool NativeIndirectCall(nint instruction, nint target)
+    {
+        nint signature = Llvm.LLVMGetCalledFunctionType(instruction);
+        Type returnType = Types.Return(Llvm.LLVMGetReturnType(signature));
+        Type[] parameters = Types.Parameters(signature);
+        uint byval = Llvm.LLVMGetEnumAttributeKindForName("byval", 5);
+        if (!CilCompiler.NativeScalar(returnType) || !parameters.All(CilCompiler.NativeScalar) ||
+            Enumerable.Range(0, parameters.Length).Any(index => Llvm.LLVMGetCallSiteEnumAttribute(instruction, (uint)index + 1, byval) != 0))
+        {
+            for (int index = 0; index <= parameters.Length; index++) Il.Emit(OpCodes.Pop);
+            Il.Emit(OpCodes.Ldstr, "Indirect native aggregate calls are not supported; compile the callback to bitcode.");
+            Il.Emit(OpCodes.Newobj, typeof(NotSupportedException).GetConstructor([typeof(string)])!);
+            Il.Emit(OpCodes.Throw);
+            return false;
+        }
+        if (Enumerable.Range(0, parameters.Length).Any(index => NarrowInteger(Llvm.LLVMTypeOf(Llvm.LLVMGetOperand(instruction, (uint)index)))))
+        {
+            for (int index = 0; index <= parameters.Length; index++) Il.Emit(OpCodes.Pop);
+            uint signext = Llvm.LLVMGetEnumAttributeKindForName("signext", 7);
+            for (uint index = 0; index < parameters.Length; index++)
+            {
+                nint argument = Llvm.LLVMGetOperand(instruction, index);
+                Load(argument);
+                if (!NarrowInteger(Llvm.LLVMTypeOf(argument))) continue;
+                if (Llvm.LLVMGetCallSiteEnumAttribute(instruction, index + 1, signext) != 0) SignExtend(Llvm.LLVMTypeOf(argument));
+                else Normalize(Llvm.LLVMTypeOf(argument));
+            }
+            Load(target);
+        }
+        Il.EmitCalli(OpCodes.Calli, System.Runtime.InteropServices.CallingConvention.Cdecl, returnType, parameters);
+        if (NarrowInteger(Llvm.LLVMGetReturnType(signature))) Normalize(Llvm.LLVMGetReturnType(signature));
+        return true;
     }
 
     private static bool ByteArray(nint type) => TypeSystem.Kind(type) == 11 && Llvm.LLVMGetArrayLength2(type) == 1 &&
@@ -2538,11 +2664,25 @@ internal sealed class FunctionEmitter : ValueEmitter
         }
         if (name.StartsWith("llvm.memcpy.", StringComparison.Ordinal) || name.StartsWith("llvm.memmove.", StringComparison.Ordinal) || name.StartsWith("llvm.memset.", StringComparison.Ordinal))
         {
+            // Memory.Copy is memmove (NativeMemory.Copy). The element.unordered.atomic forms copy element by element, each
+            // element one access (BE-49); their fourth operand is the element size, where the others' is isvolatile,
+            // which a call that is never removed or merged satisfies.
+            bool elements = name.Contains(".element.unordered.atomic.", StringComparison.Ordinal);
+            int elementSize = elements ? checked((int)Llvm.LLVMConstIntGetSExtValue(Llvm.LLVMGetOperand(instruction, 3))) : 0;
+            if (elements && elementSize is not (1 or 2 or 4 or 8))
+                throw new NotSupportedException($"{name} with elements of {elementSize} bytes: unordered atomic elements of 1, 2, 4 or 8 bytes are supported.");
             for (uint index = 0; index < 3; index++)
             {
                 Load(Llvm.LLVMGetOperand(instruction, index));
                 if (index == 2)
                     Il.Emit(OpCodes.Conv_U8);
+            }
+            if (elements)
+            {
+                Il.Emit(OpCodes.Ldc_I4, elementSize);
+                Il.Emit(OpCodes.Call, typeof(UnorderedAtomicMemory).GetMethod(name.StartsWith("llvm.memset.", StringComparison.Ordinal)
+                    ? nameof(UnorderedAtomicMemory.Set) : nameof(UnorderedAtomicMemory.Copy))!);
+                return;
             }
             Il.Emit(OpCodes.Call, typeof(Memory).GetMethod(name.StartsWith("llvm.memset.", StringComparison.Ordinal) ? nameof(Memory.Set) : nameof(Memory.Copy))!);
             Il.Emit(OpCodes.Pop);
@@ -2610,6 +2750,8 @@ internal sealed class FunctionEmitter : ValueEmitter
             throw new NotSupportedException($"Wide integer intrinsic not implemented: {name}");
         if (operation == "fmuladd")
         {
+            // llvm.fmuladd may fuse or not: a rounded product and an add, as native code without FMA computes it, and
+            // as x87, which has no fused multiply-add, always does.
             nint type = Llvm.LLVMTypeOf(instruction);
             Load(Llvm.LLVMGetOperand(instruction, 0));
             Load(Llvm.LLVMGetOperand(instruction, 1));
@@ -2672,16 +2814,32 @@ internal sealed class FunctionEmitter : ValueEmitter
         }
         if (operation == "ldexp")
         {
+            // The exponent is signed whatever its width (review 1.43): a narrow one is sign-extended, a 64-bit one
+            // beyond int's range saturates, where the result is infinity or zero anyway. x86_fp80 with an i32 exponent
+            // the linker turns into ldexpl; with another width it is Float80.Ldexp.
+            nint exponent = Llvm.LLVMGetOperand(instruction, 1);
+            nint exponentType = Llvm.LLVMTypeOf(exponent);
+            int exponentWidth = TypeSystem.Width(exponentType);
+            if (exponentWidth > 64)
+                throw new NotSupportedException($"Unsupported exponent width: {name}");
             Load(Llvm.LLVMGetOperand(instruction, 0));
-            Load(Llvm.LLVMGetOperand(instruction, 1));
-            Il.Emit(OpCodes.Conv_I4);
-            Il.Emit(OpCodes.Call, typeof(MathIntrinsics).GetMethod(Types.Map(Llvm.LLVMTypeOf(instruction)) == typeof(float) ? nameof(MathIntrinsics.LdexpF) : nameof(MathIntrinsics.Ldexp))!);
+            Load(exponent);
+            SignExtend(exponentType);
+            if (exponentWidth > 32)
+            {
+                Il.Emit(OpCodes.Ldc_I8, (long)int.MinValue);
+                Il.Emit(OpCodes.Ldc_I8, (long)int.MaxValue);
+                Il.Emit(OpCodes.Call, typeof(Math).GetMethod(nameof(Math.Clamp), [typeof(long), typeof(long), typeof(long)])!);
+                Il.Emit(OpCodes.Conv_I4);
+            }
+            Type result = Types.Map(Llvm.LLVMTypeOf(instruction));
+            Il.Emit(OpCodes.Call, result == typeof(Float80) ? typeof(Float80).GetMethod(nameof(Float80.Ldexp))! :
+                typeof(MathIntrinsics).GetMethod(result == typeof(float) ? nameof(MathIntrinsics.LdexpF) : nameof(MathIntrinsics.Ldexp))!);
             return;
         }
         if (TypeSystem.Kind(Llvm.LLVMTypeOf(instruction)) == 4)
         {
-            // llvm.fmuladd may fuse or not; x87 has no fused multiply-add, so native code rounds the product first.
-            string helper = operation switch { "fmuladd" => nameof(Float80.MultiplyAdd), "fma" => nameof(Float80.FusedMultiplyAdd), "fabs" => nameof(Float80.Abs), "copysign" => nameof(Float80.CopySign), "floor" => nameof(Float80.Floor), "maxnum" => nameof(Float80.MaxNumber), "minnum" => nameof(Float80.MinNumber), _ => throw new NotSupportedException($"Unsupported extended floating intrinsic: {name}") };
+            string helper = operation switch { "fma" => nameof(Float80.FusedMultiplyAdd), "fabs" => nameof(Float80.Abs), "copysign" => nameof(Float80.CopySign), "floor" => nameof(Float80.Floor), "maxnum" => nameof(Float80.MaxNumber), "minnum" => nameof(Float80.MinNumber), _ => throw new NotSupportedException($"Unsupported extended floating intrinsic: {name}") };
             for (uint index = 0; index < Llvm.LLVMGetNumArgOperands(instruction); index++)
                 Load(Llvm.LLVMGetOperand(instruction, index));
             Il.Emit(OpCodes.Call, typeof(Float80).GetMethod(helper)!);
@@ -2841,7 +2999,11 @@ internal sealed class FunctionEmitter : ValueEmitter
                 else
                     Il.Emit(comparison == 0 ? signed ? OpCodes.Cgt : OpCodes.Cgt_Un : signed ? OpCodes.Clt : OpCodes.Clt_Un);
             }
+            // -1, 0 or 1 as an int32; a result wider than 32 bits is a long or a UInt128 (review 1.42).
             Il.Emit(OpCodes.Sub);
+            int resultWidth = TypeSystem.Width(Llvm.LLVMTypeOf(instruction));
+            if (resultWidth > 32) Il.Emit(OpCodes.Conv_I8);
+            if (resultWidth > 64) Il.Emit(OpCodes.Call, typeof(WideInteger).GetMethod(nameof(WideInteger.FromSigned))!);
             Normalize(Llvm.LLVMTypeOf(instruction));
             return;
         }
@@ -3087,7 +3249,7 @@ internal sealed class FunctionEmitter : ValueEmitter
             "ceil" => "Ceiling",
             "trunc" => "Truncate",
             "roundeven" or "rint" or "nearbyint" => "Round",
-            "fma" or "fmuladd" => "FusedMultiplyAdd",
+            "fma" => "FusedMultiplyAdd",
             "copysign" => "CopySign",
             "minnum" => "MinNumber",
             "maxnum" => "MaxNumber",
@@ -3128,6 +3290,9 @@ internal sealed class FunctionEmitter : ValueEmitter
         ParameterInfo[] parameters = helper.GetParameters();
         if (parameters.Length != Llvm.LLVMGetNumArgOperands(instruction))
             throw new NotSupportedException($"{name} has {Llvm.LLVMGetNumArgOperands(instruction)} operands where its runtime helper takes {parameters.Length}.");
+        Type result = Types.Map(Llvm.LLVMTypeOf(instruction));
+        if (IsVector(helper.ReturnType) && !IsVector(result) && VectorEmitter.Halves(result) is null)
+            throw new NotSupportedException($"{name} needs the typed vector lowering, which --vector-lowering=scalar turns off.");
         for (uint index = 0; index < parameters.Length; index++)
         {
             nint operand = Llvm.LLVMGetOperand(instruction, index);
@@ -3141,7 +3306,7 @@ internal sealed class FunctionEmitter : ValueEmitter
             if (IsVector(expected)) Vectors.Convert(actual, expected);
         }
         Il.Emit(OpCodes.Call, helper);
-        if (IsVector(helper.ReturnType)) Vectors.Convert(helper.ReturnType, Types.Map(Llvm.LLVMTypeOf(instruction)));
+        if (IsVector(helper.ReturnType)) Vectors.Convert(helper.ReturnType, result);
     }
 
     /// <summary>
