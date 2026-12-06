@@ -28,6 +28,30 @@ public sealed class ToolchainTests
     }
 
     /// <summary>
+    /// On Windows a portable tool gets its paths in the program's form; which arguments are paths does not depend on the
+    /// host, so a marking converter shows them (review 1.26, TC-26): the separate value of -D is a macro, -object-file-name=
+    /// is not -o, and a prefix map has a path on each side.
+    /// </summary>
+    [Theory]
+    [InlineData(new[] { "-D", "MSG=\"a\\nb\"", "-U", "C:\\x" }, new[] { "-D", "MSG=\"a\\nb\"", "-U", "C:\\x" })]
+    [InlineData(new[] { "-DNAME=C:\\x", "-x", "c", "a.c" }, new[] { "-DNAME=C:\\x", "-x", "c", "<a.c>" })]
+    [InlineData(new[] { "-I", "C:\\inc", "-IC:\\inc", "-o", "out.o", "-oout.o" }, new[] { "-I", "<C:\\inc>", "-I<C:\\inc>", "-o", "<out.o>", "-o<out.o>" })]
+    [InlineData(new[] { "-object-file-name=C:\\o.o" }, new[] { "-object-file-name=<C:\\o.o>" })]
+    [InlineData(new[] { "-ffile-prefix-map=C:\\src=D:\\out", "-fdebug-prefix-map=C:\\a=" }, new[] { "-ffile-prefix-map=<C:\\src>=<D:\\out>", "-fdebug-prefix-map=<C:\\a>=<>" })]
+    [InlineData(new[] { "-Xclang", "-mlink-builtin-bitcode", "-Xclang", "C:\\abi.bc", "@C:\\r.rsp" }, new[] { "-Xclang", "-mlink-builtin-bitcode", "-Xclang", "<C:\\abi.bc>", "@<C:\\r.rsp>" })]
+    public void ProgramArgumentsConvertOnlyPaths(string[] arguments, string[] expected) =>
+        Assert.Equal(expected, Toolchain.ProgramArguments(arguments, path => $"<{path}>"));
+
+    /// <summary>A bare tool name is found on PATH, so it is never the toolchain's own tool, even when the current directory
+    /// is the toolchain's tool directory (review 1.26, TC-26).</summary>
+    [Fact]
+    public void BareToolNamesAreNotInTheCurrentDirectory()
+    {
+        Assert.False(Toolchain.InDirectory("dotnet", Environment.CurrentDirectory));
+        Assert.True(Toolchain.InDirectory(Path.Combine(Environment.CurrentDirectory, "dotnet"), Environment.CurrentDirectory));
+    }
+
+    /// <summary>
     /// A tool that writes more than a pipe holds to standard output while llvmnet reads its standard error (crossgen2 names
     /// every file it writes) finishes instead of blocking both processes (review 1.16, TC-26).
     /// </summary>

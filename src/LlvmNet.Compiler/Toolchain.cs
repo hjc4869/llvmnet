@@ -430,33 +430,60 @@ internal static class Toolchain
     {
         string? payload = payloads.GetOrAdd(executable, Launchers.Payload);
         ProcessStartInfo start = payload is null ? new ProcessStartInfo(executable) { UseShellExecute = false } : Launchers.Start(executable, payload, executable);
-        bool programPaths = OperatingSystem.IsWindows() && (payload is not null || string.Equals(Path.GetDirectoryName(Path.GetFullPath(executable)),
-            Path.Combine(Root, "libexec", "llvm", "bin"), StringComparison.OrdinalIgnoreCase));
-        foreach (string argument in arguments)
-            start.ArgumentList.Add(programPaths ? ProgramArgument(argument) : argument);
+        bool programPaths = OperatingSystem.IsWindows() && (payload is not null || InDirectory(executable, Path.Combine(Root, "libexec", "llvm", "bin")));
+        foreach (string argument in programPaths ? ProgramArguments(arguments, LlvmManaged.ProgramPath) : arguments)
+            start.ArgumentList.Add(argument);
         return start;
     }
+
+    /// <summary>Whether an executable named by a path is in <paramref name="directory"/>; a bare name (dotnet, clang-22) is
+    /// looked up on PATH, not in the current directory, so it never is.</summary>
+    internal static bool InDirectory(string executable, string directory) => executable.IndexOfAny(['/', '\\']) >= 0 &&
+        string.Equals(Path.GetDirectoryName(Path.GetFullPath(executable)), Path.GetFullPath(directory), StringComparison.OrdinalIgnoreCase);
 
     /// <summary>Options whose value, joined to them, is a path: on Windows it is given to a portable tool in the program's form.</summary>
     private static readonly string[] PathOptions = [.. new[] { "-I", "-L", "-o", "-F", "-J", "@", "-isystem", "-iquote", "-idirafter", "-include", "-imacros",
         "-isysroot", "-iprefix", "-iwithprefix", "-include-pch", "-MF", "-MT", "-MQ", "-module-dir", "--sysroot=", "-resource-dir=", "-fmodule-file=",
-        "-fdebug-prefix-map=", "-ffile-prefix-map=", "-fmacro-prefix-map=", "-fdebug-compilation-dir=", "-fcoverage-compilation-dir=",
+        "-fdebug-compilation-dir=", "-fcoverage-compilation-dir=", "-object-file-name=",
         "-fprofile-instr-generate=", "-fprofile-instr-use=", "-fprofile-use=", "-fprofile-generate=", "-fcrash-diagnostics-dir=",
         "--internalize-public-api-file=" }.OrderByDescending(option => option.Length)];
 
+    /// <summary>Options whose value, joined to them, is <c>OLD=NEW</c>, two paths split at the first '=' as Clang splits them.</summary>
+    private static readonly string[] PrefixMapOptions = ["-fdebug-prefix-map=", "-ffile-prefix-map=", "-fmacro-prefix-map=", "-fcoverage-prefix-map="];
+
+    /// <summary>Options whose separate value is not a path: a macro, a language, a target or a name.</summary>
+    private static readonly HashSet<string> NamedValueOptions = new(StringComparer.Ordinal) { "-D", "-U", "-x", "-arch", "-target", "-mthread-model",
+        "-meabi", "-G", "-hlsl-entry", "--analyzer-output", "-darwin-target-variant", "-darwin-target-variant-triple", "-fexperimental-openacc-macro-override" };
+
     /// <summary>
-    /// An argument for a portable tool on Windows, where the program sees paths in its own form (docs/dev/host-abi.md):
+    /// The arguments for a portable tool on Windows, where the program sees paths in its own form (docs/dev/host-abi.md):
     /// "C:\src\a.c" is "/c/src/a.c", and a relative "src\a.c" is "src/a.c", which LLVM's POSIX path functions split as the
-    /// directory of a quoted #include. That applies to an argument that is not an option, and to the value joined to a path
-    /// option (-IC:\include, --sysroot=C:\root); other options (-DNAME=C:\x) pass unchanged.
+    /// directory of a quoted #include. <paramref name="path"/> converts one path. That applies to an argument that is not an
+    /// option, unless it is the separate value of an option that names something else (-D NAME=C:\x, -x c); to the value
+    /// joined to a path option (-IC:\include, --sysroot=C:\root); and to both sides of a prefix map
+    /// (-ffile-prefix-map=C:\src=D:\out). Other options (-DNAME=C:\x) pass unchanged.
     /// </summary>
-    internal static string ProgramArgument(string argument)
+    internal static IEnumerable<string> ProgramArguments(IEnumerable<string> arguments, Func<string, string> path)
+    {
+        bool named = false;
+        foreach (string argument in arguments)
+        {
+            if (named) { named = false; yield return argument; continue; }
+            named = NamedValueOptions.Contains(argument);
+            yield return ProgramArgument(argument, path);
+        }
+    }
+
+    private static string ProgramArgument(string argument, Func<string, string> path)
     {
         if (argument.Length == 0) return argument;
-        if (argument[0] != '-' && argument[0] != '@') return LlvmManaged.ProgramPath(argument);
+        if (argument[0] != '-' && argument[0] != '@') return path(argument);
+        foreach (string option in PrefixMapOptions)
+            if (argument.StartsWith(option, StringComparison.Ordinal) && argument.IndexOf('=', option.Length) is int separator and > 0)
+                return option + path(argument[option.Length..separator]) + "=" + path(argument[(separator + 1)..]);
         foreach (string option in PathOptions)
             if (argument.Length > option.Length && argument.StartsWith(option, StringComparison.Ordinal))
-                return option + LlvmManaged.ProgramPath(argument[option.Length..]);
+                return option + path(argument[option.Length..]);
         return argument;
     }
 }
