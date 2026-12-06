@@ -35,7 +35,7 @@ for runtime in system portable; do
     llvm-ar-22 rcs "$out/example.a" "$out/library.o"
     "${compiler[@]}" "$out/main.o" -L"$out" -l:example.a -o "$out/exact.dll"
     dotnet "$out/exact.dll"
-    expect_failure "$out/missing.log" 'Cannot find LLVM bitcode archive libmissing.a in the -L directories' "${compiler[@]}" "$out/main.o" -L"$out" -lmissing -o "$out/missing.dll"
+    expect_failure "$out/missing.log" 'Cannot find LLVM bitcode archive libmissing.a or libmissing.so in the -L directories' "${compiler[@]}" "$out/main.o" -L"$out" -lmissing -o "$out/missing.dll"
     # An input is linked by its content, whatever its name: archives named .so, .lib or .o, also through -l:<file>, a
     # bitcode object named .a, and a thin archive.
     cp "$out/example.a" "$out/libexample.so"
@@ -49,6 +49,12 @@ for runtime in system portable; do
     done
     "${compiler[@]}" "$out/main.o" -L"$out" -l:libexample.so -o "$out/exact-so.dll"
     dotnet "$out/exact-so.dll"
+    # -l<name> takes lib<name>.so when it is an archive of bitcode, as llvmnet's CMake platform builds a SHARED library,
+    # after lib<name>.a in each directory; a native lib<name>.so in an earlier directory is passed over (TC-26, review 1.22).
+    mkdir -p "$out/native"
+    cp "$(type -P true)" "$out/native/libexample.so"
+    "${compiler[@]}" "$out/main.o" -L"$out/native" -L"$out" -lexample -o "$out/so-archive.dll"
+    dotnet "$out/so-archive.dll"
     # Archives resolve in any order: libneeds.a needs provided() from libprovides.a, which is named first.
     "${compiler[@]}" -c "$fixtures/needs.c" -o "$out/needs.o"
     "${compiler[@]}" -c "$fixtures/provides.c" -o "$out/provides.o"

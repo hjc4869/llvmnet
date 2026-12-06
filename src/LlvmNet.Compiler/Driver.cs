@@ -575,16 +575,15 @@ internal static class Driver
                 // Parts of the C library in both modes; in portable mode the sysroot also supplies the C++ and Fortran runtimes.
                 if (CLibraryNames.Contains(library) || options.Runtime == "portable" && PortableRuntimeNames.Contains(library))
                     continue;
-                // -l:name names the file exactly; -lname looks for libname.a, then for a native extension that answers the name.
-                string file = library.StartsWith(':') ? library[1..] : $"lib{library}.a";
-                string? archive = invocation.SearchPaths.Select(directory => Path.Combine(directory, file)).FirstOrDefault(File.Exists);
+                // -l:name names the file exactly; -lname looks for an archive, then for a native extension that answers the name.
+                string? archive = FindLibrary(library, invocation.SearchPaths);
                 if (archive is null && !library.StartsWith(':') && Extensions.ForLibrary(library) is ExtensionPackage extension)
                 {
                     extensions.Add(extension);
                     continue;
                 }
                 if (archive is null)
-                    throw new FileNotFoundException($"Cannot find LLVM bitcode archive {file} in the -L directories ({string.Join(", ", invocation.SearchPaths.DefaultIfEmpty("none given"))}), and no native extension answers -l{library}. Native libraries need --runtime=system with --system-library, or a native extension (llvmnet --list-extensions).");
+                    throw new FileNotFoundException($"Cannot find LLVM bitcode archive {(library.StartsWith(':') ? library[1..] : $"lib{library}.a or lib{library}.so")} in the -L directories ({string.Join(", ", invocation.SearchPaths.DefaultIfEmpty("none given"))}), and no native extension answers -l{library}. Native libraries need --runtime=system with --system-library, or a native extension (llvmnet --list-extensions).");
                 bitcode.Add((archive, wholeArchive));
             }
             // A native extension is a managed reference registered at start in portable mode, and its Linux libraries in
@@ -924,6 +923,27 @@ internal static class Driver
         if (input.Language is not null) command.AddRange(["-x", input.Language]);
         command.AddRange([input.Path, "-o", destination]);
         return Toolchain.Run(clang, command, verbose);
+    }
+
+    /// <summary>
+    /// The archive <c>-l&lt;name&gt;</c> links: in each -L directory in order, lib&lt;name&gt;.a, then lib&lt;name&gt;.so when it is
+    /// an archive of bitcode, as llvmnet's CMake platform builds a SHARED library (review 1.22, TC-26); a native
+    /// lib&lt;name&gt;.so is passed over. <c>-l:&lt;file&gt;</c> names the file exactly.
+    /// </summary>
+    internal static string? FindLibrary(string library, IEnumerable<string> directories)
+    {
+        foreach (string directory in directories)
+        {
+            if (library.StartsWith(':'))
+            {
+                if (File.Exists(Path.Combine(directory, library[1..]))) return Path.Combine(directory, library[1..]);
+                continue;
+            }
+            string archive = Path.Combine(directory, $"lib{library}.a"), shared = Path.Combine(directory, $"lib{library}.so");
+            if (File.Exists(archive)) return archive;
+            if (LinkerInputKind(shared) == ".a") return shared;
+        }
+        return null;
     }
 
     /// <summary>

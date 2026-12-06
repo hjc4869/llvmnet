@@ -85,6 +85,27 @@ public sealed class DriverTests
         finally { Directory.Delete(directory, true); }
     }
 
+    /// <summary>-l&lt;name&gt; finds lib&lt;name&gt;.a, or lib&lt;name&gt;.so when that is an archive of bitcode, as llvmnet's CMake
+    /// platform builds a SHARED library; a native lib&lt;name&gt;.so is passed over (review 1.22, TC-26).</summary>
+    [Fact]
+    public void LibrariesAreFoundAsArchivesUnderEitherName()
+    {
+        string directory = Directory.CreateTempSubdirectory("llvmnet-libraries-").FullName;
+        try
+        {
+            string native = Directory.CreateDirectory(Path.Combine(directory, "native")).FullName;
+            string bitcode = Directory.CreateDirectory(Path.Combine(directory, "bitcode")).FullName;
+            File.WriteAllBytes(Path.Combine(native, "libz.so"), [0x7F, (byte)'E', (byte)'L', (byte)'F', 2, 1, 1, 0]);
+            File.WriteAllText(Path.Combine(bitcode, "libz.so"), "!<arch>\n");
+            Assert.Equal(Path.Combine(bitcode, "libz.so"), Driver.FindLibrary("z", [native, bitcode]));
+            File.WriteAllText(Path.Combine(bitcode, "libz.a"), "!<arch>\n");
+            Assert.Equal(Path.Combine(bitcode, "libz.a"), Driver.FindLibrary("z", [native, bitcode]));
+            Assert.Equal(Path.Combine(native, "libz.so"), Driver.FindLibrary(":libz.so", [native, bitcode]));
+            Assert.Null(Driver.FindLibrary("z", [native]));
+        }
+        finally { Directory.Delete(directory, true); }
+    }
+
     [Theory]
     [InlineData("-o", "x", new[] { "-o" }, new[] { "x" })]
     [InlineData("-ox", "x", new[] { "-o" }, new[] { "x" })]

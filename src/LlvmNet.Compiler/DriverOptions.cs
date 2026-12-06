@@ -139,7 +139,7 @@ internal static class DriverOptions
         new("-###", OptionKind.Flag, Steps, "Print the frontend commands instead of running them, and stop before linking", H),
         // Inputs and libraries
         new("-L", OptionKind.JoinedOrSeparate, Inputs, "Directory searched for -l archives", H, value: "<dir>"),
-        new("-l", OptionKind.JoinedOrSeparate, Inputs, "Link lib<name>.a, an archive of LLVM bitcode objects (-l:<file> names the file exactly), or else the native extension whose manifest lists the name (--extension); -lc, -lm, -lpthread, -ldl, -lrt and, in portable mode, -lc++ and the Fortran runtime names need no archive", H, value: "<name>"),
+        new("-l", OptionKind.JoinedOrSeparate, Inputs, "Link lib<name>.a, an archive of LLVM bitcode objects, or lib<name>.so when it is one (a SHARED library of llvmnet's CMake platform; -l:<file> names the file exactly), or else the native extension whose manifest lists the name (--extension); -lc, -lm, -lpthread, -ldl, -lrt and, in portable mode, -lc++ and the Fortran runtime names need no archive", H, value: "<name>"),
         new("-nostdlib", OptionKind.Flag, Inputs, "Portable: link neither the start object nor the sysroot libraries; system: no Fortran runtime", H),
         new("-nodefaultlibs", OptionKind.Flag, Inputs, "Portable: link no sysroot library (musl, libc++, flang-rt, OpenMP, builtins); system: no Fortran runtime", H),
         new("-nostartfiles", OptionKind.Flag, Inputs, "Portable: do not link musl's start object crt1.o", H),
