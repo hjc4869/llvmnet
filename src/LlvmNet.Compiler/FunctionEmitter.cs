@@ -1484,7 +1484,8 @@ internal sealed class FunctionEmitter : ValueEmitter
     /// operands of a comparison, a shuffle or an insertelement where those are used (Order, LoadMask, SplatScalar, a
     /// chain of insertelements built at its end), so they count as used there too, as do the operands of a value
     /// computed where it is used (ChooseUseSiteValues), which gets no local, and the values a vector lowering reads
-    /// besides its operands (VectorEmitter.Reads: a widening add's narrow operands). Only functions of more than 512
+    /// besides its operands (VectorEmitter.Reads: a widening add's narrow operands); <see cref="Reads"/> lists them all.
+    /// Only functions of more than 512
     /// values share: RyuJIT allocates registers per local, so values sharing one share an allocation, which added
     /// moves to small hot loops (heapsort and lpbench 10 to 15% slower). A function with setjmp keeps a local for
     /// each value, as the jump dispatch re-enters the body at its call sites.
@@ -1538,23 +1539,18 @@ internal sealed class FunctionEmitter : ValueEmitter
         }
         // Uses in another block than the definition's are the ones liveness carries between blocks.
         var uses = new List<(int Value, int Block)>();
+        var reads = new List<nint>();
         var seen = new HashSet<nint>();
-        void Use(nint operand, int block, int at)
+        void Use(int block, int at)
         {
-            if (atUse.Contains(operand))
+            foreach (nint read in reads)
             {
-                for (int index = 0; index < Llvm.LLVMGetNumOperands(operand); index++)
-                    Use(Llvm.LLVMGetOperand(operand, (uint)index), block, at);
-                return;
+                if (!valueIndex.TryGetValue(read, out int value)) continue;
+                Extend(value, at);
+                if (block != home[value]) uses.Add((value, block));
+                if (coalescing[value])
+                    lastUse[(value, block)] = lastUse.TryGetValue((value, block), out int last) ? Math.Max(last, at) : at;
             }
-            if (!valueIndex.TryGetValue(operand, out int value)) return;
-            Extend(value, at);
-            if (block != home[value]) uses.Add((value, block));
-            if (coalescing[value])
-                lastUse[(value, block)] = lastUse.TryGetValue((value, block), out int last) ? Math.Max(last, at) : at;
-            if (Llvm.LLVMGetInstructionOpcode(operand) is 42 or 43 or 51 or 52 && seen.Add(operand))
-                for (int index = 0; index < Llvm.LLVMGetNumOperands(operand); index++)
-                    Use(Llvm.LLVMGetOperand(operand, (uint)index), block, at);
         }
         int[][] successors = new int[blocks.Length][];
         for (int block = 0; block < blocks.Length; block++)
@@ -1572,17 +1568,18 @@ internal sealed class FunctionEmitter : ValueEmitter
                         // The predecessor's edge loads the incoming value and stores the phi's local.
                         int from = blockIndex[Llvm.LLVMGetIncomingBlock(instruction, index)];
                         Extend(phi, end[from]);
+                        reads.Clear();
                         seen.Clear();
-                        Use(Llvm.LLVMGetIncomingValue(instruction, index), from, end[from]);
+                        Reads(Llvm.LLVMGetIncomingValue(instruction, index), seen, reads);
+                        Use(from, end[from]);
                     }
                 }
                 else if (!atUse.Contains(instruction))
                 {
+                    reads.Clear();
                     seen.Clear();
-                    for (int index = 0; index < Llvm.LLVMGetNumOperands(instruction); index++)
-                        Use(Llvm.LLVMGetOperand(instruction, (uint)index), block, at);
-                    if (Types.Vector(Llvm.LLVMTypeOf(instruction)) is not null)
-                        foreach (nint read in Vectors.Reads(instruction)) Use(read, block, at);
+                    InstructionReads(instruction, seen, reads);
+                    Use(block, at);
                 }
                 at++;
             }
@@ -1746,16 +1743,90 @@ internal sealed class FunctionEmitter : ValueEmitter
         }
     }
 
+    /// <summary>
+    /// Adds to <paramref name="reads"/> the values the emitter reads where an instruction is emitted: its operands
+    /// (<see cref="Reads(nint, HashSet{nint}, List{nint})"/>) and the values its vector lowering reads besides them
+    /// (VectorEmitter.Reads). The local allocators keep a value's local until the last of these (review 1.40).
+    /// </summary>
+    private void InstructionReads(nint instruction, HashSet<nint> seen, List<nint> reads)
+    {
+        for (int index = 0; index < Llvm.LLVMGetNumOperands(instruction); index++)
+            Reads(Llvm.LLVMGetOperand(instruction, (uint)index), seen, reads);
+        if (Types.Vector(Llvm.LLVMTypeOf(instruction)) is not null)
+            foreach (nint read in Vectors.Reads(instruction)) Reads(read, seen, reads);
+    }
+
+    /// <summary>
+    /// Adds to <paramref name="reads"/> the instruction values an operand reads where it is used: the operand itself,
+    /// or the operands of one computed at its use (ChooseUseSiteValues, FrameSlots), which has no local; and the
+    /// operands of a comparison, an insertelement or a shufflevector operand, which a select (Order, LessMask), the last
+    /// insertelement of a chain (VectorEmitter.Insert) and a splat (SplatScalar) read again there.
+    /// </summary>
+    private void Reads(nint operand, HashSet<nint> seen, List<nint> reads)
+    {
+        if (atUse.Contains(operand))
+        {
+            for (int index = 0; index < Llvm.LLVMGetNumOperands(operand); index++)
+                Reads(Llvm.LLVMGetOperand(operand, (uint)index), seen, reads);
+            return;
+        }
+        if (Llvm.LLVMIsAInstruction(operand) == 0) return;
+        reads.Add(operand);
+        if (Llvm.LLVMGetInstructionOpcode(operand) is 42 or 43 or 51 or 52 && seen.Add(operand))
+            for (int index = 0; index < Llvm.LLVMGetNumOperands(operand); index++)
+                Reads(Llvm.LLVMGetOperand(operand, (uint)index), seen, reads);
+    }
+
+    /// <summary>
+    /// Gives each instruction value a local of its own, or with <paramref name="reuse"/> (functions of more than 32,768
+    /// values, which <see cref="ShareFunctionLocals"/> would take too long for) recycles the local of a primitive value
+    /// read only in its own block after its last read there (<see cref="InstructionReads"/>), and keeps each other
+    /// primitive value in an array element.
+    /// </summary>
     private void AllocateFunctionLocals(bool reuse)
     {
         var available = new Dictionary<Type, Stack<LocalBuilder>>();
         var arrays = new Dictionary<Type, (LocalBuilder Array, LocalBuilder Temporary, int Count)>();
+        // Where each instruction is, and the position of its last read in its own block; -1 when a phi or another block
+        // reads it.
+        var positions = new Dictionary<nint, (nint Block, int Position)>();
+        var lastRead = new Dictionary<nint, int>();
+        if (reuse)
+        {
+            foreach (nint block in Llvm.Blocks(function))
+            {
+                int index = 0;
+                foreach (nint instruction in Llvm.Instructions(block)) positions.Add(instruction, (block, index++));
+            }
+            var reads = new List<nint>();
+            var seen = new HashSet<nint>();
+            foreach (nint block in Llvm.Blocks(function))
+            {
+                int index = 0;
+                foreach (nint instruction in Llvm.Instructions(block))
+                {
+                    int at = index++;
+                    if (atUse.Contains(instruction)) continue;
+                    reads.Clear();
+                    seen.Clear();
+                    bool phi = Llvm.LLVMGetInstructionOpcode(instruction) == 44;
+                    if (phi)
+                        for (uint incoming = 0; incoming < Llvm.LLVMCountIncoming(instruction); incoming++)
+                            Reads(Llvm.LLVMGetIncomingValue(instruction, incoming), seen, reads);
+                    else
+                        InstructionReads(instruction, seen, reads);
+                    foreach (nint read in reads)
+                    {
+                        if (!positions.TryGetValue(read, out var defined)) continue;
+                        bool local = !phi && defined.Block == block && defined.Position < at;
+                        lastRead[read] = !local || lastRead.TryGetValue(read, out int last) && last < 0 ? -1 : Math.Max(at, lastRead.GetValueOrDefault(read));
+                    }
+                }
+            }
+        }
         foreach (nint block in Llvm.Blocks(function))
         {
             nint[] instructions = Llvm.Instructions(block).ToArray();
-            var positions = new Dictionary<nint, int>();
-            if (reuse)
-                for (int index = 0; index < instructions.Length; index++) positions.Add(instructions[index], index);
             var expired = new Dictionary<int, List<LocalBuilder>>();
             for (int index = 0; index < instructions.Length; index++)
             {
@@ -1767,19 +1838,7 @@ internal sealed class FunctionEmitter : ValueEmitter
                 Type managed = Types.Map(type);
                 int lastUse = -1;
                 if (reuse && managed.IsPrimitive && Llvm.LLVMGetInstructionOpcode(instruction) != 44)
-                {
-                    lastUse = index;
-                    for (nint use = Llvm.LLVMGetFirstUse(instruction); use != 0; use = Llvm.LLVMGetNextUse(use))
-                    {
-                        nint user = Llvm.LLVMGetUser(use);
-                        if (!positions.TryGetValue(user, out int position) || position <= index || Llvm.LLVMGetInstructionOpcode(user) == 44)
-                        {
-                            lastUse = -1;
-                            break;
-                        }
-                        lastUse = Math.Max(lastUse, position);
-                    }
-                }
+                    lastUse = lastRead.TryGetValue(instruction, out int last) ? last : index;
                 if (reuse && managed.IsPrimitive && lastUse < 0)
                 {
                     if (!arrays.TryGetValue(managed, out var arrayStorage))
