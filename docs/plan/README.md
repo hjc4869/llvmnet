@@ -45,7 +45,7 @@ A static review of the toolchain at master `c965333` (`artifacts/toolchain-code-
   - Handlers for signals that were ignored when the process started (`nohup`, background jobs), which .NET never reports (found by LC-36).
   - TC-26's Windows checks that could not run.
   - The self-hosted `LlvmNet.Llvm.dll`, which must be rebuilt for SA-14's imports before the next portable package.
-- **Merged tree.** The core and toolchain gate passes 125 of 125 tests and the unit tests 278 of 278; libc-test passes as on the branches (functional 59 of 67, regression 59 of 67, math 192 of 195, api 74 of 74), its failures those of earlier runs.
+- **Merged tree.** With SA-15, LC-36 and BE-50 merged, the core and toolchain gate passes 125 of 125 tests and the unit tests 287 of 287; libc-test passes as on the branches (functional 59 of 67, regression 59 of 67, math 192 of 195, api 74 of 74), its failures those of earlier runs.
 
 ## Progress (2026-11-16, what a bootstrap build costs)
 
