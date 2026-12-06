@@ -13,19 +13,39 @@
 #include <llvm/Support/raw_ostream.h>
 
 // Records the ABI tag, which every object of a link must share, and the ISA level (--isa) unless it is the baseline:
-// objects of different levels link, and the image records the levels its objects were compiled for.
+// objects of different levels link, and the image records the levels its objects were compiled for. LLVM IR that llvmnet
+// wrote (-S) already carries them (review 1.15): the same tag is kept, another one is an error (2), as the IR keeps the
+// ABI it was compiled for, and the levels are joined. Returns 1 when the file cannot be read or written.
 extern "C" __attribute__((visibility("default"))) int llvmnet_stamp_abi(const char *path, const char *tag, const char *isa, int textual, char **message)
 {
     llvm::LLVMContext context;
     llvm::SMDiagnostic diagnostic;
     auto module = llvm::parseIRFile(path, diagnostic, context);
     if (!module) {
-        *message = LLVMCreateMessage("Cannot parse object while recording llvmnet ABI");
+        std::string text = "Cannot parse object while recording llvmnet ABI: " + diagnostic.getMessage().str();
+        *message = LLVMCreateMessage(text.c_str());
         return 1;
     }
-    module->addModuleFlag(llvm::Module::Error, "llvmnet.abi", llvm::MDString::get(context, tag));
-    if (*isa)
-        module->addModuleFlag(llvm::Module::AppendUnique, "llvmnet.isa", llvm::MDTuple::get(context, {llvm::MDString::get(context, isa)}));
+    if (llvm::Metadata *existing = module->getModuleFlag("llvmnet.abi")) {
+        auto *recorded = llvm::dyn_cast<llvm::MDString>(existing);
+        if (!recorded || recorded->getString() != tag) {
+            std::string text = "LLVM IR compiled for the " + (recorded ? recorded->getString().str() : std::string("unknown")) + " ABI cannot be compiled for " +
+                tag + ": IR keeps the ABI it was compiled for, so compile its source with this --runtime mode";
+            *message = LLVMCreateMessage(text.c_str());
+            return 2;
+        }
+    } else {
+        module->addModuleFlag(llvm::Module::Error, "llvmnet.abi", llvm::MDString::get(context, tag));
+    }
+    if (*isa) {
+        std::vector<llvm::Metadata *> levels;
+        if (auto *tuple = llvm::dyn_cast_or_null<llvm::MDTuple>(module->getModuleFlag("llvmnet.isa")))
+            for (const llvm::MDOperand &operand : tuple->operands())
+                if (auto *level = llvm::dyn_cast<llvm::MDString>(operand); level && level->getString() != isa)
+                    levels.push_back(level);
+        levels.push_back(llvm::MDString::get(context, isa));
+        module->setModuleFlag(llvm::Module::AppendUnique, "llvmnet.isa", llvm::MDTuple::get(context, levels));
+    }
     std::error_code error;
     llvm::raw_fd_ostream destination(path, error, llvm::sys::fs::OF_None);
     if (error) {

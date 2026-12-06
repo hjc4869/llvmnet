@@ -103,13 +103,17 @@ internal static unsafe class Llvm
         }
     }
 
-    /// <summary>Records the ABI tag and, unless it is the baseline, the ISA level (--isa) in a compiled object.</summary>
+    /// <summary>
+    /// Records the ABI tag and, unless it is the baseline, the ISA level (--isa) in a compiled object. LLVM IR tagged for
+    /// another ABI is a compile error (NotSupportedException); an object that cannot be read is InvalidOperationException.
+    /// </summary>
     internal static void StampAbi(string path, string abi, string isa, bool textual)
     {
-        if (StampFile(path, abi, isa == "baseline" ? "" : isa, textual ? 1 : 0, out nint message) == 0) return;
+        int status = StampFile(path, abi, isa == "baseline" ? "" : isa, textual ? 1 : 0, out nint message);
+        if (status == 0) return;
         string text = Marshal.PtrToStringUTF8(message) ?? "Cannot stamp LLVM ABI";
         LLVMDisposeMessage(message);
-        throw new InvalidOperationException(text);
+        throw status == 2 ? new NotSupportedException(text) : new InvalidOperationException(text);
     }
 
     /// <summary>The ISA levels other than the baseline that a linked module's objects were compiled for, comma-separated.</summary>
