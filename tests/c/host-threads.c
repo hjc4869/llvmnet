@@ -492,6 +492,8 @@ static const char *errno_name(int error)
     case ESRCH: return "ESRCH";
     case EAGAIN: return "EAGAIN";
     case EPERM: return "EPERM";
+    case EACCES: return "EACCES";
+    case ENOENT: return "ENOENT";
     default: return strerror(error);
     }
 }
@@ -584,6 +586,41 @@ static int thread_limit(void)
     return 0;
 }
 
+/* review 4.12: posix_spawnp searches PATH as execvp does: an empty entry is the current directory, and a file that is
+ * not executable is passed over. Runs in a scratch directory of its own. */
+static void write_script(const char *path, const char *text, mode_t mode)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, mode);
+    write(fd, text, strlen(text));
+    close(fd);
+    chmod(path, mode);
+}
+
+static void spawnp_from(const char *label, const char *path, const char *program)
+{
+    setenv("PATH", path, 1);
+    char *args[] = {(char *)program, 0};
+    pid_t pid;
+    int error = posix_spawnp(&pid, program, 0, 0, args, environ);
+    printf("%s: %s\n", label, error ? errno_name(error) : "started");
+    if (!error) printf("  exit status %d\n", spawn_wait(pid));
+}
+
+static int spawnp_path(void)
+{
+    mkdir("spawnp", 0755);
+    chdir("spawnp");
+    mkdir("plain", 0755);
+    mkdir("tools", 0755);
+    write_script("plain/tool", "#!/bin/sh\nexit 3\n", 0644);
+    write_script("tools/tool", "#!/bin/sh\nexit 4\n", 0755);
+    write_script("here", "#!/bin/sh\nexit 5\n", 0755);
+    spawnp_from("a file that is not executable comes first", "plain:tools", "tool");
+    spawnp_from("an empty entry is the current directory", "plain::tools", "here");
+    spawnp_from("only a file that is not executable", "plain", "tool");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) return 2;
@@ -606,6 +643,7 @@ int main(int argc, char **argv)
     if (!strcmp(name, "tkill-targets")) return tkill_targets();
     if (!strcmp(name, "sigaction-mask")) return sigaction_mask();
     if (!strcmp(name, "thread-limit")) return thread_limit();
+    if (!strcmp(name, "spawnp-path")) return spawnp_path();
     fprintf(stderr, "unknown check %s\n", name);
     return 2;
 }

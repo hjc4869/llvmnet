@@ -351,7 +351,7 @@ public static unsafe partial class HostSyscalls
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or Win32Exception or InvalidOperationException)
         {
-            return error is Win32Exception { NativeErrorCode: 8 } ? ENOEXEC : Errno(error);
+            return Errno(error);
         }
     }
 
@@ -366,27 +366,43 @@ public static unsafe partial class HostSyscalls
     /// execvp's search: a name without a slash is looked up in PATH (from the child's environment), others are paths.
     /// /proc/self/exe starts the program's own executable (the launcher), as it does natively, not the dotnet host.
     /// </summary>
-    private static string? FindExecutable(string program, bool search, nint environment)
+    internal static string? FindExecutable(string program, bool search, nint environment)
     {
         if (HostPaths.IsExecutableLink(program) && ProcessRuntime.Executable is string self) return self;
+        // Windows spells the variable Path, and its names ignore case.
+        StringComparison names = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
         string? path = environment == 0 ? Environment.GetEnvironmentVariable("PATH")
-            : Strings(environment).FirstOrDefault(variable => variable.StartsWith("PATH=", StringComparison.Ordinal))?[5..];
-        if (program.Contains('/') || !search)
+            : Strings(environment).FirstOrDefault(variable => variable.StartsWith("PATH=", names))?[5..];
+        if (program.Contains('/') || OperatingSystem.IsWindows() && program.Contains('\\') || !search)
         {
             string full = Path.GetFullPath(HostPaths.ToHost(program));
             if (File.Exists(full)) return full;
             if (OperatingSystem.IsWindows() && WindowsLauncher(full) is string launcher) return launcher;
             return OperatingSystem.IsWindows() ? WindowsShell(program, path) : null;
         }
-        foreach (string directory in (path ?? "/usr/local/bin:/bin:/usr/bin").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+        // As execvp searches: an empty entry is the current directory, and a file that cannot be executed is passed over,
+        // though named when nothing else is found, so that starting it fails with EACCES.
+        string? notExecutable = null;
+        foreach (string directory in (path ?? "/usr/local/bin:/bin:/usr/bin").Split(Path.PathSeparator))
         {
-            string candidate = Path.Combine(directory, program);
-            if (File.Exists(candidate)) return candidate;
-            if (OperatingSystem.IsWindows() && File.Exists(candidate + ".exe")) return candidate + ".exe";
-            if (OperatingSystem.IsWindows() && WindowsLauncher(candidate) is string launcher) return launcher;
+            string candidate = Path.Combine(directory.Length == 0 ? "." : directory, program);
+            if (OperatingSystem.IsWindows())
+            {
+                foreach (string extension in WindowsExtensions)
+                    if (File.Exists(candidate + extension)) return candidate + extension;
+                if (WindowsLauncher(candidate) is string launcher) return launcher;
+                continue;
+            }
+            if (!File.Exists(candidate)) continue;
+            if ((File.GetUnixFileMode(candidate) & (UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute)) != 0)
+                return candidate;
+            notExecutable ??= candidate;
         }
-        return null;
+        return notExecutable;
     }
+
+    /// <summary>The names a Windows program is found under: the name as given, then with the default PATHEXT's extensions in its order.</summary>
+    private static readonly string[] WindowsExtensions = ["", ".com", ".exe", ".bat"];
 
     /// <summary>On Windows, the llvmnet launcher <paramref name="path"/>.cmd, which a program names without the extension as it would a .exe.</summary>
     private static string? WindowsLauncher(string path) => File.Exists(path + ".cmd") && Launchers.Payload(path + ".cmd") is not null ? path + ".cmd" : null;
@@ -523,7 +539,9 @@ public static unsafe partial class HostSyscalls
     private static string HomeDirectory => Environment.GetEnvironmentVariable("HOME") ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
 
     /// <summary>The synthetic /etc/passwd: root and the one user every portable program runs as.</summary>
-    private static string PasswordFile() => $"root:x:0:0:root:/root:/bin/sh\n{UserName}:x:{UserId}:{GroupId}:{UserName}:{HomeDirectory}:/bin/sh\n";
+    // The home directory in the program's form: a Windows drive's colon would end the field.
+    internal static string PasswordFile() =>
+        $"root:x:0:0:root:/root:/bin/sh\n{UserName}:x:{UserId}:{GroupId}:{UserName}:{HostPaths.ToProgram(HomeDirectory)}:/bin/sh\n";
 
     private static string GroupFile() => $"root:x:0:\n{UserName}:x:{GroupId}:\n";
 

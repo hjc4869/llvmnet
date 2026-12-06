@@ -205,21 +205,26 @@ public static unsafe partial class HostSyscalls
         PathTooLongException => ENAMETOOLONG,
         ArgumentException => EINVAL,
         NotSupportedException => EINVAL,
-        Win32Exception { NativeErrorCode: 2 } => ENOENT,
-        Win32Exception { NativeErrorCode: 13 } => EACCES,
-        // On Linux the runtime reports the kernel's errno for other I/O failures; macOS numbers the errors it shares with
-        // Linux the same way up to ERANGE, and Windows reports a Win32 error code in the low half of the HRESULT.
-        IOException io when OperatingSystem.IsLinux() && (io.HResult & 0xffff) is > 0 and < 4096 => io.HResult & 0xffff,
-        IOException io when OperatingSystem.IsMacOS() && (io.HResult & 0xffff) is > 0 and < 4096 => FromDarwin(io.HResult & 0xffff),
+        // A Win32Exception (from starting a process) carries the system's own error number: errno on Linux and macOS, a
+        // Win32 error code on Windows.
+        Win32Exception win32 when OperatingSystem.IsWindows() => FromWin32(win32.NativeErrorCode),
+        Win32Exception win32 when OperatingSystem.IsMacOS() => FromDarwin(win32.NativeErrorCode),
+        Win32Exception { NativeErrorCode: > 0 and < 4096 } win32 => win32.NativeErrorCode,
+        // On Linux the runtime reports the kernel's errno for other I/O failures as the HRESULT itself; macOS numbers the
+        // errors it shares with Linux the same way up to ERANGE, except EDEADLK; and Windows reports a Win32 error code in
+        // the low half of the HRESULT. The runtime's own exceptions (0x8013xxxx, 0x8007xxxx on Unix) are EIO.
+        IOException { HResult: > 0 and < 4096 } io when OperatingSystem.IsLinux() => io.HResult,
+        IOException { HResult: > 0 and < 4096 } io when OperatingSystem.IsMacOS() => FromDarwin(io.HResult),
         IOException io when OperatingSystem.IsWindows() && (io.HResult & 0xffff0000) == unchecked((int)0x80070000) => FromWin32(io.HResult & 0xffff),
         _ => EIO
     };
 
-    private static int FromDarwin(int error) => error switch
+    internal static int FromDarwin(int error) => error switch
     {
-        <= ERANGE => error,
+        11 => EDEADLK,
+        > 0 and <= ERANGE => error,
         35 => EAGAIN,
-        45 => EOPNOTSUPP,
+        45 or 102 => EOPNOTSUPP,                      // ENOTSUP, EOPNOTSUPP
         60 => ETIMEDOUT,
         62 => ELOOP,
         63 => ENAMETOOLONG,
@@ -228,13 +233,13 @@ public static unsafe partial class HostSyscalls
         _ => EIO
     };
 
-    private static int FromWin32(int error) => error switch
+    internal static int FromWin32(int error) => error switch
     {
         2 or 3 => ENOENT,                             // ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND
         4 => EMFILE,                                  // ERROR_TOO_MANY_OPEN_FILES
         5 or 1920 => EACCES,                          // ERROR_ACCESS_DENIED, ERROR_CANT_ACCESS_FILE
         6 => EBADF,                                   // ERROR_INVALID_HANDLE
-        8 => ENOMEM,                                  // ERROR_NOT_ENOUGH_MEMORY
+        8 or 14 => ENOMEM,                            // ERROR_NOT_ENOUGH_MEMORY, ERROR_OUTOFMEMORY
         17 => EXDEV,                                  // ERROR_NOT_SAME_DEVICE
         19 => EROFS,                                  // ERROR_WRITE_PROTECT
         32 or 33 => EBUSY,                            // ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
@@ -243,9 +248,11 @@ public static unsafe partial class HostSyscalls
         87 or 123 => EINVAL,                          // ERROR_INVALID_PARAMETER, ERROR_INVALID_NAME
         109 or 232 => EPIPE,                          // ERROR_BROKEN_PIPE, ERROR_NO_DATA
         145 => ENOTEMPTY,                             // ERROR_DIR_NOT_EMPTY
+        193 => ENOEXEC,                               // ERROR_BAD_EXE_FORMAT
         206 => ENAMETOOLONG,                          // ERROR_FILENAME_EXCED_RANGE
         267 => ENOTDIR,                               // ERROR_DIRECTORY
         1314 => EPERM,                                // ERROR_PRIVILEGE_NOT_HELD (symbolic links without the privilege)
+        1921 => ELOOP,                                // ERROR_CANT_RESOLVE_FILENAME (too many symbolic links)
         _ => EIO
     };
 

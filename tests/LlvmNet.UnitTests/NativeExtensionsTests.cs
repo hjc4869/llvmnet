@@ -74,6 +74,16 @@ public sealed unsafe class NativeExtensionsTests
         Assert.Equal("Invalid library handle 0x40", Error());
     }
 
+    /// <summary>Review 1.94 (LC-34): on Windows, a library named with backslashes is found by its last component.</summary>
+    [Fact]
+    public void WindowsPathsNameTheirLastComponent()
+    {
+        NativeExtensions.Register(new Synthetic("unit-windows-path", "libunit-windows-path.so.1"));
+        nint handle = Open(@"C:\libraries\libunit-windows-path.so.1");
+        if (OperatingSystem.IsWindows()) Assert.NotEqual(0, handle);
+        else Assert.Equal(0, handle);
+    }
+
     [Fact]
     public void ErrorMessagesAreTruncatedToTheBuffer()
     {

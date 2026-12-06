@@ -44,7 +44,9 @@ public static unsafe partial class HostSyscalls
     {
         if (file == 0) return LoadingError("Dynamic loading not supported: a portable program cannot look up its own symbols");
         string path = Marshal.PtrToStringUTF8(file)!;
-        string name = path[(path.LastIndexOf('/') + 1)..];
+        // The last component; a Windows path from the host may separate them with backslashes.
+        int separator = OperatingSystem.IsWindows() ? path.LastIndexOfAny(['/', '\\']) : path.LastIndexOf('/');
+        string name = path[(separator + 1)..];
         if (NativeExtensions.Find(name) is not NativeExtension extension) return LoadingError("Dynamic loading not supported: " + path);
         lock (loadingGate)
         {
