@@ -147,6 +147,8 @@ grep -q '^#define __POPCNT__ 1' v2-macros.txt
 absent 'GCC_HAVE_SYNC_COMPARE_AND_SWAP_16' v2-macros.txt
 macros >baseline-macros.txt
 absent '__SSE2__|__x86_64__|__MMX__' baseline-macros.txt
+# Nor the target's other x86 names: __x86_64, its CPU and the segment qualifiers (TC-22, TC-26, review 1.20).
+absent '__x86_64 |__amd64|__k8|__tune_|__SEG_|__seg_' baseline-macros.txt
 macros --runtime=system | grep '^#define __SSE2__ 1' >/dev/null
 macros --runtime=system --isa=x86-64-v2 | grep '^#define __SSE4_1__ 1' >/dev/null
 # Portable mode takes the x86 SIMD feature flags up to SSE4.2 as aliases of --isa=x86-64-v2, passed on to Clang (so
