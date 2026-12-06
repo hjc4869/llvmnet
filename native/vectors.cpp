@@ -839,8 +839,10 @@ std::optional<Gather> Chain(llvm::InsertElementInst *end, const llvm::DataLayout
         if (!other.Same(gather.address) || other.offset - gather.address.offset != gather.stride * index) return std::nullopt;
     }
     gather.element = bytes;
+    // The stride is checked before the span is computed, which a stride near 2^64 / (lanes - 1) wraps around (review 1.21).
+    if (gather.stride < bytes || gather.stride > 64 || gather.stride % bytes != 0) return std::nullopt;
     gather.span = gather.stride * (lanes - 1) + bytes;
-    if (gather.stride < bytes || gather.stride % bytes != 0 || gather.span > 64) return std::nullopt;
+    if (gather.span > 64) return std::nullopt;
     return gather;
 }
 
@@ -926,7 +928,8 @@ std::vector<Gather> Plan(llvm::BasicBlock &block, const llvm::DataLayout &layout
             bool canBeNull = false, canBeFreed = false;
             auto known = static_cast<int64_t>(gather.address.root->getPointerDereferenceableBytes(layout, canBeNull, canBeFreed));
             int64_t start = -static_cast<int64_t>(gather.address.offset);
-            if (known > 0 && start < high && low < start + known) {
+            // Bytes that may be freed before the gather (dereferenceable-at-point semantics) prove nothing (review 1.21).
+            if (known > 0 && !canBeFreed && start < high && low < start + known) {
                 low = std::min(low, start);
                 high = std::max(high, start + known);
             }

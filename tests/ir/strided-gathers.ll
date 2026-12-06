@@ -3,12 +3,13 @@
 ; shows them dereferenceable: a global's or a dereferenceable argument's size (known, deref), another access of the
 ; same range in the same stretch of the block (covered, shared), but not one after a call (called) or through another
 ; root (plain's lanes are not inbounds of one base and are no gather); a gather whose lanes see a store between them
-; is no gather (stored). Otherwise the pieces start at the first lane and end at the last one (isolated, halves,
-; doubles). tests/vector-lowering.sh checks each function's -v line, "N strided gathers from M wide loads"; main
-; returns a mask of the results that differ from what the lanes hold.
+; is no gather (stored), nor are lanes whose span wraps around (wrapped). Otherwise the pieces start at the first lane
+; and end at the last one (isolated, halves, doubles). tests/vector-lowering.sh checks each function's -v line, "N
+; strided gathers from M wide loads"; main returns a mask of the results that differ from what the lanes hold.
 target triple = "x86_64-pc-linux-gnu"
 
 @table = internal global [24 x i8] c"\03\0A\11\18\1F\26\2D\34\3B\42\49\50\57\5E\65\6C\73\7A\81\88\8F\96\9D\A4", align 1
+@never = internal global i1 false
 @values = internal global [8 x double] [double 0.5, double 1.5, double 2.5, double 3.5, double 4.5, double 5.5, double 6.5, double 7.5], align 8
 
 define void @known(ptr %out) {
@@ -311,6 +312,27 @@ define void @doubles(ptr %p, ptr %out) {
   ret void
 }
 
+; Five lanes 2^62 + 4 bytes apart, the last one 16 bytes past the first modulo 2^64: their span overflows to 20 bytes,
+; but they are no gather (review 1.21). main calls it only when @never is set, which it is not.
+define void @wrapped(ptr %p, ptr %out) {
+  %ap1 = getelementptr inbounds i8, ptr %p, i64 4611686018427387908
+  %ap2 = getelementptr inbounds i8, ptr %p, i64 -9223372036854775800
+  %ap3 = getelementptr inbounds i8, ptr %p, i64 -4611686018427387892
+  %ap4 = getelementptr inbounds i8, ptr %p, i64 16
+  %a0 = load i32, ptr %p
+  %a1 = load i32, ptr %ap1
+  %a2 = load i32, ptr %ap2
+  %a3 = load i32, ptr %ap3
+  %a4 = load i32, ptr %ap4
+  %av0 = insertelement <5 x i32> poison, i32 %a0, i64 0
+  %av1 = insertelement <5 x i32> %av0, i32 %a1, i64 1
+  %av2 = insertelement <5 x i32> %av1, i32 %a2, i64 2
+  %av3 = insertelement <5 x i32> %av2, i32 %a3, i64 3
+  %av4 = insertelement <5 x i32> %av3, i32 %a4, i64 4
+  store <5 x i32> %av4, ptr %out
+  ret void
+}
+
 define i32 @main() {
 entry:
   %buf = alloca [64 x i8], align 16
@@ -399,6 +421,12 @@ run:
   %doubles.any = call i1 @llvm.vector.reduce.or.v4i1(<4 x i1> %doubles.ne)
   %doubles.bit = select i1 %doubles.any, i32 512, i32 0
   %result = or i32 %mask8, %doubles.bit
+  %wrap = load volatile i1, ptr @never
+  br i1 %wrap, label %wrapped, label %done.all
+wrapped:
+  call void @wrapped(ptr %buf, ptr %out)
+  br label %done.all
+done.all:
   ret i32 %result
 }
 
