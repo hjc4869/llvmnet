@@ -63,7 +63,16 @@ public static unsafe class Cxx
     public static int UncaughtExceptions() => uncaughtExceptions;
 
     public static bool HasGlobal(string name) => name.StartsWith("_ZTI", StringComparison.Ordinal) || name.StartsWith("_ZTVN10__cxxabiv1", StringComparison.Ordinal) || name is "__dso_handle" or "_ZSt7nothrow" or "_ZNSt3__17nothrowE";
-    public static nint Global(string name) => typeGlobals.GetOrAdd(name, CreateGlobal);
+    /// <summary>
+    /// The bridge's definition of a C++ runtime global (system mode): a type_info placeholder, a type_info vtable, the
+    /// nothrow tag, __dso_handle. Created under a lock, so two threads asking for a new one at once do not both allocate.
+    /// </summary>
+    public static nint Global(string name)
+    {
+        if (typeGlobals.TryGetValue(name, out nint address)) return address;
+        lock (typeGlobals)
+            return typeGlobals.TryGetValue(name, out address) ? address : typeGlobals[name] = CreateGlobal(name);
+    }
     private static nint CreateGlobal(string name)
     {
         nint address = Memory.Allocate(128, 8);
@@ -97,26 +106,32 @@ public static unsafe class Cxx
             ["St11logic_error"] = ("St9exception", "std::logic_error"),
             ["St12length_error"] = ("St11logic_error", "std::length_error"),
         };
-        private static readonly ConcurrentDictionary<string, (nint Vtable, nint What)> types = new(StringComparer.Ordinal);
+        private static readonly Dictionary<string, (nint Vtable, nint What)> types = new(StringComparer.Ordinal);
         private static readonly nint destructor = SystemAbi.RegisterCallback((nint)(delegate* unmanaged[Cdecl]<nint, void>)&NativeDestroy, (nint)(delegate* managed<nint, void>)&Destroy);
         private static readonly nint what = SystemAbi.RegisterCallback((nint)(delegate* unmanaged[Cdecl]<nint, nint>)&NativeText, (nint)(delegate* managed<nint, nint>)&Text);
 
         internal static void Throw(string type, nint message = 0)
         {
-            (nint vtable, nint text) = types.GetOrAdd(type, static type =>
+            (nint vtable, nint text) = Type(type);
+            nint value = AllocateException(2 * sizeof(nint));
+            *(nint*)value = vtable;
+            *(nint*)(value + sizeof(nint)) = message != 0 ? message : text;
+            Cxx.Throw(value, Global("_ZTI" + type), 0);
+        }
+
+        private static (nint Vtable, nint What) Type(string type)
+        {
+            lock (types)
             {
+                if (types.TryGetValue(type, out var known)) return known;
                 // offset to top, type_info, the complete and deleting destructors, what().
                 nint slots = Memory.AllocateGlobal(5 * sizeof(nint), 16);
                 ((nint*)slots)[1] = Global("_ZTI" + type);
                 ((nint*)slots)[2] = destructor;
                 ((nint*)slots)[3] = destructor;
                 ((nint*)slots)[4] = what;
-                return (slots + 2 * sizeof(nint), Marshal.StringToCoTaskMemUTF8(Classes[type].What));
-            });
-            nint value = AllocateException(2 * sizeof(nint));
-            *(nint*)value = vtable;
-            *(nint*)(value + sizeof(nint)) = message != 0 ? message : text;
-            Cxx.Throw(value, Global("_ZTI" + type), 0);
+                return types[type] = (slots + 2 * sizeof(nint), Marshal.StringToCoTaskMemUTF8(Classes[type].What));
+            }
         }
 
         private static void Destroy(nint value) { }

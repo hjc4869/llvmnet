@@ -142,6 +142,7 @@ public static class NativeExtensions
     [CExport("__llvmnet_ext_register")]
     public static void RegisterWrapper(nint extension, nint name, nint function)
     {
+        if (extension == 0 || name == 0) return;
         lock (wrappers) wrappers[(Marshal.PtrToStringUTF8(extension)!, Marshal.PtrToStringUTF8(name)!)] = function;
     }
 

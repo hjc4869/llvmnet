@@ -96,6 +96,33 @@ public sealed unsafe class CxxTests
     }
 
     [Fact]
+    public void GlobalsAreCreatedOnceAcrossThreads()
+    {
+        // Review 2.9: concurrent first requests for one placeholder each allocated one, and all but one leaked.
+        string name = $"_ZTIN4unit{Guid.NewGuid():N}E";
+        using var start = new Barrier(8);
+        var addresses = new ConcurrentBag<nint>();
+        var threads = Enumerable.Range(0, 8).Select(_ => new Thread(() => { start.SignalAndWait(); addresses.Add(Cxx.Global(name)); })).ToList();
+        threads.ForEach(thread => thread.Start());
+        threads.ForEach(thread => thread.Join());
+        Assert.Single(addresses.Distinct());
+        Assert.Equal(addresses.First(), Cxx.Global(name));
+    }
+
+    [Fact]
+    public void SystemSymbolsAreLookedUpOnce()
+    {
+        // Review 5.9: every sigsetjmp, siglongjmp and llvm.get.rounding in system mode called dlsym.
+        if (!OperatingSystem.IsLinux() || RuntimeInformation.ProcessArchitecture != Architecture.X64) return;
+        nint cache = 0;
+        nint first = SystemAbi.Symbol(ref cache, "libc.so.6", "pthread_sigmask");
+        Assert.NotEqual(0, first);
+        Assert.Equal(first, cache);
+        Assert.Equal(first, SystemAbi.Symbol("libc.so.6", "pthread_sigmask"));
+        Assert.Equal(first, SystemAbi.Symbol(ref cache, "libc.so.6", "no-such-symbol-is-asked-again"));
+    }
+
+    [Fact]
     public void AbortedGuardLetsTheNextCallerInitialize()
     {
         nint guard = (nint)NativeMemory.AllocZeroed(8);

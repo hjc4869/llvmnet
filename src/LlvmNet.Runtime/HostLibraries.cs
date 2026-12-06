@@ -234,11 +234,13 @@ public static unsafe class NativeCallbacks
 
     /// <summary>
     /// The slot of <paramref name="targets"/> that holds <paramref name="target"/>, storing it in a free slot first when
-    /// needed; ends the process with a message when every slot holds another function.
+    /// needed; ends the process with a message when every slot holds another function. A null function has no slot (a
+    /// free slot holds 0): the generated thunk lookup passes it to the host as null.
     /// </summary>
     public static int Slot(nint[] targets, nint target, string extension, string type)
     {
         ArgumentNullException.ThrowIfNull(targets);
+        ArgumentOutOfRangeException.ThrowIfZero(target);
         lock (gate)
         {
             for (int index = 0; index < targets.Length; index++)

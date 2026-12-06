@@ -5,7 +5,8 @@ namespace LlvmNet.Runtime;
 
 public static unsafe class SystemAbi
 {
-    private static readonly ConcurrentDictionary<string, nint> libraries = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, Lazy<nint>> libraries = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<(string Library, string Name), nint> symbols = new();
     private static readonly ConcurrentDictionary<nint, nint> variadicCallbacks = new();
     private static readonly ConcurrentDictionary<nint, nint> managedCallbacks = new();
     private static readonly ConcurrentDictionary<nint, byte> nativeVariadicFunctions = new();
@@ -34,13 +35,33 @@ public static unsafe class SystemAbi
             throw new NotSupportedException("Indirect native variadic calls are not supported; compile the callback to bitcode.");
         return target;
     }
+
+    /// <summary>
+    /// A native library's export (system mode): looked up once, since emitted code asks again each time it takes the
+    /// address of a native variadic function. Each library is loaded once, so a race does not leave an extra reference.
+    /// </summary>
     public static nint Symbol(string library, string name)
     {
+        if (symbols.TryGetValue((library, name), out nint address)) return address;
         if (!OperatingSystem.IsLinux() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
             throw new PlatformNotSupportedException("This assembly targets the Linux x86-64 native system ABI.");
-        nint handle = libraries.GetOrAdd(library, NativeLibrary.Load);
-        return NativeLibrary.GetExport(handle, name);
+        nint handle = libraries.GetOrAdd(library, static library => new Lazy<nint>(() => NativeLibrary.Load(library))).Value;
+        address = NativeLibrary.GetExport(handle, name);
+        symbols.TryAdd((library, name), address);
+        return address;
     }
+
+    /// <summary>
+    /// <see cref="Symbol(string, string)"/> kept in a static field of the caller, for the runtime's calls on hot paths
+    /// (sigsetjmp's and siglongjmp's signal mask, llvm.get.rounding): after the first, a field read.
+    /// </summary>
+    internal static nint Symbol(ref nint cache, string library, string name)
+    {
+        nint address = Volatile.Read(ref cache);
+        if (address == 0) Volatile.Write(ref cache, address = Symbol(library, name));
+        return address;
+    }
+
     public static void Flush()
     {
         var fflush = (delegate* unmanaged[Cdecl]<nint, int>)Symbol("libc.so.6", "fflush");

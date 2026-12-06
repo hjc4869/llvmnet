@@ -4,10 +4,12 @@ namespace LlvmNet.Runtime;
 public static class MathIntrinsics
 {
     /// <summary>llvm.get.rounding: FLT_ROUNDS of the host's floating-point environment in system mode; round-to-nearest otherwise.</summary>
+    private static nint fegetround;
+
     public static unsafe int GetRounding(int system)
     {
         if (system == 0) return 1;
-        var getRounding = (delegate* unmanaged[Cdecl]<int>)SystemAbi.Symbol("libm.so.6", "fegetround");
+        var getRounding = (delegate* unmanaged[Cdecl]<int>)SystemAbi.Symbol(ref fegetround, "libm.so.6", "fegetround");
         return getRounding() switch { 0 => 1, 0x400 => 3, 0x800 => 2, 0xc00 => 0, _ => -1 };
     }
 
