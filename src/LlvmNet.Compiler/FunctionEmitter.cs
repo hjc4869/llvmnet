@@ -2748,10 +2748,27 @@ internal sealed class FunctionEmitter : ValueEmitter
         }
         if (operation == "ldexp")
         {
+            // The exponent is signed whatever its width (review 1.43): a narrow one is sign-extended, a 64-bit one
+            // beyond int's range saturates, where the result is infinity or zero anyway. x86_fp80 with an i32 exponent
+            // the linker turns into ldexpl; with another width it is Float80.Ldexp.
+            nint exponent = Llvm.LLVMGetOperand(instruction, 1);
+            nint exponentType = Llvm.LLVMTypeOf(exponent);
+            int exponentWidth = TypeSystem.Width(exponentType);
+            if (exponentWidth > 64)
+                throw new NotSupportedException($"Unsupported exponent width: {name}");
             Load(Llvm.LLVMGetOperand(instruction, 0));
-            Load(Llvm.LLVMGetOperand(instruction, 1));
-            Il.Emit(OpCodes.Conv_I4);
-            Il.Emit(OpCodes.Call, typeof(MathIntrinsics).GetMethod(Types.Map(Llvm.LLVMTypeOf(instruction)) == typeof(float) ? nameof(MathIntrinsics.LdexpF) : nameof(MathIntrinsics.Ldexp))!);
+            Load(exponent);
+            SignExtend(exponentType);
+            if (exponentWidth > 32)
+            {
+                Il.Emit(OpCodes.Ldc_I8, (long)int.MinValue);
+                Il.Emit(OpCodes.Ldc_I8, (long)int.MaxValue);
+                Il.Emit(OpCodes.Call, typeof(Math).GetMethod(nameof(Math.Clamp), [typeof(long), typeof(long), typeof(long)])!);
+                Il.Emit(OpCodes.Conv_I4);
+            }
+            Type result = Types.Map(Llvm.LLVMTypeOf(instruction));
+            Il.Emit(OpCodes.Call, result == typeof(Float80) ? typeof(Float80).GetMethod(nameof(Float80.Ldexp))! :
+                typeof(MathIntrinsics).GetMethod(result == typeof(float) ? nameof(MathIntrinsics.LdexpF) : nameof(MathIntrinsics.Ldexp))!);
             return;
         }
         if (TypeSystem.Kind(Llvm.LLVMTypeOf(instruction)) == 4)
@@ -2917,7 +2934,11 @@ internal sealed class FunctionEmitter : ValueEmitter
                 else
                     Il.Emit(comparison == 0 ? signed ? OpCodes.Cgt : OpCodes.Cgt_Un : signed ? OpCodes.Clt : OpCodes.Clt_Un);
             }
+            // -1, 0 or 1 as an int32; a result wider than 32 bits is a long or a UInt128 (review 1.42).
             Il.Emit(OpCodes.Sub);
+            int resultWidth = TypeSystem.Width(Llvm.LLVMTypeOf(instruction));
+            if (resultWidth > 32) Il.Emit(OpCodes.Conv_I8);
+            if (resultWidth > 64) Il.Emit(OpCodes.Call, typeof(WideInteger).GetMethod(nameof(WideInteger.FromSigned))!);
             Normalize(Llvm.LLVMTypeOf(instruction));
             return;
         }
