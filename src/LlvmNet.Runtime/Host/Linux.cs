@@ -35,7 +35,7 @@ internal static class Linux
 
     // mmap(2), mremap(2), msync(2), madvise(2).
     internal const int PROT_WRITE = 2, MAP_SHARED = 1, MAP_PRIVATE = 2, MAP_FIXED = 0x10, MAP_ANONYMOUS = 0x20,
-        MAP_FIXED_NOREPLACE = 0x100000, MREMAP_MAYMOVE = 1, MADV_DONTNEED = 4;
+        MAP_FIXED_NOREPLACE = 0x100000, MREMAP_MAYMOVE = 1, MADV_DONTNEED = 4, MS_ASYNC = 1, MS_INVALIDATE = 2, MS_SYNC = 4;
     internal const long PageSize = 4096;
 
     // futex(2), clone(2).

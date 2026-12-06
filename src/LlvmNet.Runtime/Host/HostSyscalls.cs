@@ -96,7 +96,7 @@ public static unsafe partial class HostSyscalls
                 Linux.Syscall.Ppoll => Poll((PollDescriptor*)a, (int)b, c == 0 ? -1 : MillisecondsFromTimespec((Timespec*)c)),
                 Linux.Syscall.SchedYield => Yield(),
                 Linux.Syscall.Mremap => Remap((nint)a, b, c, (int)d),
-                Linux.Syscall.Msync => Synchronize((nint)a, b),
+                Linux.Syscall.Msync => Synchronize((nint)a, b, (int)c),
                 Linux.Syscall.Madvise => Advise((nint)a, b, (int)c),
                 Linux.Syscall.Dup => Duplicate((int)a, -1, 0),
                 Linux.Syscall.Dup2 => (int)a == (int)b ? (Lookup((int)a) is null ? -EBADF : b) : Duplicate((int)a, (int)b, 0),

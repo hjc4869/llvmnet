@@ -38,6 +38,7 @@ public static unsafe partial class HostSyscalls
         internal readonly FreeSpan?[]? Spans;            // slab: the free span that starts or ends at a page
         internal readonly ulong[]? Used;                 // slab: pages handed out since calloc, cleared before reuse
         internal readonly ulong[]? Unmapped;             // block: pages already unmapped
+        internal Dictionary<int, Mapping>? Replaced;     // block: pages MAP_FIXED gave to another mapping
         internal int MappedPages;
 
         internal Region(nint allocation, int pages, Mapping? only)
@@ -62,7 +63,10 @@ public static unsafe partial class HostSyscalls
 
         internal nint Address(int page) => Start + (nint)page * (nint)PageSize;
 
-        internal Mapping? Owner(int page) => Owners is not null ? Owners[page] : (Unmapped![page >> 6] & 1UL << page) == 0 ? Only : null;
+        internal Mapping? Owner(int page) =>
+            Owners is not null ? Owners[page] :
+            (Unmapped![page >> 6] & 1UL << page) != 0 ? null :
+            Replaced is not null && Replaced.TryGetValue(page, out Mapping? replacement) ? replacement : Only;
     }
 
     /// <summary>Free pages of a slab, linked into the free list for its length.</summary>
@@ -118,6 +122,12 @@ public static unsafe partial class HostSyscalls
     }
 
     private static long PageRound(long length) => (length + PageSize - 1) & ~(PageSize - 1);
+
+    /// <summary>
+    /// Whether [address, address + length) lies in the address space. A range that starts above its end or wraps past it
+    /// would otherwise reach every mapping; Linux refuses one against the end of the user address space.
+    /// </summary>
+    private static bool InAddressSpace(nint address, long length) => address >= 0 && length <= nint.MaxValue - address;
 
     private static nint PageAlign(nint address) => (address + (nint)PageSize - 1) & ~(nint)(PageSize - 1);
 
@@ -389,18 +399,34 @@ public static unsafe partial class HostSyscalls
         if ((flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) != 0)
         {
             if ((address & (PageSize - 1)) != 0) return -EINVAL;
-            lock (mappingGate)
+            if (!InAddressSpace(address, size)) return -ENOMEM;
+            OpenFile? released = null;
+            try
             {
-                List<PageRun> covering = MappedRuns(address, size);
-                if ((flags & MAP_FIXED_NOREPLACE) != 0 && covering.Count > 0) return -EEXIST;
-                // Only pages of one existing private mapping can be replaced in place.
-                if (covering.Count != 1 || covering[0].Address != address || covering[0].Length != size || covering[0].Mapping.Shared ||
-                    type == MAP_SHARED || file is not null && covering[0].Mapping.File is null)
-                    return -EINVAL;
-                var replacement = new Mapping(address, size, false, true, file is null ? null : Retain(file), offset);
-                Fill(replacement, address, size);
-                if (replacement.File is not null) Release(replacement.File);
-                return address;
+                lock (mappingGate)
+                {
+                    List<PageRun> covering = MappedRuns(address, size);
+                    if ((flags & MAP_FIXED_NOREPLACE) != 0 && covering.Count > 0) return -EEXIST;
+                    // Only pages of one existing private mapping can be replaced in place.
+                    if (covering.Count != 1 || covering[0].Address != address || covering[0].Length != size || covering[0].Mapping.Shared ||
+                        type == MAP_SHARED || file is not null && covering[0].Mapping.File is null)
+                        return -EINVAL;
+                    PageRun run = covering[0];
+                    var replacement = new Mapping(address, size, false, true, file is null ? null : Retain(file), offset);
+                    try { Fill(replacement, address, size); }
+                    catch { released = replacement.File; throw; }
+                    // Anonymous pages under an anonymous mapping stay the old mapping's, so they can still be remapped as one,
+                    // as Linux merges the two. Otherwise they are the replacement's from now on, which MADV_DONTNEED and
+                    // mremap read them from, and the old mapping's file goes with its last page.
+                    if (replacement.File is null && run.Mapping.File is null) return address;
+                    GivePages(run, replacement);
+                    if ((run.Mapping.MappedPages -= run.Pages) == 0) released = run.Mapping.File;
+                    return address;
+                }
+            }
+            finally
+            {
+                if (released is not null) Release(released);
             }
         }
         return NewMapping(size, type == MAP_SHARED, (protection & PROT_WRITE) != 0, file, offset);
@@ -408,58 +434,101 @@ public static unsafe partial class HostSyscalls
 
     private static long Unmap(nint address, long length)
     {
-        if ((address & (PageSize - 1)) != 0 || length <= 0 || length > LargestRange) return -EINVAL;
-        List<OpenFile>? files = null;
-        lock (mappingGate)
-            foreach (PageRun run in MappedRuns(address, PageRound(length)))
-            {
-                WriteBack(run.Mapping, run.Address, run.Length);
-                // Unmapped pages leave the address-space budget at once; slab pages are free for the next mapping.
-                mappedBytes -= run.Length;
-                if ((run.Mapping.MappedPages -= run.Pages) == 0 && run.Mapping.File is not null) (files ??= []).Add(run.Mapping.File);
-                ReleasePages(run.Region, run.First, run.Pages);
-            }
+        if ((address & (PageSize - 1)) != 0 || length <= 0 || length > LargestRange || !InAddressSpace(address, PageRound(length))) return -EINVAL;
+        List<OpenFile>? files;
+        lock (mappingGate) files = UnmapPages(address, PageRound(length));
         if (files is not null) foreach (OpenFile file in files) Release(file);
         return 0;
     }
 
-    private static long Synchronize(nint address, long length)
+    /// <summary>
+    /// Unmaps the mapped pages in [address, address + size), with mappingGate held. Returns the files whose last mapped page
+    /// went, for the caller to release once it has let go of the lock.
+    /// </summary>
+    private static List<OpenFile>? UnmapPages(nint address, long size)
     {
-        if ((address & (PageSize - 1)) != 0 || length < 0 || length > LargestRange) return -EINVAL;
-        lock (mappingGate)
+        List<OpenFile>? files = null;
+        foreach (PageRun run in MappedRuns(address, size))
         {
-            List<PageRun> covering = MappedRuns(address, PageRound(Math.Max(length, 1)));
-            if (covering.Count == 0) return -ENOMEM;
-            if (length > 0) foreach (PageRun run in covering) WriteBack(run.Mapping, run.Address, run.Length);
+            // munmap does not fail when writing a shared mapping back does; Linux reports such an error at a later fsync.
+            try { WriteBack(run.Mapping, run.Address, run.Length); }
+            catch (IOException) { }
+            // Unmapped pages leave the address-space budget at once; slab pages are free for the next mapping.
+            mappedBytes -= run.Length;
+            if ((run.Mapping.MappedPages -= run.Pages) == 0 && run.Mapping.File is not null) (files ??= []).Add(run.Mapping.File);
+            ReleasePages(run.Region, run.First, run.Pages);
         }
-        return 0;
+        return files;
+    }
+
+    /// <summary>Gives the pages of a run to the mapping MAP_FIXED put in their place.</summary>
+    private static void GivePages(PageRun run, Mapping mapping)
+    {
+        Region region = run.Region;
+        for (int page = run.First; page < run.First + run.Pages; page++)
+            if (region.Owners is not null) region.Owners[page] = mapping;
+            else (region.Replaced ??= [])[page] = mapping;
+    }
+
+    /// <summary>
+    /// msync: writes the shared writable pages in the range back to their files, and with MS_SYNC on to the disk. As on
+    /// Linux, a range with unmapped pages fails with ENOMEM once the mapped ones are written.
+    /// </summary>
+    private static long Synchronize(nint address, long length, int flags)
+    {
+        if ((address & (PageSize - 1)) != 0 || length < 0 || (flags & ~(MS_ASYNC | MS_INVALIDATE | MS_SYNC)) != 0 ||
+            (flags & (MS_ASYNC | MS_SYNC)) == (MS_ASYNC | MS_SYNC))
+            return -EINVAL;
+        if (length > LargestRange || !InAddressSpace(address, PageRound(length))) return -ENOMEM;
+        long size = PageRound(length);
+        if (size == 0) return 0;
+        long mapped = 0;
+        lock (mappingGate)
+            foreach (PageRun run in MappedRuns(address, size))
+            {
+                WriteBack(run.Mapping, run.Address, run.Length);
+                if ((flags & MS_SYNC) != 0 && run.Mapping.Shared && run.Mapping.Writable && run.Mapping.File?.Stream is FileStream stream)
+                    lock (stream) stream.Flush(flushToDisk: true);
+                mapped += run.Length;
+            }
+        return mapped < size ? -ENOMEM : 0;
     }
 
     private static long Remap(nint address, long oldLength, long newLength, int flags)
     {
-        if ((address & (PageSize - 1)) != 0 || oldLength <= 0 || newLength <= 0) return -EINVAL;
+        // MREMAP_FIXED and MREMAP_DONTUNMAP have no equivalent here.
+        if ((address & (PageSize - 1)) != 0 || oldLength <= 0 || newLength <= 0 || (flags & ~MREMAP_MAYMOVE) != 0) return -EINVAL;
         if (oldLength > LargestRange || newLength > LargestRange) return -ENOMEM;
         long oldSize = PageRound(oldLength), newSize = PageRound(newLength);
         if (newSize / PageSize > int.MaxValue) return -ENOMEM;
-        Mapping mapping;
-        lock (mappingGate)
+        if (!InAddressSpace(address, oldSize)) return -EFAULT;
+        List<OpenFile>? files = null;
+        try
         {
-            List<PageRun> covering = MappedRuns(address, oldSize);
-            if (covering.Count != 1 || covering[0].Address != address || covering[0].Length != oldSize) return -EFAULT;
-            mapping = covering[0].Mapping;
-            if (newSize > oldSize && GrowInPlace(covering[0], (int)((newSize - oldSize) / PageSize))) return address;
+            // Under the lock throughout, so another thread's munmap cannot free the pages while they are copied.
+            lock (mappingGate)
+            {
+                List<PageRun> covering = MappedRuns(address, oldSize);
+                if (covering.Count != 1 || covering[0].Address != address || covering[0].Length != oldSize) return -EFAULT;
+                Mapping mapping = covering[0].Mapping;
+                if (newSize <= oldSize)
+                {
+                    if (newSize < oldSize) files = UnmapPages(address + (nint)newSize, oldSize - newSize);
+                    return address;
+                }
+                if (GrowInPlace(covering[0], (int)((newSize - oldSize) / PageSize))) return address;
+                if ((flags & MREMAP_MAYMOVE) == 0) return -ENOMEM;
+                long moved = NewMapping(newSize, mapping.Shared, mapping.Writable, mapping.File, mapping.Offset + (address - mapping.Address));
+                if (moved < 0) return moved;
+                Buffer.MemoryCopy((void*)address, (void*)moved, newSize, oldSize);
+                files = UnmapPages(address, oldSize);
+                return moved;
+            }
         }
-        if (newSize <= oldSize)
+        finally
         {
-            if (newSize < oldSize) Unmap(address + (nint)newSize, oldSize - newSize);
-            return address;
+            if (files is not null) foreach (OpenFile file in files) Release(file);
         }
-        if ((flags & MREMAP_MAYMOVE) == 0) return -ENOMEM;
-        long moved = NewMapping(newSize, mapping.Shared, mapping.Writable, mapping.File, mapping.Offset + (address - mapping.Address));
-        if (moved < 0) return moved;
-        Buffer.MemoryCopy((void*)address, (void*)moved, newSize, oldSize);
-        Unmap(address, oldSize);
-        return moved;
     }
 
     /// <summary>Extends an anonymous mapping's run over the free slab pages that follow it, as Linux grows a mapping into free address space.</summary>
@@ -525,7 +594,7 @@ public static unsafe partial class HostSyscalls
     /// <summary>MADV_DONTNEED gives private pages their initial contents back, as Linux does; other advice is accepted and ignored.</summary>
     private static long Advise(nint address, long length, int advice)
     {
-        if ((address & (PageSize - 1)) != 0 || length < 0 || length > LargestRange) return -EINVAL;
+        if ((address & (PageSize - 1)) != 0 || length < 0 || length > LargestRange || !InAddressSpace(address, PageRound(length))) return -EINVAL;
         if (advice != MADV_DONTNEED) return 0;
         lock (mappingGate)
             foreach (PageRun run in MappedRuns(address, PageRound(length)))
