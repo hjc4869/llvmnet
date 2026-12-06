@@ -1,6 +1,7 @@
 /* llvmnet port of musl: as upstream, with a 4096-byte buffer instead of BUFSIZ (1024). glibc sizes stdio buffers
  * by st_blksize, 4096 on Linux file systems, so portable programs flush where native builds do, and each host write
- * call carries four times the data (PF-03). BUFSIZ itself, part of the dotnet64-v2 ABI, stays 1024. */
+ * call carries four times the data (PF-03). BUFSIZ itself, part of the dotnet64-v2 ABI, stays 1024. An empty mode
+ * fails with EINVAL as in glibc; upstream, where strchr finds the terminator, makes a write-only stream (LC-35). */
 #include "stdio_impl.h"
 #include <stdlib.h>
 #include <sys/ioctl.h>
@@ -17,7 +18,7 @@ FILE *__fdopen(int fd, const char *mode)
 	struct winsize wsz;
 
 	/* Check for valid initial mode character */
-	if (!strchr("rwa", *mode)) {
+	if (!*mode || !strchr("rwa", *mode)) {
 		errno = EINVAL;
 		return 0;
 	}

@@ -7,7 +7,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 rm -rf "$test_output"
 mkdir -p "$test_output/native" "$test_output/jit" "$test_output/aot"
 source_file="$root/tests/c/host-errors.c"
-clang-22 -O1 -w "$source_file" -o "$test_output/host-native"
+clang-22 -O1 -w "$source_file" -o "$test_output/host-native" -lm
 (cd "$test_output/native" && ../host-native >../native.txt)
 "$llvmnet" --runtime=portable -O1 -w "$source_file" -o "$test_output/host.dll"
 (cd "$test_output/jit" && timeout 120 dotnet ../host.dll >../jit.txt)

@@ -6,6 +6,7 @@
 #include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <fenv.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
@@ -867,6 +868,39 @@ static void copies_and_devices(void)
     chdir("..");
 }
 
+/* Two libc ports: fdopen refuses an empty mode, and fegetenv stores the environment it reports. */
+static void libc_ports(void)
+{
+    int descriptor = open("/dev/null", O_RDONLY);
+    errno = 0;
+    FILE *stream = fdopen(descriptor, "");
+    printf("%-44s %s %s\n", "fdopen with an empty mode", stream ? "stream" : "null", name(errno));
+    if (stream) fclose(stream); else close(descriptor);
+    errno = 0;
+    stream = fopen("empty-mode", "");
+    printf("%-44s %s %s\n", "fopen with an empty mode", stream ? "stream" : "null", name(errno));
+    if (stream) fclose(stream);
+    FACT("fopen with an empty mode creates no file", access("empty-mode", F_OK) != 0);
+    char buffer[16];
+    errno = 0;
+    stream = fmemopen(buffer, sizeof buffer, "");
+    printf("%-44s %s %s\n", "fmemopen with an empty mode", stream ? "stream" : "null", name(errno));
+    if (stream) fclose(stream);
+    errno = 0;
+    stream = fopencookie(0, "", (cookie_io_functions_t){ 0 });
+    printf("%-44s %s %s\n", "fopencookie with an empty mode", stream ? "stream" : "null", name(errno));
+    if (stream) fclose(stream);
+    fenv_t first, second;
+    memset(&first, 0xa5, sizeof first);
+    memset(&second, 0x5a, sizeof second);
+    CHECK("fegetenv", fegetenv(&first));
+    fegetenv(&second);
+    printf("%-44s %#x %#x\n", "fegetenv control word and MXCSR", first.__control_word, first.__mxcsr);
+    FACT("fegetenv twice stores the same", first.__control_word == second.__control_word &&
+        first.__mxcsr == second.__mxcsr && first.__status_word == second.__status_word);
+    CHECK("fesetenv what fegetenv stored", fesetenv(&first));
+}
+
 static void memory(void)
 {
     char *anonymous = mmap(0, 1 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -1175,6 +1209,7 @@ int main(void)
     path_descriptors();
     creation_modes();
     copies_and_devices();
+    libc_ports();
     memory();
     process();
     masked_waits();
