@@ -134,6 +134,30 @@ static int external_mask(void)
     return 0;
 }
 
+/* review 1.73: a blocked signal from outside with the default action stays pending, and ignoring it discards it. */
+static int external_default(void)
+{
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGTERM);
+    sigprocmask(SIG_BLOCK, &set, 0);
+    printf("ready\n");
+    fflush(stdout);
+    sigset_t pending;
+    for (int tick = 0; tick < 1000; tick++) {
+        sigpending(&pending);
+        if (sigismember(&pending, SIGTERM)) break;
+        pause_ms(10);
+    }
+    printf("while blocked: pending %d\n", sigismember(&pending, SIGTERM));
+    signal(SIGTERM, SIG_IGN);
+    sigpending(&pending);
+    printf("after ignoring: pending %d\n", sigismember(&pending, SIGTERM));
+    sigprocmask(SIG_UNBLOCK, &set, 0);
+    printf("survived\n");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) return 2;
@@ -143,6 +167,7 @@ int main(int argc, char **argv)
     if (!strcmp(name, "pi-mutex")) return pi_mutex_test();
     if (!strcmp(name, "fast-formats")) return fast_formats();
     if (!strcmp(name, "external-mask")) return external_mask();
+    if (!strcmp(name, "external-default")) return external_default();
     fprintf(stderr, "unknown check %s\n", name);
     return 2;
 }

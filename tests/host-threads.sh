@@ -9,7 +9,7 @@ mkdir -p "$test_output/native" "$test_output/portable"
 source_file="$root/tests/c/host-threads.c"
 clang-22 -O1 -w -pthread "$source_file" -o "$test_output/native/host-threads"
 "$llvmnet" --runtime=portable -O1 -w -pthread "$source_file" -o "$test_output/portable/host-threads.dll"
-checks=(main-exit explicit-sched pi-mutex)
+checks=(main-exit explicit-sched pi-mutex external-mask external-default)
 # Sends SIGTERM once the program reports that it is ready.
 signal_when_ready() {
     local output="$1"
@@ -26,7 +26,7 @@ run() {
     local command=("$test_output/native/host-threads")
     [[ "$mode" == portable ]] && command=(dotnet "$test_output/portable/host-threads.dll")
     case "$check" in
-    external-mask) signal_when_ready "$output" timeout 60 "${command[@]}" "$check" || status=$? ;;
+    external-*) signal_when_ready "$output" timeout 60 "${command[@]}" "$check" || status=$? ;;
     *) (cd "$test_output/$mode" && timeout 60 "${command[@]}" "$check" >"$output") || status=$? ;;
     esac
     printf 'exit %d\n' "$status" >>"$output"

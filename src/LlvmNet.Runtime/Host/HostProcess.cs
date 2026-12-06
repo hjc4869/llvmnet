@@ -8,8 +8,10 @@ namespace LlvmNet.Runtime;
 
 /// <summary>
 /// Process services: exit, signals, child processes, identity and limits. Signals raised inside the process are
-/// delivered synchronously on the raising thread, honoring masks; signals from outside reach installed handlers on a
-/// .NET signal thread. posix_spawn, system and popen start host processes through __llvmnet_spawn.
+/// delivered synchronously on the raising thread, honoring masks. Signals from outside honor the main thread's mask:
+/// one it blocks stays pending for the process, and the main thread runs its handler when it unblocks it; others reach
+/// installed handlers on a .NET signal thread, one handler at a time. posix_spawn, system and popen start host
+/// processes through __llvmnet_spawn.
 /// </summary>
 public static unsafe partial class HostSyscalls
 {
@@ -18,8 +20,47 @@ public static unsafe partial class HostSyscalls
     private static readonly Dictionary<int, PosixSignalRegistration> signalRegistrations = [];
     [ThreadStatic] private static ulong blockedSignals;
     [ThreadStatic] private static ulong pendingSignals;
+    /// <summary>Whether this is the main thread: the first to set a thread pointer.</summary>
+    [ThreadStatic] private static bool mainThread;
+    /// <summary>The main thread's signal mask, which signals from outside honor.</summary>
+    private static ulong mainBlockedSignals;
+    /// <summary>Signals from outside that arrived while the main thread blocked them.</summary>
+    private static ulong processPendingSignals;
+    /// <summary>Handlers of signals from outside run one at a time, as they would on the one thread of a native program.</summary>
+    private static readonly object externalGate = new();
+    /// <summary>
+    /// The signals from outside that every host can deliver. Blocking one on the main thread registers for it even with the
+    /// default action, so it stays pending instead of ending the process at once.
+    /// </summary>
+    private const ulong HostSignals = 1UL << (SIGHUP - 1) | 1UL << (SIGINT - 1) | 1UL << (SIGQUIT - 1) | 1UL << (SIGTERM - 1);
 
     private static ulong Bit(int signal) => 1UL << (signal - 1);
+
+    /// <summary>Makes the calling thread the main thread, whose mask signals from outside honor.</summary>
+    private static void BecomeMainThread()
+    {
+        mainThread = true;
+        Interlocked.Exchange(ref mainBlockedSignals, blockedSignals);
+    }
+
+    /// <summary>
+    /// Sets the calling thread's signal mask. The main thread publishes its mask before it looks for pending signals, so a
+    /// signal from outside that arrives meanwhile is either delivered on the signal thread or found pending here.
+    /// </summary>
+    private static void SetBlockedSignals(ulong mask)
+    {
+        ulong newlyBlocked = mask & ~blockedSignals;
+        blockedSignals = mask;
+        if (!mainThread) return;
+        Interlocked.Exchange(ref mainBlockedSignals, mask);
+        if ((newlyBlocked & HostSignals) == 0) return;
+        lock (signalGate)
+            for (ulong signals = newlyBlocked & HostSignals; signals != 0; signals &= signals - 1)
+            {
+                int signal = System.Numerics.BitOperations.TrailingZeroCount(signals) + 1;
+                if (!signalRegistrations.ContainsKey(signal)) UpdateRegistration(signal, signalActions[signal].Handler);
+            }
+    }
 
     private static long SetSignalAction(int signal, SignalAction* action, SignalAction* old)
     {
@@ -30,6 +71,12 @@ public static unsafe partial class HostSyscalls
             if (action == null) return 0;
             signalActions[signal] = *action;
             UpdateRegistration(signal, action->Handler);
+        }
+        // An ignored signal that is pending is discarded.
+        if (action->Handler == SIG_IGN || action->Handler == SIG_DFL && signal is SIGCHLD or SIGCONT or SIGURG or SIGWINCH)
+        {
+            pendingSignals &= ~Bit(signal);
+            Interlocked.And(ref processPendingSignals, ~Bit(signal));
         }
         return 0;
     }
@@ -51,14 +98,28 @@ public static unsafe partial class HostSyscalls
         };
         if (external is null) return;
         if (signalRegistrations.Remove(signal, out PosixSignalRegistration? previous)) previous.Dispose();
-        if (handler == SIG_DFL) return;
-        signalRegistrations[signal] = PosixSignalRegistration.Create(external.Value, context =>
-        {
-            context.Cancel = true;
-            // The handler runs on a .NET signal thread, which borrows the main thread's musl thread descriptor.
-            if (threadPointer == 0) threadPointer = processThreadPointer;
-            Deliver(signal);
-        });
+        if (handler == SIG_DFL && (Volatile.Read(ref mainBlockedSignals) & Bit(signal) & HostSignals) == 0) return;
+        signalRegistrations[signal] = PosixSignalRegistration.Create(external.Value, context => context.Cancel = DeliverExternal(signal));
+    }
+
+    /// <summary>
+    /// A signal from outside, on a .NET signal thread: pending for the process while the main thread blocks it, else
+    /// delivered here. Whichever of this thread and the main thread takes the pending bit delivers the signal. False
+    /// leaves the default action to .NET.
+    /// </summary>
+    private static bool DeliverExternal(int signal)
+    {
+        ulong bit = Bit(signal);
+        Interlocked.Or(ref processPendingSignals, bit);
+        if ((Volatile.Read(ref mainBlockedSignals) & bit) != 0) return true;
+        if ((Interlocked.And(ref processPendingSignals, ~bit) & bit) == 0) return true;
+        nint handler;
+        lock (signalGate) handler = signalActions[signal].Handler;
+        if (handler == SIG_DFL) return false;
+        // The handler runs on this thread, which borrows the main thread's musl thread descriptor.
+        if (threadPointer == 0) threadPointer = processThreadPointer;
+        lock (externalGate) Deliver(signal);
+        return true;
     }
 
     private static long SignalMask(int how, ulong* set, ulong* old)
@@ -66,14 +127,13 @@ public static unsafe partial class HostSyscalls
         if (old != null) *old = blockedSignals;
         if (set == null) return 0;
         ulong mask = *set & ~(Bit(SIGKILL) | Bit(SIGSTOP));
-        blockedSignals = how switch
+        if (how is not (SIG_BLOCK or SIG_UNBLOCK or SIG_SETMASK)) return -EINVAL;
+        SetBlockedSignals(how switch
         {
             SIG_BLOCK => blockedSignals | mask,
             SIG_UNBLOCK => blockedSignals & ~mask,
-            SIG_SETMASK => mask,
-            _ => blockedSignals
-        };
-        if (how is not (SIG_BLOCK or SIG_UNBLOCK or SIG_SETMASK)) return -EINVAL;
+            _ => mask
+        });
         DeliverPending();
         return 0;
     }
@@ -84,14 +144,14 @@ public static unsafe partial class HostSyscalls
         get => blockedSignals;
         set
         {
-            blockedSignals = value & ~(Bit(SIGKILL) | Bit(SIGSTOP));
+            SetBlockedSignals(value & ~(Bit(SIGKILL) | Bit(SIGSTOP)));
             DeliverPending();
         }
     }
 
     private static long PendingSignals(ulong* set)
     {
-        *set = pendingSignals;
+        *set = pendingSignals | Volatile.Read(ref processPendingSignals);
         return 0;
     }
 
@@ -102,6 +162,12 @@ public static unsafe partial class HostSyscalls
             int signal = System.Numerics.BitOperations.TrailingZeroCount(ready) + 1;
             pendingSignals &= ~Bit(signal);
             Deliver(signal);
+        }
+        if (!mainThread) return;
+        for (ulong ready; (ready = Volatile.Read(ref processPendingSignals) & ~blockedSignals) != 0;)
+        {
+            int signal = System.Numerics.BitOperations.TrailingZeroCount(ready) + 1;
+            if ((Interlocked.And(ref processPendingSignals, ~Bit(signal)) & Bit(signal)) != 0) Deliver(signal);
         }
     }
 
@@ -138,7 +204,7 @@ public static unsafe partial class HostSyscalls
             Environment.Exit(128 + signal);
         }
         ulong saved = blockedSignals;
-        blockedSignals |= action.Mask | ((action.Flags & NoDefer) == 0 ? Bit(signal) : 0);
+        SetBlockedSignals(blockedSignals | action.Mask | ((action.Flags & NoDefer) == 0 ? Bit(signal) : 0));
         try
         {
             if ((action.Flags & SA_SIGINFO) == 0)
@@ -157,7 +223,7 @@ public static unsafe partial class HostSyscalls
                 ((delegate* managed<int, nint, nint, void>)action.Handler)(signal, (nint)information, (nint)context);
             }
         }
-        finally { blockedSignals = saved; }
+        finally { SetBlockedSignals(saved); }
         DeliverPending();
     }
 

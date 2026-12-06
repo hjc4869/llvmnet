@@ -31,7 +31,11 @@ public static unsafe partial class HostSyscalls
     {
         threadPointer = pointer;
         // The first thread pointer is the main thread's; .NET signal threads borrow it to run handlers.
-        if (Interlocked.CompareExchange(ref processThreadPointer, pointer, 0) == 0) threads[CurrentThreadId] = Thread.CurrentThread;
+        if (Interlocked.CompareExchange(ref processThreadPointer, pointer, 0) == 0)
+        {
+            threads[CurrentThreadId] = Thread.CurrentThread;
+            BecomeMainThread();
+        }
         return 0;
     }
 
