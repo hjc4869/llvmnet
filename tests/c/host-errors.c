@@ -309,6 +309,109 @@ static void vectors(void)
     close(ends[1]);
 }
 
+static int polled_pipe[2];
+
+/* Waits in poll before each read until the pipe has given 200000 bytes. */
+static void *poll_reader(void *argument)
+{
+    static char buffer[65536];
+    long total = 0, got = 1;
+    while (total < 200000 && got > 0) {
+        struct pollfd watch = {polled_pipe[0], POLLIN, 0};
+        if (poll(&watch, 1, -1) != 1) break;
+        if ((got = read(polled_pipe[0], buffer, sizeof buffer)) > 0) total += got;
+    }
+    return (void *)total;
+}
+
+static volatile int raced_descriptor, race_over;
+
+/* Reads the descriptor the main thread keeps closing and reopening. */
+static void *race_reader(void *argument)
+{
+    char buffer[4096];
+    while (!race_over) {
+        pread(raced_descriptor, buffer, sizeof buffer, 0);
+        read(raced_descriptor, buffer, sizeof buffer);
+        lseek(raced_descriptor, 0, SEEK_SET);
+    }
+    return 0;
+}
+
+struct appender { int descriptor; char letter; };
+
+/* Appends 2000 records of 100 bytes. */
+static void *append_records(void *argument)
+{
+    struct appender *appender = argument;
+    char record[100];
+    memset(record, appender->letter, sizeof record);
+    for (int index = 0; index < 2000; index++)
+        if (write(appender->descriptor, record, sizeof record) != sizeof record) return (void *)1;
+    return 0;
+}
+
+/* Several threads on one descriptor: a write that blocks wakes a reader waiting in poll (review 1.70); a close on
+ * another thread does not break a read in progress, and O_APPEND writes stay whole (review 1.72). */
+static void concurrent_descriptors(void)
+{
+    static char data[200000];
+    memset(data, 'p', sizeof data);
+    pipe(polled_pipe);
+    pthread_t thread;
+    pthread_create(&thread, 0, poll_reader, 0);
+    usleep(50000);
+    CHECK("write 200000 bytes to a polled pipe", write(polled_pipe[1], data, sizeof data));
+    void *total;
+    pthread_join(thread, &total);
+    CHECK("bytes the polling reader got", (long)total);
+    close(polled_pipe[0]);
+    close(polled_pipe[1]);
+
+    write_file("raced", "some data to read");
+    raced_descriptor = open("raced", O_RDONLY);
+    pthread_t readers[2];
+    for (int index = 0; index < 2; index++) pthread_create(&readers[index], 0, race_reader, 0);
+    int reopened = 1;
+    for (int round = 0; round < 5000 && reopened; round++) {
+        close(raced_descriptor);
+        reopened = (raced_descriptor = open("raced", O_RDONLY)) >= 0;
+    }
+    race_over = 1;
+    for (int index = 0; index < 2; index++) pthread_join(readers[index], 0);
+    FACT("close while other threads read", reopened);
+    close(raced_descriptor);
+    unlink("raced");
+
+    int shared = open("appended", O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0644);
+    int separate = open("appended", O_WRONLY | O_APPEND);
+    struct appender appenders[4] = {{shared, 'a'}, {shared, 'b'}, {shared, 'c'}, {separate, 'd'}};
+    pthread_t threads[4];
+    for (int index = 0; index < 4; index++) pthread_create(&threads[index], 0, append_records, &appenders[index]);
+    int failed = 0;
+    for (int index = 0; index < 4; index++) {
+        void *result;
+        pthread_join(threads[index], &result);
+        failed |= result != 0;
+    }
+    struct stat metadata;
+    fstat(shared, &metadata);
+    CHECK("size after 8000 concurrent O_APPEND records", failed ? -1 : (long)metadata.st_size);
+    close(shared);
+    close(separate);
+    FILE *records = fopen("appended", "r");
+    char record[100];
+    int torn = 0;
+    while (fread(record, 1, sizeof record, records) == sizeof record) {
+        int whole = 1;
+        for (int index = 1; index < (int)sizeof record; index++) whole &= record[index] == record[0];
+        torn += !whole;
+    }
+    fclose(records);
+    CHECK("torn O_APPEND records", torn);
+    unlink("appended");
+}
+
 static int names(const void *left, const void *right) { return strcmp(*(char *const *)left, *(char *const *)right); }
 
 static void filesystem(void)
@@ -590,6 +693,7 @@ int main(void)
     files();
     pipes();
     vectors();
+    concurrent_descriptors();
     filesystem();
     memory();
     process();

@@ -136,6 +136,7 @@ All notable user-visible changes are recorded here. The format follows [Keep a C
 
 ### Fixed
 
+- Portable descriptors used by several threads (LC-35): a pipe write larger than the 64 KiB buffer blocked forever when the reader waited in `poll` or `select`, which learned of the data only once the whole write was done; a `close` on one thread while another read, wrote or seeked the same descriptor ended the process with `ObjectDisposedException`; and threads writing through one `O_APPEND` descriptor, or through several descriptors of one file, lost and interleaved their records. A pipe write that a cancellation interrupts after writing some bytes now returns their count.
 - Portable programs on Linux started with an `AT_HWCAP` taken from CPUID, which differs from the kernel's where a hypervisor clears bits (a GitHub runner); the runtime now passes on the kernel's `AT_HWCAP` and `AT_HWCAP2` from `/proc/self/auxv` (SV-12).
 - Portable programs on Windows ran on the 1.5 MB main-thread stack dotnet.exe gives, while they are promised the 8 MB `RLIMIT_STACK` reports; an llvmnet-built clang overflowed it in its type initializer. The entry point now runs on an 8 MB thread there (XP-04).
 - Every portable compile started the frontend once more for `-print-resource-dir`; Clang's builtin headers are now found beside it (XP-04).

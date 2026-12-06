@@ -60,6 +60,34 @@ public static unsafe partial class HostSyscalls
         lock (gate) return descriptors.GetValueOrDefault(descriptor)?.File;
     }
 
+    /// <summary>
+    /// A descriptor's open file, held for the length of one call: a close on another thread removes the descriptor at
+    /// once but leaves the stream open until the call ends, as the kernel keeps a file in use by a system call.
+    /// </summary>
+    private readonly struct FileHold(OpenFile? file) : IDisposable
+    {
+        internal OpenFile? File => file;
+
+        public void Dispose()
+        {
+            if (file is null) return;
+            bool last;
+            lock (gate) last = --file.References == 0;
+            if (last && file.Kind != FileKind.Console) file.Stream?.Dispose();
+        }
+    }
+
+    /// <summary>The open file behind <paramref name="descriptor"/>, or none, held until the result is disposed.</summary>
+    private static FileHold Hold(int descriptor)
+    {
+        lock (gate)
+        {
+            OpenFile? file = descriptors.GetValueOrDefault(descriptor)?.File;
+            if (file is not null) file.References++;
+            return new FileHold(file);
+        }
+    }
+
     /// <summary>The lowest free descriptor at or above <paramref name="minimum"/>, or -EMFILE beyond RLIMIT_NOFILE.</summary>
     private static int Install(OpenFile file, bool closeOnExec, int minimum = 0)
     {
@@ -93,20 +121,32 @@ public static unsafe partial class HostSyscalls
         if (last && file.Kind != FileKind.Console) file.Stream?.Dispose();
     }
 
+    /// <summary>
+    /// Taken around every O_APPEND write to a regular file, so that finding the end and writing there is one step for all
+    /// the process's descriptors of the file, as Linux makes it; .NET has no append mode that the host's kernel keeps.
+    /// </summary>
+    private static readonly object appendGate = new();
+
+    // A seekable stream is locked for each read and write, because threads sharing a descriptor share its offset, which
+    // FileStream keeps in an unsynchronized field; pipes, terminals and other unseekable streams are left unlocked.
     private static long Read(int descriptor, nint buffer, long count)
     {
-        OpenFile? file = Lookup(descriptor);
+        using FileHold held = Hold(descriptor);
+        OpenFile? file = held.File;
         if (file is null || !file.CanRead) return -EBADF;
         if (file.Kind == FileKind.Directory) return -EISDIR;
         if (count < 0) return -EINVAL;
         var target = new Span<byte>((void*)buffer, (int)Math.Min(count, int.MaxValue));
         if (file.Pipe is Pipe pipe) return pipe.Read(target, file.NonBlocking);
-        return file.Stream!.Read(target);
+        Stream stream = file.Stream!;
+        if (!stream.CanSeek) return stream.Read(target);
+        lock (stream) return stream.Read(target);
     }
 
     private static long Write(int descriptor, nint buffer, long count)
     {
-        OpenFile? file = Lookup(descriptor);
+        using FileHold held = Hold(descriptor);
+        OpenFile? file = held.File;
         if (file is null || !file.CanWrite) return -EBADF;
         if (count < 0) return -EINVAL;
         var source = new ReadOnlySpan<byte>((void*)buffer, (int)Math.Min(count, int.MaxValue));
@@ -117,16 +157,30 @@ public static unsafe partial class HostSyscalls
             return written;
         }
         Stream stream = file.Stream!;
-        if ((file.Flags & O_APPEND) != 0 && stream.CanSeek) stream.Seek(0, SeekOrigin.End);
-        stream.Write(source);
-        if (file.Kind == FileKind.Console) stream.Flush();
+        if (!stream.CanSeek)
+        {
+            stream.Write(source);
+            if (file.Kind == FileKind.Console) stream.Flush();
+            return source.Length;
+        }
+        lock (stream)
+        {
+            if ((file.Flags & O_APPEND) == 0) stream.Write(source);
+            else
+                lock (appendGate)
+                {
+                    stream.Seek(0, SeekOrigin.End);
+                    stream.Write(source);
+                }
+        }
         return source.Length;
     }
 
     /// <summary>pread64: regular files only; the descriptor's offset is not changed.</summary>
     private static long ReadAt(int descriptor, nint buffer, long count, long offset)
     {
-        OpenFile? file = Lookup(descriptor);
+        using FileHold held = Hold(descriptor);
+        OpenFile? file = held.File;
         if (file is null || !file.CanRead) return -EBADF;
         if (file.Kind == FileKind.Directory) return -EISDIR;
         if (file.Stream is not { CanSeek: true } stream) return -ESPIPE;
@@ -146,12 +200,15 @@ public static unsafe partial class HostSyscalls
     /// <summary>pwrite64: as Linux, a descriptor opened with O_APPEND appends whatever the offset.</summary>
     private static long WriteAt(int descriptor, nint buffer, long count, long offset)
     {
-        OpenFile? file = Lookup(descriptor);
+        using FileHold held = Hold(descriptor);
+        OpenFile? file = held.File;
         if (file is null || !file.CanWrite) return -EBADF;
         if (file.Stream is not FileStream stream) return file.Pipe is not null || file.Kind == FileKind.Console ? -ESPIPE : -EINVAL;
         if (offset < 0 || count < 0) return -EINVAL;
         var source = new ReadOnlySpan<byte>((void*)buffer, (int)Math.Min(count, int.MaxValue));
-        RandomAccess.Write(stream.SafeFileHandle, source, (file.Flags & O_APPEND) != 0 ? RandomAccess.GetLength(stream.SafeFileHandle) : offset);
+        SafeFileHandle handle = stream.SafeFileHandle;
+        if ((file.Flags & O_APPEND) == 0) RandomAccess.Write(handle, source, offset);
+        else lock (appendGate) RandomAccess.Write(handle, source, RandomAccess.GetLength(handle));
         return source.Length;
     }
 
@@ -268,7 +325,8 @@ public static unsafe partial class HostSyscalls
     private static long Seek(int descriptor, long offset, int whence)
     {
         const int SeekSet = 0, SeekCurrent = 1, SeekEnd = 2, SeekData = 3, SeekHole = 4;
-        OpenFile? file = Lookup(descriptor);
+        using FileHold held = Hold(descriptor);
+        OpenFile? file = held.File;
         if (file is null) return -EBADF;
         if (file.Kind == FileKind.Directory)
         {
@@ -397,7 +455,8 @@ public static unsafe partial class HostSyscalls
 
     private static long Flush(int descriptor)
     {
-        OpenFile? file = Lookup(descriptor);
+        using FileHold held = Hold(descriptor);
+        OpenFile? file = held.File;
         if (file is null) return -EBADF;
         if (file.Stream is FileStream stream) stream.Flush(true);
         else if (file.Kind is FileKind.Pipe or FileKind.Console) return -EINVAL;
@@ -406,7 +465,8 @@ public static unsafe partial class HostSyscalls
 
     private static long Truncate(int descriptor, long length)
     {
-        OpenFile? file = Lookup(descriptor);
+        using FileHold held = Hold(descriptor);
+        OpenFile? file = held.File;
         if (file is null) return -EBADF;
         if (file.Stream is not FileStream stream || !file.CanWrite || length < 0) return -EINVAL;
         lock (stream)
@@ -421,7 +481,8 @@ public static unsafe partial class HostSyscalls
     /// <summary>fallocate mode 0: makes the file at least offset + length bytes long.</summary>
     private static long Allocate(int descriptor, int mode, long offset, long length)
     {
-        OpenFile? file = Lookup(descriptor);
+        using FileHold held = Hold(descriptor);
+        OpenFile? file = held.File;
         if (file is null || !file.CanWrite) return -EBADF;
         if (file.Stream is not FileStream stream) return -ENODEV;
         if (mode != 0) return -EOPNOTSUPP;
@@ -433,7 +494,8 @@ public static unsafe partial class HostSyscalls
 
     private static long Control(int descriptor, long request, nint argument)
     {
-        OpenFile? file = Lookup(descriptor);
+        using FileHold held = Hold(descriptor);
+        OpenFile? file = held.File;
         if (file is null) return -EBADF;
         switch (request)
         {
@@ -636,31 +698,46 @@ public static unsafe partial class HostSyscalls
             return done;
         }
 
+        /// <summary>
+        /// Writes all of <paramref name="source"/>, blocking while the buffer is full. Before it blocks, the bytes it
+        /// already wrote are announced to poll and select (outside the pipe's lock, which they take inside theirs), so a
+        /// reader waiting there drains the pipe; and a wait interrupted after a partial write returns the count, as Linux
+        /// does for a write a signal interrupts.
+        /// </summary>
         internal long Write(ReadOnlySpan<byte> source, bool nonBlocking)
         {
             int written = 0;
-            lock (this)
+            while (true)
             {
-                while (written < source.Length)
+                int announced = written;
+                long result = 0;                            // 0 while the write goes on, else what it returns
+                bool full = false;
+                lock (this)
                 {
-                    if (readers == 0) return written > 0 ? written : -EPIPE;
-                    int space = Capacity - count, wanted = source.Length - written;
-                    if (space == 0 || source.Length <= AtomicWrite && space < wanted)
+                    while (written < source.Length)
                     {
-                        if (nonBlocking) return written > 0 ? written : -EAGAIN;
-                        Monitor.Wait(this);
-                        continue;
+                        if (readers == 0) { result = written > 0 ? written : -EPIPE; break; }
+                        int space = Capacity - count, wanted = source.Length - written;
+                        if (space == 0 || source.Length <= AtomicWrite && space < wanted)
+                        {
+                            if (nonBlocking) { result = written > 0 ? written : -EAGAIN; break; }
+                            if (written > announced) { full = true; break; }
+                            try { Monitor.Wait(this); }
+                            catch (ThreadInterruptedException) when (written > 0) { return written; }
+                            continue;
+                        }
+                        int chunk = Math.Min(space, wanted), end = (start + count) % Capacity, first = Math.Min(chunk, Capacity - end);
+                        source.Slice(written, first).CopyTo(buffer.AsSpan(end));
+                        source.Slice(written + first, chunk - first).CopyTo(buffer);
+                        count += chunk;
+                        written += chunk;
+                        Monitor.PulseAll(this);
                     }
-                    int chunk = Math.Min(space, wanted), end = (start + count) % Capacity, first = Math.Min(chunk, Capacity - end);
-                    source.Slice(written, first).CopyTo(buffer.AsSpan(end));
-                    source.Slice(written + first, chunk - first).CopyTo(buffer);
-                    count += chunk;
-                    written += chunk;
-                    Monitor.PulseAll(this);
                 }
+                // poll and select lock a pipe inside their own lock, so the pipe's lock is not held here.
+                if (written > announced) SignalIo();
+                if (!full) return result != 0 ? result : written;
             }
-            SignalIo();
-            return written;
         }
     }
 

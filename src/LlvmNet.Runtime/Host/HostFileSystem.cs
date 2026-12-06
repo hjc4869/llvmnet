@@ -96,7 +96,8 @@ public static unsafe partial class HostSyscalls
         string path;
         if ((flags & AT_EMPTY_PATH) != 0 && (pathPointer == 0 || *(byte*)pathPointer == 0))
         {
-            OpenFile? file = directory == AT_FDCWD ? null : Lookup(directory);
+            using FileHold held = Hold(directory);
+            OpenFile? file = directory == AT_FDCWD ? null : held.File;
             if (directory == AT_FDCWD) path = Directory.GetCurrentDirectory();
             else if (file is null) return -EBADF;
             else if (RedirectedFile(file) is FileStream redirected)
@@ -335,11 +336,12 @@ public static unsafe partial class HostSyscalls
 
     private static long ChangeMode(int directory, nint pathPointer, int mode)
     {
-        if (pathPointer == 0 && Lookup(directory)?.Stream is FileStream stream && !OperatingSystem.IsWindows())
-        {
-            File.SetUnixFileMode(stream.SafeFileHandle, (UnixFileMode)(mode & 0xfff));
-            return 0;
-        }
+        using (FileHold held = Hold(pathPointer == 0 ? directory : -1))
+            if (held.File?.Stream is FileStream stream && !OperatingSystem.IsWindows())
+            {
+                File.SetUnixFileMode(stream.SafeFileHandle, (UnixFileMode)(mode & 0xfff));
+                return 0;
+            }
         string? path = PathOf(directory, pathPointer, out long error);
         if (path is null) return error;
         if (Target(path) is not FileSystemInfo info) return Unreachable(path);
@@ -400,7 +402,8 @@ public static unsafe partial class HostSyscalls
     private static long SetTimes(int directory, nint pathPointer, long* times, bool microseconds, int flags)
     {
         // futimens on an open file works through its handle, even after the file was unlinked.
-        FileStream? handle = pathPointer == 0 ? Lookup(directory)?.Stream as FileStream : null;
+        using FileHold held = Hold(pathPointer == 0 ? directory : -1);
+        FileStream? handle = held.File?.Stream as FileStream;
         FileSystemInfo? info = null;
         if (handle is null)
         {
