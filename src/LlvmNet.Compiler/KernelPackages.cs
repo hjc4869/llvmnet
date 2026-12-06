@@ -63,24 +63,34 @@ internal sealed partial record KernelPackage(string Name, string Version, string
             if (!NamePattern().IsMatch(name)) throw new InvalidDataException($"name \"{name}\" must be lowercase letters, digits and dashes");
             if (!LibraryPattern().IsMatch(library)) throw new InvalidDataException($"library \"{library}\" must be a file name without a prefix or extension");
             Dictionary<string, (string?, string?)> runtimes = [];
-            foreach (JsonProperty runtime in root.GetProperty("runtimes").EnumerateObject())
+            JsonElement Object(JsonElement parent, string property, bool required) =>
+                parent.TryGetProperty(property, out JsonElement value) && value.ValueKind == JsonValueKind.Object ? value
+                : !required && (value.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null) ? default
+                : throw new InvalidDataException($"\"{property}\" must be an object");
+            foreach (JsonProperty runtime in Object(root, "runtimes", required: true).EnumerateObject())
             {
                 if (!RuntimePattern().IsMatch(runtime.Name)) throw new InvalidDataException($"\"{runtime.Name}\" is not a runtime identifier llvmnet supports");
                 string? File(string kind)
                 {
-                    if (!runtime.Value.TryGetProperty(kind, out JsonElement value)) return null;
+                    // A library the package does not have for this identifier is left out, or null (review 1.30, TC-26).
+                    if (!runtime.Value.TryGetProperty(kind, out JsonElement value) || value.ValueKind == JsonValueKind.Null) return null;
+                    if (value.ValueKind != JsonValueKind.String) throw new InvalidDataException($"the {runtime.Name} {kind} library must be a path");
                     string path = Path.GetFullPath(Path.Combine(directory, value.GetString()!));
                     return System.IO.File.Exists(path) ? path : throw new InvalidDataException($"the {runtime.Name} {kind} library {path} does not exist");
                 }
                 runtimes[runtime.Name] = (File("shared"), File("static"));
             }
             Dictionary<string, KernelSymbol> symbols = [];
-            foreach (JsonProperty symbol in root.GetProperty("symbols").EnumerateObject())
+            // A package may share data alone, without kernels.
+            JsonElement listed = Object(root, "symbols", required: false);
+            foreach (JsonProperty symbol in listed.ValueKind == JsonValueKind.Object ? listed.EnumerateObject() : Enumerable.Empty<JsonProperty>())
                 symbols[symbol.Name] = new KernelSymbol(!(symbol.Value.TryGetProperty("leaf", out JsonElement leaf) && leaf.ValueKind == JsonValueKind.False),
                     symbol.Value.TryGetProperty("optional", out JsonElement optional) && optional.ValueKind == JsonValueKind.True);
-            List<string> data = root.TryGetProperty("data", out JsonElement shared) ? [.. shared.EnumerateArray().Select(item => item.GetString()!)] : [];
+            List<string> data = root.TryGetProperty("data", out JsonElement shared) && shared.ValueKind != JsonValueKind.Null
+                ? [.. shared.EnumerateArray().Select(item => item.ValueKind == JsonValueKind.String ? item.GetString()! : throw new InvalidDataException("\"data\" must list the names of variables"))]
+                : [];
             if (data.FirstOrDefault(item => !IsDataName(item)) is string invalid) throw new InvalidDataException($"data \"{invalid}\" must be a C identifier");
-            if (runtimes.Count == 0 || symbols.Count + data.Count == 0) throw new InvalidDataException("a package needs runtimes and symbols");
+            if (runtimes.Count == 0 || symbols.Count + data.Count == 0) throw new InvalidDataException("a package needs runtimes, and kernels or data");
             return new KernelPackage(name, version, library, directory, runtimes, symbols, data);
         }
         catch (Exception error) when (error is JsonException or InvalidDataException or KeyNotFoundException or InvalidOperationException)

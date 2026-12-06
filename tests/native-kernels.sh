@@ -96,6 +96,13 @@ mkdir -p data-name
 printf '{"name": "data-name", "version": "1", "library": "data-name", "runtimes": {"linux-x64": {"shared": "libdata-name.so"}}, "symbols": {"f": {}}, "data": ["t[1]; int f(void) { return 0; } char u"]}\n' >data-name/manifest.json
 "$llvmnet" -O1 --native-kernels data-name available.c -o data-name.dll 2>data-name.err || true
 grep -q 'data-name/manifest.json: data "t\[1\]; int f(void) { return 0; } char u" must be a C identifier' data-name.err
+# A package may share data alone, and a library it lacks may be null; a datum that is not a name is an error, not a
+# crash (TC-26, review 1.30).
+printf '{"name": "data-name", "version": "1", "library": "data-name", "runtimes": {"linux-x64": {"shared": "libdata-name.so", "static": null}}, "data": ["shared_only"]}\n' >data-name/manifest.json
+"$llvmnet" -O1 --native-kernels data-name available.c -o data-only/available.dll
+printf '{"name": "data-name", "version": "1", "library": "data-name", "runtimes": {"linux-x64": {"shared": "libdata-name.so"}}, "data": [null]}\n' >data-name/manifest.json
+"$llvmnet" -O1 --native-kernels data-name available.c -o data-null.dll 2>data-null.err || true
+grep -q 'data-name/manifest.json: "data" must list the names of variables' data-null.err
 printf 'sk_scale\nt[1]; int f(void) { return 0; } char u\n' >injected.data
 code=0
 "$llvmnet" --print-kernel-data=injected.data "$kernels/program.c" -o injected.c 2>injected.err || code=$?
