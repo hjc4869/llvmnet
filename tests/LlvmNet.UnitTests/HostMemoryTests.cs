@@ -294,6 +294,31 @@ public sealed unsafe class HostMemoryTests
         Assert.Equal(0, Unmap(mapping, 3 * Page));
     }
 
+    // review 4.12: msync with MS_SYNC writes a shared mapping to its file and flushes it to the disk.
+    [Fact]
+    public void MsyncWritesASharedMappingToItsFile()
+    {
+        const int Shared = 1;
+        string path = Path.GetTempFileName();
+        try
+        {
+            File.WriteAllBytes(path, new byte[2 * Page]);
+            long descriptor = Open(path);
+            Assert.True(descriptor >= 0, $"open failed with {descriptor}");
+            long file = HostSyscalls.Syscall(SysMmap, 0, 2 * Page, ReadWrite, Shared, descriptor, 0);
+            Assert.True(file > 0, $"mmap failed with {file}");
+            new Span<byte>((byte*)file, 2 * Page).Fill(0x5a);
+            Assert.Equal(0, HostSyscalls.Syscall(SysMsync, (nint)file, 2 * Page, Sync, 0, 0, 0));
+            Assert.All(File.ReadAllBytes(path), value => Assert.Equal(0x5a, value));
+            Assert.Equal(0, Unmap((byte*)file, 2 * Page));
+            Assert.Equal(0, HostSyscalls.Syscall(SysClose, descriptor, 0, 0, 0, 0, 0));
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
     private static long Open(string path)
     {
         byte[] name = System.Text.Encoding.UTF8.GetBytes(path + "\0");

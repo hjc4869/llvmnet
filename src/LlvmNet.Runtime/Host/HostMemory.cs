@@ -483,14 +483,27 @@ public static unsafe partial class HostSyscalls
         long size = PageRound(length);
         if (size == 0) return 0;
         long mapped = 0;
+        List<OpenFile>? flush = null;
         lock (mappingGate)
             foreach (PageRun run in MappedRuns(address, size))
             {
                 WriteBack(run.Mapping, run.Address, run.Length);
-                if ((flags & MS_SYNC) != 0 && run.Mapping.Shared && run.Mapping.Writable && run.Mapping.File?.Stream is FileStream stream)
-                    lock (stream) stream.Flush(flushToDisk: true);
+                if ((flags & MS_SYNC) != 0 && run.Mapping is { Shared: true, Writable: true, File: { Stream: FileStream } file } && !(flush?.Contains(file) ?? false))
+                    (flush ??= []).Add(Retain(file));
                 mapped += run.Length;
             }
+        // The disk flush waits for the device, so it runs without the mapping table, which every mmap and malloc takes.
+        if (flush is not null)
+            foreach (OpenFile file in flush)
+                try
+                {
+                    var stream = (FileStream)file.Stream!;
+                    lock (stream) stream.Flush(flushToDisk: true);
+                }
+                finally
+                {
+                    Release(file);
+                }
         return mapped < size ? -ENOMEM : 0;
     }
 
