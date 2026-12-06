@@ -129,7 +129,9 @@ public static unsafe partial class HostSyscalls
 
     // A seekable stream is locked for each read and write, because threads sharing a descriptor share its offset, which
     // FileStream keeps in an unsynchronized field; pipes, terminals and other unseekable streams are left unlocked.
-    private static long Read(int descriptor, nint buffer, long count)
+    // The RWF_* flags of preadv2 and pwritev2 (no other caller passes any): RWF_NOWAIT makes a pipe transfer non-blocking,
+    // RWF_APPEND writes at the end, RWF_DSYNC and RWF_SYNC write through to the disk; RWF_HIPRI has no effect.
+    private static long Read(int descriptor, nint buffer, long count, int flags = 0)
     {
         using FileHold held = Hold(descriptor);
         OpenFile? file = held.File;
@@ -137,13 +139,13 @@ public static unsafe partial class HostSyscalls
         if (file.Kind == FileKind.Directory) return -EISDIR;
         if (count < 0) return -EINVAL;
         var target = new Span<byte>((void*)buffer, (int)Math.Min(count, int.MaxValue));
-        if (file.Pipe is Pipe pipe) return pipe.Read(target, file.NonBlocking);
+        if (file.Pipe is Pipe pipe) return pipe.Read(target, file.NonBlocking || (flags & RWF_NOWAIT) != 0);
         Stream stream = file.Stream!;
         if (!stream.CanSeek) return stream.Read(target);
         lock (stream) return stream.Read(target);
     }
 
-    private static long Write(int descriptor, nint buffer, long count)
+    private static long Write(int descriptor, nint buffer, long count, int flags = 0)
     {
         using FileHold held = Hold(descriptor);
         OpenFile? file = held.File;
@@ -152,7 +154,7 @@ public static unsafe partial class HostSyscalls
         var source = new ReadOnlySpan<byte>((void*)buffer, (int)Math.Min(count, int.MaxValue));
         if (file.Pipe is Pipe pipe)
         {
-            long written = pipe.Write(source, file.NonBlocking);
+            long written = pipe.Write(source, file.NonBlocking || (flags & RWF_NOWAIT) != 0);
             if (written == -EPIPE) Raise(SIGPIPE);
             return written;
         }
@@ -165,13 +167,14 @@ public static unsafe partial class HostSyscalls
         }
         lock (stream)
         {
-            if ((file.Flags & O_APPEND) == 0) stream.Write(source);
+            if ((file.Flags & O_APPEND) == 0 && (flags & RWF_APPEND) == 0) stream.Write(source);
             else
                 lock (appendGate)
                 {
                     stream.Seek(0, SeekOrigin.End);
                     stream.Write(source);
                 }
+            if ((flags & (RWF_DSYNC | RWF_SYNC)) != 0 && stream is FileStream synchronized) synchronized.Flush(true);
         }
         return source.Length;
     }
@@ -198,7 +201,7 @@ public static unsafe partial class HostSyscalls
     }
 
     /// <summary>pwrite64: as Linux, a descriptor opened with O_APPEND appends whatever the offset.</summary>
-    private static long WriteAt(int descriptor, nint buffer, long count, long offset)
+    private static long WriteAt(int descriptor, nint buffer, long count, long offset, int flags = 0)
     {
         using FileHold held = Hold(descriptor);
         OpenFile? file = held.File;
@@ -207,8 +210,9 @@ public static unsafe partial class HostSyscalls
         if (offset < 0 || count < 0) return -EINVAL;
         var source = new ReadOnlySpan<byte>((void*)buffer, (int)Math.Min(count, int.MaxValue));
         SafeFileHandle handle = stream.SafeFileHandle;
-        if ((file.Flags & O_APPEND) == 0) RandomAccess.Write(handle, source, offset);
+        if ((file.Flags & O_APPEND) == 0 && (flags & RWF_APPEND) == 0) RandomAccess.Write(handle, source, offset);
         else lock (appendGate) RandomAccess.Write(handle, source, RandomAccess.GetLength(handle));
+        if ((flags & (RWF_DSYNC | RWF_SYNC)) != 0) RandomAccess.FlushToDisk(handle);
         return source.Length;
     }
 
@@ -263,16 +267,20 @@ public static unsafe partial class HostSyscalls
     /// stdio, which writes its buffer and the new data together and reads into the caller's buffer and its own, makes
     /// one host call per flush or refill as natively. Longer transfers go in runs of vectors that fit the buffer (a
     /// longer vector alone) and end at the first short count; reads go past the first run only from regular files and
-    /// devices, which never block.
+    /// devices, which never block. <paramref name="offset"/> is null for readv and writev (and preadv2 and pwritev2 at
+    /// offset -1), which use the descriptor's offset; <paramref name="flags"/> are those of preadv2 and pwritev2.
     /// </summary>
-    private static long Vector(int descriptor, nint vectors, int count, bool read, long offset)
+    private static long Vector(int descriptor, nint vectors, int count, bool read, long? offset, int flags = 0)
     {
         if (count is < 0 or > 1024) return -EINVAL;
         var vector = (IoVector*)vectors;
         long sum = 0;
         for (int index = 0; index < count; index++)
             if (vector[index].Length < 0 || (sum += vector[index].Length) < 0) return -EINVAL;
-        if (sum == 0) return Transfer(descriptor, 0, 0, read, offset);
+        if ((flags & ~(RWF_HIPRI | RWF_DSYNC | RWF_SYNC | RWF_NOWAIT | RWF_APPEND)) != 0) return Lookup(descriptor) is null ? -EBADF : -EOPNOTSUPP;
+        // As the kernel's, a positional transfer may not run past the largest file offset.
+        if (offset > long.MaxValue - sum) return Lookup(descriptor) is null ? -EBADF : -EINVAL;
+        if (sum == 0) return Transfer(descriptor, 0, 0, read, offset, flags);
         long total = 0;
         for (int first = 0, end; first < count; first = end)
         {
@@ -281,9 +289,9 @@ public static unsafe partial class HostSyscalls
             for (end = first + 1; end < count && length + vector[end].Length <= GatherLimit; end++)
                 if (vector[end].Length > 0) (length, filled, last) = (length + vector[end].Length, filled + 1, end);
             if (length == 0) continue;
-            long at = offset < 0 ? -1 : offset + total;
-            long done = filled == 1 ? Transfer(descriptor, vector[last].Base, length, read, at)
-                : Gathered(descriptor, vector + first, end - first, (int)length, read, at);
+            long? at = offset + total;
+            long done = filled == 1 ? Transfer(descriptor, vector[last].Base, length, read, at, flags)
+                : Gathered(descriptor, vector + first, end - first, (int)length, read, at, flags);
             if (done < 0) return total > 0 ? total : done;
             total += done;
             if (done < length || read && Lookup(descriptor)?.Kind is not (FileKind.Regular or FileKind.Device)) break;
@@ -292,7 +300,7 @@ public static unsafe partial class HostSyscalls
     }
 
     /// <summary>One host call for <paramref name="count"/> vectors of <paramref name="length"/> bytes in all, through a pooled buffer.</summary>
-    private static long Gathered(int descriptor, IoVector* vector, int count, int length, bool read, long offset)
+    private static long Gathered(int descriptor, IoVector* vector, int count, int length, bool read, long? offset, int flags)
     {
         byte[] buffer = ArrayPool<byte>.Shared.Rent(length);
         try
@@ -303,7 +311,7 @@ public static unsafe partial class HostSyscalls
                 if (!read)
                     for (int index = 0; index < count; next += vector[index++].Length)
                         NativeMemory.Copy((void*)vector[index].Base, next, (nuint)vector[index].Length);
-                long done = Transfer(descriptor, (nint)start, length, read, offset);
+                long done = Transfer(descriptor, (nint)start, length, read, offset, flags);
                 for (long left = read ? done : 0, index = 0; left > 0; index++)
                 {
                     long part = Math.Min(left, vector[index].Length);
@@ -317,10 +325,10 @@ public static unsafe partial class HostSyscalls
         finally { ArrayPool<byte>.Shared.Return(buffer); }
     }
 
-    /// <summary>read or write at the descriptor's offset, or pread or pwrite at <paramref name="offset"/> when it is not negative.</summary>
-    private static long Transfer(int descriptor, nint buffer, long count, bool read, long offset) => offset < 0
-        ? read ? Read(descriptor, buffer, count) : Write(descriptor, buffer, count)
-        : read ? ReadAt(descriptor, buffer, count, offset) : WriteAt(descriptor, buffer, count, offset);
+    /// <summary>read or write at the descriptor's offset, or pread or pwrite at <paramref name="offset"/> when there is one.</summary>
+    private static long Transfer(int descriptor, nint buffer, long count, bool read, long? offset, int flags) => offset is not long at
+        ? read ? Read(descriptor, buffer, count, flags) : Write(descriptor, buffer, count, flags)
+        : read ? ReadAt(descriptor, buffer, count, at) : WriteAt(descriptor, buffer, count, at, flags);
 
     private static long Seek(int descriptor, long offset, int whence)
     {
@@ -342,16 +350,17 @@ public static unsafe partial class HostSyscalls
         lock (stream)
         {
             long length = stream.Length;
+            // SEEK_DATA and SEEK_HOLE fail with ENXIO outside the file; every host file is data up to its one hole at the end.
+            if (whence is SeekData or SeekHole && (offset < 0 || offset >= length)) return -ENXIO;
             long position = whence switch
             {
                 SeekSet => offset,
                 SeekCurrent => stream.Position + offset,
                 SeekEnd => length + offset,
-                SeekData => offset < length ? offset : -2,
-                SeekHole => offset < length ? length : -2,
+                SeekData => offset,
+                SeekHole => length,
                 _ => -1
             };
-            if (position == -2) return -ENXIO;
             if (position < 0) return -EINVAL;
             position = stream.Seek(position, SeekOrigin.Begin);
             // FileStream keeps its own offset; reading SafeFileHandle moves the descriptor's (lseek), as reads use it.
@@ -388,26 +397,28 @@ public static unsafe partial class HostSyscalls
         return 0;
     }
 
-    private static long Duplicate(int descriptor, int target, int flags)
+    /// <summary>dup (<paramref name="target"/> null: the lowest free descriptor), dup2 and dup3 (that descriptor, closed first if open).</summary>
+    private static long Duplicate(int descriptor, int? target, int flags)
     {
         if ((flags & ~O_CLOEXEC) != 0) return -EINVAL;
         OpenFile? replaced = null;
         int result;
         lock (gate)
         {
-            if (!descriptors.TryGetValue(descriptor, out Descriptor? source)) return -EBADF;
+            // The kernel takes the new descriptor as unsigned, so a negative one is beyond RLIMIT_NOFILE: EBADF.
             ulong limit = SoftLimit(RLIMIT_NOFILE);
-            if (target >= 0 && (ulong)target >= limit) return -EBADF;
-            if (target < 0)
+            if (target is int fixedTarget && (ulong)(uint)fixedTarget >= limit) return -EBADF;
+            if (!descriptors.TryGetValue(descriptor, out Descriptor? source)) return -EBADF;
+            if (target is not int chosen)
             {
-                target = 0;
-                while (descriptors.ContainsKey(target)) target++;
-                if ((ulong)target >= limit) return -EMFILE;
+                chosen = 0;
+                while (descriptors.ContainsKey(chosen)) chosen++;
+                if ((ulong)chosen >= limit) return -EMFILE;
             }
-            if (descriptors.Remove(target, out Descriptor? old)) replaced = old.File;
+            if (descriptors.Remove(chosen, out Descriptor? old)) replaced = old.File;
             Retain(source.File);
-            descriptors[target] = new Descriptor(source.File, (flags & O_CLOEXEC) != 0);
-            result = target;
+            descriptors[chosen] = new Descriptor(source.File, (flags & O_CLOEXEC) != 0);
+            result = chosen;
         }
         if (replaced is not null) Release(replaced);
         return result;

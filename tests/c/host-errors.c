@@ -58,6 +58,10 @@ static const char *name(int error)
     case ENOSYS: return "ENOSYS";
     case ENOTEMPTY: return "ENOTEMPTY";
     case ELOOP: return "ELOOP";
+    case ENXIO: return "ENXIO";
+    case EOPNOTSUPP: return "EOPNOTSUPP";
+    case EBUSY: return "EBUSY";
+    case EFBIG: return "EFBIG";
     default: return "other";
     }
 }
@@ -100,6 +104,13 @@ static void files(void)
     CHECK("write to read-only descriptor", write(reader, "x", 1));
     CHECK("ftruncate read-only descriptor", ftruncate(reader, 1));
     CHECK("lseek negative", lseek(reader, -1, SEEK_SET));
+    CHECK("lseek to -2", lseek(reader, -2, SEEK_SET));
+    CHECK("lseek before the start from the end", lseek(reader, -7, SEEK_END));
+    CHECK("SEEK_DATA at -1", lseek(reader, -1, SEEK_DATA));
+    CHECK("SEEK_HOLE at -1", lseek(reader, -1, SEEK_HOLE));
+    CHECK("SEEK_DATA at the end", lseek(reader, 6, SEEK_DATA));
+    CHECK("SEEK_HOLE at 2", lseek(reader, 2, SEEK_HOLE));
+    CHECK("SEEK_DATA at 2", lseek(reader, 2, SEEK_DATA));
     CHECK("lseek end", lseek(reader, 0, SEEK_END));
     CHECK("pread at offset 2", pread(reader, buffer, 3, 2));
     FACT("pread data", memcmp(buffer, "cde", 3) == 0);
@@ -108,6 +119,8 @@ static void files(void)
     struct winsize size;
     CHECK("TIOCGWINSZ on a file", ioctl(reader, TIOCGWINSZ, &size));
     CHECK("dup2 bad source", dup2(99, 20));
+    CHECK("dup2 to a negative descriptor", dup2(reader, -1));
+    CHECK("dup3 to a negative descriptor", dup3(reader, -1, 0));
     CHECK("dup2 to 20", dup2(reader, 20));
     CHECK("read through the duplicate", read(20, buffer, 2));
     CHECK("shared offset after the read", lseek(reader, 0, SEEK_CUR));
@@ -205,6 +218,11 @@ static void pipes(void)
     CHECK("read empty non-blocking pipe", read(ends[0], buffer, 1));
     close(ends[0]);
     close(ends[1]);
+    pipe(ends);
+    struct iovec one = {buffer, 1};
+    CHECK("preadv2 RWF_NOWAIT on an empty pipe", preadv2(ends[0], &one, 1, -1, RWF_NOWAIT));
+    close(ends[0]);
+    close(ends[1]);
 }
 
 static char pattern(long index) { return (char)('a' + index % 23); }
@@ -251,6 +269,21 @@ static void vectors(void)
     CHECK("preadv 7 bytes before the end", preadv(file, tail, 2, 150001));
     FACT("preadv data", memcmp(back, data + 150001, 7) == 0);
     CHECK("position unchanged by preadv", lseek(file, 0, SEEK_CUR));
+    CHECK("preadv at a negative offset", preadv(file, tail, 2, -5));
+    CHECK("pwritev at a negative offset", pwritev(file, tail, 2, -5));
+    CHECK("position unchanged by them", lseek(file, 0, SEEK_CUR));
+    CHECK("preadv past the largest offset", preadv(file, tail, 2, LLONG_MAX - 50));
+    CHECK("preadv2 at -1 reads at the position", preadv2(file, tail, 2, -1, 0));
+    CHECK("position moved by preadv2 at -1", lseek(file, 0, SEEK_CUR));
+    CHECK("preadv2 at -2", preadv2(file, tail, 2, -2, 0));
+    CHECK("preadv2 with an unknown flag", preadv2(file, tail, 2, 0, 0x10000));
+    CHECK("pwritev2 with an unknown flag", pwritev2(file, tail, 2, 0, 0x10000));
+    CHECK("preadv2 RWF_HIPRI", preadv2(file, tail, 2, 150001, RWF_HIPRI));
+    CHECK("pwritev2 RWF_DSYNC at the end", pwritev2(file, tail, 2, 160000, RWF_DSYNC));
+    CHECK("pwritev2 RWF_APPEND ignores the offset", pwritev2(file, tail, 2, 0, RWF_APPEND));
+    CHECK("size after RWF_APPEND", lseek(file, 0, SEEK_END));
+    ftruncate(file, 150008);
+    lseek(file, 70741, SEEK_SET);
     struct iovec patch[2] = {{(void *)"XY", 2}, {(void *)"Z", 1}};
     CHECK("pwritev 3 bytes at 1", pwritev(file, patch, 2, 1));
     CHECK("pread the patch", pread(file, back, 5, 0));
