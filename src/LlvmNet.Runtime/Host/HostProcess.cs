@@ -8,8 +8,10 @@ namespace LlvmNet.Runtime;
 
 /// <summary>
 /// Process services: exit, signals, child processes, identity and limits. Signals raised inside the process are
-/// delivered synchronously on the raising thread, honoring masks; signals from outside reach installed handlers on a
-/// .NET signal thread. posix_spawn, system and popen start host processes through __llvmnet_spawn.
+/// delivered synchronously on the raising thread, honoring masks. Signals from outside honor the main thread's mask:
+/// one it blocks stays pending for the process, and the main thread runs its handler when it unblocks it; others reach
+/// installed handlers on a .NET signal thread, one handler at a time. posix_spawn, system and popen start host
+/// processes through __llvmnet_spawn.
 /// </summary>
 public static unsafe partial class HostSyscalls
 {
@@ -18,8 +20,47 @@ public static unsafe partial class HostSyscalls
     private static readonly Dictionary<int, PosixSignalRegistration> signalRegistrations = [];
     [ThreadStatic] private static ulong blockedSignals;
     [ThreadStatic] private static ulong pendingSignals;
+    /// <summary>Whether this is the main thread: the first to set a thread pointer.</summary>
+    [ThreadStatic] private static bool mainThread;
+    /// <summary>The main thread's signal mask, which signals from outside honor.</summary>
+    private static ulong mainBlockedSignals;
+    /// <summary>Signals from outside that arrived while the main thread blocked them.</summary>
+    private static ulong processPendingSignals;
+    /// <summary>Handlers of signals from outside run one at a time, as they would on the one thread of a native program.</summary>
+    private static readonly object externalGate = new();
+    /// <summary>
+    /// The signals from outside that every host can deliver. Blocking one on the main thread registers for it even with the
+    /// default action, so it stays pending instead of ending the process at once.
+    /// </summary>
+    private const ulong HostSignals = 1UL << (SIGHUP - 1) | 1UL << (SIGINT - 1) | 1UL << (SIGQUIT - 1) | 1UL << (SIGTERM - 1);
 
     private static ulong Bit(int signal) => 1UL << (signal - 1);
+
+    /// <summary>Makes the calling thread the main thread, whose mask signals from outside honor.</summary>
+    private static void BecomeMainThread()
+    {
+        mainThread = true;
+        Interlocked.Exchange(ref mainBlockedSignals, blockedSignals);
+    }
+
+    /// <summary>
+    /// Sets the calling thread's signal mask. The main thread publishes its mask before it looks for pending signals, so a
+    /// signal from outside that arrives meanwhile is either delivered on the signal thread or found pending here.
+    /// </summary>
+    private static void SetBlockedSignals(ulong mask)
+    {
+        ulong newlyBlocked = mask & ~blockedSignals;
+        blockedSignals = mask;
+        if (!mainThread) return;
+        Interlocked.Exchange(ref mainBlockedSignals, mask);
+        if ((newlyBlocked & HostSignals) == 0) return;
+        lock (signalGate)
+            for (ulong signals = newlyBlocked & HostSignals; signals != 0; signals &= signals - 1)
+            {
+                int signal = System.Numerics.BitOperations.TrailingZeroCount(signals) + 1;
+                if (!signalRegistrations.ContainsKey(signal)) UpdateRegistration(signal, signalActions[signal].Handler);
+            }
+    }
 
     private static long SetSignalAction(int signal, SignalAction* action, SignalAction* old)
     {
@@ -29,7 +70,15 @@ public static unsafe partial class HostSyscalls
             if (old != null) *old = signalActions[signal];
             if (action == null) return 0;
             signalActions[signal] = *action;
+            // SIGKILL and SIGSTOP cannot be blocked, so the kernel drops them from the mask a handler runs with.
+            signalActions[signal].Mask &= ~(Bit(SIGKILL) | Bit(SIGSTOP));
             UpdateRegistration(signal, action->Handler);
+        }
+        // An ignored signal that is pending is discarded.
+        if (action->Handler == SIG_IGN || action->Handler == SIG_DFL && signal is SIGCHLD or SIGCONT or SIGURG or SIGWINCH)
+        {
+            pendingSignals &= ~Bit(signal);
+            Interlocked.And(ref processPendingSignals, ~Bit(signal));
         }
         return 0;
     }
@@ -51,14 +100,28 @@ public static unsafe partial class HostSyscalls
         };
         if (external is null) return;
         if (signalRegistrations.Remove(signal, out PosixSignalRegistration? previous)) previous.Dispose();
-        if (handler == SIG_DFL) return;
-        signalRegistrations[signal] = PosixSignalRegistration.Create(external.Value, context =>
-        {
-            context.Cancel = true;
-            // The handler runs on a .NET signal thread, which borrows the main thread's musl thread descriptor.
-            if (threadPointer == 0) threadPointer = processThreadPointer;
-            Deliver(signal);
-        });
+        if (handler == SIG_DFL && (Volatile.Read(ref mainBlockedSignals) & Bit(signal) & HostSignals) == 0) return;
+        signalRegistrations[signal] = PosixSignalRegistration.Create(external.Value, context => context.Cancel = DeliverExternal(signal));
+    }
+
+    /// <summary>
+    /// A signal from outside, on a .NET signal thread: pending for the process while the main thread blocks it, else
+    /// delivered here. Whichever of this thread and the main thread takes the pending bit delivers the signal. False
+    /// leaves the default action to .NET.
+    /// </summary>
+    private static bool DeliverExternal(int signal)
+    {
+        ulong bit = Bit(signal);
+        Interlocked.Or(ref processPendingSignals, bit);
+        if ((Volatile.Read(ref mainBlockedSignals) & bit) != 0) return true;
+        if ((Interlocked.And(ref processPendingSignals, ~bit) & bit) == 0) return true;
+        nint handler;
+        lock (signalGate) handler = signalActions[signal].Handler;
+        if (handler == SIG_DFL) return false;
+        // The handler runs on this thread, which borrows the main thread's musl thread descriptor.
+        if (threadPointer == 0) threadPointer = processThreadPointer;
+        lock (externalGate) Deliver(signal);
+        return true;
     }
 
     private static long SignalMask(int how, ulong* set, ulong* old)
@@ -66,14 +129,13 @@ public static unsafe partial class HostSyscalls
         if (old != null) *old = blockedSignals;
         if (set == null) return 0;
         ulong mask = *set & ~(Bit(SIGKILL) | Bit(SIGSTOP));
-        blockedSignals = how switch
+        if (how is not (SIG_BLOCK or SIG_UNBLOCK or SIG_SETMASK)) return -EINVAL;
+        SetBlockedSignals(how switch
         {
             SIG_BLOCK => blockedSignals | mask,
             SIG_UNBLOCK => blockedSignals & ~mask,
-            SIG_SETMASK => mask,
-            _ => blockedSignals
-        };
-        if (how is not (SIG_BLOCK or SIG_UNBLOCK or SIG_SETMASK)) return -EINVAL;
+            _ => mask
+        });
         DeliverPending();
         return 0;
     }
@@ -84,14 +146,14 @@ public static unsafe partial class HostSyscalls
         get => blockedSignals;
         set
         {
-            blockedSignals = value & ~(Bit(SIGKILL) | Bit(SIGSTOP));
+            SetBlockedSignals(value & ~(Bit(SIGKILL) | Bit(SIGSTOP)));
             DeliverPending();
         }
     }
 
     private static long PendingSignals(ulong* set)
     {
-        *set = pendingSignals;
+        *set = pendingSignals | Volatile.Read(ref processPendingSignals);
         return 0;
     }
 
@@ -102,6 +164,12 @@ public static unsafe partial class HostSyscalls
             int signal = System.Numerics.BitOperations.TrailingZeroCount(ready) + 1;
             pendingSignals &= ~Bit(signal);
             Deliver(signal);
+        }
+        if (!mainThread) return;
+        for (ulong ready; (ready = Volatile.Read(ref processPendingSignals) & ~blockedSignals) != 0;)
+        {
+            int signal = System.Numerics.BitOperations.TrailingZeroCount(ready) + 1;
+            if ((Interlocked.And(ref processPendingSignals, ~Bit(signal)) & Bit(signal)) != 0) Deliver(signal);
         }
     }
 
@@ -121,7 +189,6 @@ public static unsafe partial class HostSyscalls
 
     private static void Deliver(int signal)
     {
-        const ulong NoDefer = 0x40000000;
         SignalAction action;
         lock (signalGate)
         {
@@ -138,7 +205,10 @@ public static unsafe partial class HostSyscalls
             Environment.Exit(128 + signal);
         }
         ulong saved = blockedSignals;
-        blockedSignals |= action.Mask | ((action.Flags & NoDefer) == 0 ? Bit(signal) : 0);
+        SetBlockedSignals(blockedSignals | action.Mask | ((action.Flags & SA_NODEFER) == 0 ? Bit(signal) : 0));
+        // The mask is restored when the handler returns, as sigreturn does. A handler that leaves another way keeps its
+        // mask, or the one siglongjmp restored, as natively.
+        bool returned = false;
         try
         {
             if ((action.Flags & SA_SIGINFO) == 0)
@@ -156,8 +226,12 @@ public static unsafe partial class HostSyscalls
                 ((int*)information)[5] = UserId;
                 ((delegate* managed<int, nint, nint, void>)action.Handler)(signal, (nint)information, (nint)context);
             }
+            returned = true;
         }
-        finally { blockedSignals = saved; }
+        finally
+        {
+            if (returned) SetBlockedSignals(saved);
+        }
         DeliverPending();
     }
 
@@ -190,13 +264,15 @@ public static unsafe partial class HostSyscalls
         if (open.Count > 0) Console.Error.WriteLine($"llvmnet: {open.Count} descriptors open at exit: {string.Join(", ", open)}");
     }
 
-    private sealed class Child(Process process, Task[] pumps)
+    private sealed class Child(Process process, Task exited)
     {
         internal readonly Process Process = process;
-        internal readonly Task[] Pumps = pumps;
-        internal readonly Task Exited = process.WaitForExitAsync();
+        internal readonly Task Exited = exited;
+        /// <summary>The threads copying the child's standard output and error, which wait4 lets finish.</summary>
+        internal Task[] Outputs = [];
     }
 
+    /// <summary>The children not yet reaped, by process id; its monitor is pulsed when one exits.</summary>
     private static readonly Dictionary<int, Child> children = [];
 
     /// <summary>
@@ -215,11 +291,13 @@ public static unsafe partial class HostSyscalls
             // An llvmnet launcher starts its payload with dotnet directly, as the script would (Windows cannot run the
             // script), and the child sees the argv[0] it was given, as a native child does.
             string? payload = Launchers.Payload(executable);
-            string argv0 = arguments != 0 && *(nint*)arguments != 0 ? Text(*(nint*)arguments) : program;
+            bool hasArgv0 = arguments != 0 && *(nint*)arguments != 0;
+            string argv0 = hasArgv0 ? Text(*(nint*)arguments) : program;
             ProcessStartInfo start = payload is null ? new ProcessStartInfo(executable) : Launchers.Start(executable, payload, argv0);
             start.UseShellExecute = false;
             start.WorkingDirectory = directory != 0 ? Path.GetFullPath(HostPaths.ToHost(Text(directory))) : Directory.GetCurrentDirectory();
-            for (nint* argument = (nint*)arguments + 1; arguments != 0 && *argument != 0; argument++)
+            // An empty argv (argv[0] null) has no further arguments.
+            for (nint* argument = (nint*)arguments + 1; hasArgv0 && *argument != 0; argument++)
                 start.ArgumentList.Add(Text(*argument));
             if (environment != 0)
             {
@@ -259,19 +337,21 @@ public static unsafe partial class HostSyscalls
                     if (redirected[stream] && sources[stream] is not null) Release(sources[stream]!);
                 throw;
             }
-            Task[] pumps =
+            var child = new Child(process, process.WaitForExitAsync());
+            if (redirected[0]) Task.Run(() => FeedInput(sources[0], process.StandardInput.BaseStream, child.Exited));
+            child.Outputs =
             [
-                redirected[0] ? Task.Run(() => FeedInput(sources[0], process.StandardInput.BaseStream)) : Task.CompletedTask,
                 redirected[1] ? Task.Run(() => DrainOutput(process.StandardOutput.BaseStream, sources[1])) : Task.CompletedTask,
                 redirected[2] ? Task.Run(() => DrainOutput(process.StandardError.BaseStream, sources[2])) : Task.CompletedTask,
             ];
-            lock (children) children[process.Id] = new Child(process, pumps);
+            lock (children) children[process.Id] = child;
+            child.Exited.ContinueWith(_ => { lock (children) Monitor.PulseAll(children); }, TaskScheduler.Default);
             *(int*)pid = process.Id;
             return 0;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or Win32Exception or InvalidOperationException)
         {
-            return error is Win32Exception { NativeErrorCode: 8 } ? ENOEXEC : Errno(error);
+            return Errno(error);
         }
     }
 
@@ -286,27 +366,43 @@ public static unsafe partial class HostSyscalls
     /// execvp's search: a name without a slash is looked up in PATH (from the child's environment), others are paths.
     /// /proc/self/exe starts the program's own executable (the launcher), as it does natively, not the dotnet host.
     /// </summary>
-    private static string? FindExecutable(string program, bool search, nint environment)
+    internal static string? FindExecutable(string program, bool search, nint environment)
     {
         if (HostPaths.IsExecutableLink(program) && ProcessRuntime.Executable is string self) return self;
+        // Windows spells the variable Path, and its names ignore case.
+        StringComparison names = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
         string? path = environment == 0 ? Environment.GetEnvironmentVariable("PATH")
-            : Strings(environment).FirstOrDefault(variable => variable.StartsWith("PATH=", StringComparison.Ordinal))?[5..];
-        if (program.Contains('/') || !search)
+            : Strings(environment).FirstOrDefault(variable => variable.StartsWith("PATH=", names))?[5..];
+        if (program.Contains('/') || OperatingSystem.IsWindows() && program.Contains('\\') || !search)
         {
             string full = Path.GetFullPath(HostPaths.ToHost(program));
             if (File.Exists(full)) return full;
             if (OperatingSystem.IsWindows() && WindowsLauncher(full) is string launcher) return launcher;
             return OperatingSystem.IsWindows() ? WindowsShell(program, path) : null;
         }
-        foreach (string directory in (path ?? "/usr/local/bin:/bin:/usr/bin").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+        // As execvp searches: an empty entry is the current directory, and a file that cannot be executed is passed over,
+        // though named when nothing else is found, so that starting it fails with EACCES.
+        string? notExecutable = null;
+        foreach (string directory in (path ?? "/usr/local/bin:/bin:/usr/bin").Split(Path.PathSeparator))
         {
-            string candidate = Path.Combine(directory, program);
-            if (File.Exists(candidate)) return candidate;
-            if (OperatingSystem.IsWindows() && File.Exists(candidate + ".exe")) return candidate + ".exe";
-            if (OperatingSystem.IsWindows() && WindowsLauncher(candidate) is string launcher) return launcher;
+            string candidate = Path.Combine(directory.Length == 0 ? "." : directory, program);
+            if (OperatingSystem.IsWindows())
+            {
+                foreach (string extension in WindowsExtensions)
+                    if (File.Exists(candidate + extension)) return candidate + extension;
+                if (WindowsLauncher(candidate) is string launcher) return launcher;
+                continue;
+            }
+            if (!File.Exists(candidate)) continue;
+            if ((File.GetUnixFileMode(candidate) & (UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute)) != 0)
+                return candidate;
+            notExecutable ??= candidate;
         }
-        return null;
+        return notExecutable;
     }
+
+    /// <summary>The names a Windows program is found under: the name as given, then with the default PATHEXT's extensions in its order.</summary>
+    private static readonly string[] WindowsExtensions = ["", ".com", ".exe", ".bat"];
 
     /// <summary>On Windows, the llvmnet launcher <paramref name="path"/>.cmd, which a program names without the extension as it would a .exe.</summary>
     private static string? WindowsLauncher(string path) => File.Exists(path + ".cmd") && Launchers.Payload(path + ".cmd") is not null ? path + ".cmd" : null;
@@ -332,20 +428,34 @@ public static unsafe partial class HostSyscalls
         return null;
     }
 
-    private static void FeedInput(OpenFile? source, Stream input)
+    /// <summary>
+    /// Copies a descriptor's data to the child's standard input until the descriptor ends, the child stops reading or the
+    /// child exits: a pipe whose write end the parent keeps open would otherwise hold the copy, and its read end, forever.
+    /// </summary>
+    private static void FeedInput(OpenFile? source, Stream input, Task exited)
     {
         byte[] buffer = new byte[65536];
+        Pipe? pipe = source?.Pipe;
+        // The child's exit wakes a copy waiting for the pipe.
+        if (pipe is not null) exited.ContinueWith(_ => { lock (pipe) Monitor.PulseAll(pipe); }, TaskScheduler.Default);
         try
         {
-            while (source is not null)
+            while (source is not null && !exited.IsCompleted)
             {
-                int count = (int)(source.Pipe is Pipe pipe ? pipe.Read(buffer, false) : source.Stream?.Read(buffer) ?? 0);
+                long count;
+                if (pipe is null) count = source.Stream?.Read(buffer) ?? 0;
+                else if ((count = pipe.Read(buffer, true)) == -EAGAIN)
+                {
+                    lock (pipe)
+                        if (pipe.Readiness(false) == 0 && !exited.IsCompleted) Monitor.Wait(pipe);
+                    continue;
+                }
                 if (count <= 0) break;
-                input.Write(buffer, 0, count);
+                input.Write(buffer, 0, (int)count);
                 input.Flush();
             }
         }
-        catch (IOException) { }                                        // the child stopped reading
+        catch (Exception error) when (error is IOException or NotSupportedException or UnauthorizedAccessException or ObjectDisposedException) { }
         finally
         {
             try { input.Dispose(); } catch (IOException) { }
@@ -353,51 +463,73 @@ public static unsafe partial class HostSyscalls
         }
     }
 
+    /// <summary>
+    /// Copies the child's standard output or error to its descriptor until the child closes it. When the descriptor can no
+    /// longer be written (a pipe without readers, a write error), the rest is read and dropped, so the child is never
+    /// stopped by a full pipe; natively its own write would fail.
+    /// </summary>
     private static void DrainOutput(Stream output, OpenFile? target)
     {
         byte[] buffer = new byte[65536];
+        bool writable = target is not null;
         try
         {
             for (int count; (count = output.Read(buffer)) > 0;)
             {
-                if (target?.Pipe is Pipe pipe) { if (pipe.Write(buffer.AsSpan(0, count), false) < 0) target = null; }
-                else if (target?.Stream is Stream stream)
-                    lock (stream)
-                    {
-                        if ((target.Flags & O_APPEND) != 0 && stream.CanSeek) stream.Seek(0, SeekOrigin.End);
-                        stream.Write(buffer, 0, count);
-                        stream.Flush();
-                    }
+                if (!writable) continue;
+                try
+                {
+                    if (target!.Pipe is Pipe pipe) writable = pipe.Write(buffer.AsSpan(0, count), false) >= 0;
+                    else if (target.Stream is Stream stream)
+                        lock (stream)
+                        {
+                            if ((target.Flags & O_APPEND) != 0 && stream.CanSeek) stream.Seek(0, SeekOrigin.End);
+                            stream.Write(buffer, 0, count);
+                            stream.Flush();
+                        }
+                }
+                catch (Exception error) when (error is IOException or NotSupportedException or UnauthorizedAccessException or ObjectDisposedException)
+                {
+                    writable = false;
+                }
             }
         }
+        catch (Exception error) when (error is IOException or ObjectDisposedException) { }
         finally
         {
             if (target is not null) Release(target);
         }
     }
 
-    /// <summary>wait4: reaps a child started by __llvmnet_spawn; the status encodes its exit code as WEXITSTATUS.</summary>
-    private static long Wait(int pid, int* status, int options)
+    /// <summary>
+    /// wait4: reaps a child started by __llvmnet_spawn, the one <paramref name="pid"/> names or, for -1, 0 or the process
+    /// group's negated id, whichever child exits first, including one started while this call waits. Each child is reaped
+    /// once: another wait4 for it then fails with ECHILD. The status encodes its exit code as WEXITSTATUS; the resource
+    /// usage is reported as zero.
+    /// </summary>
+    private static long Wait(int pid, int* status, int options, long* usage)
     {
+        if ((options & ~(WNOHANG | WUNTRACED | WCONTINUED | WNOTHREAD | WALL | WCLONE)) != 0) return -EINVAL;
+        // Every child is in this process's group, whose id is the process id.
+        if (pid < -1 && -pid != Environment.ProcessId) return -ECHILD;
         Child? child;
         lock (children)
-        {
-            if (pid > 0) child = children.GetValueOrDefault(pid);
-            else child = children.Values.FirstOrDefault(candidate => candidate.Exited.IsCompleted) ?? children.Values.FirstOrDefault();
-            if (child is null) return -ECHILD;
-        }
-        if ((options & WNOHANG) != 0 && !child.Exited.IsCompleted) return 0;
-        if (pid <= 0 && !child.Exited.IsCompleted)
-        {
-            Task[] running;
-            lock (children) running = children.Values.Select(candidate => candidate.Exited).ToArray();
-            Task.WaitAny(running);
-            lock (children) child = children.Values.First(candidate => candidate.Exited.IsCompleted);
-        }
-        child.Exited.Wait();
-        Task.WaitAll(child.Pumps);
-        lock (children) children.Remove(child.Process.Id);
+            while (true)
+            {
+                child = pid > 0 ? children.GetValueOrDefault(pid) : children.Values.FirstOrDefault(candidate => candidate.Exited.IsCompleted);
+                if (pid > 0 ? child is null : children.Count == 0) return -ECHILD;
+                if (child is not null && child.Exited.IsCompleted)
+                {
+                    children.Remove(child.Process.Id);
+                    break;
+                }
+                if ((options & WNOHANG) != 0) return 0;
+                Monitor.Wait(children);
+            }
+        // The output the child wrote is in its descriptors before wait4 returns, as it would be natively.
+        Task.WaitAll(child.Outputs);
         if (status != null) *status = (child.Process.ExitCode & 0xff) << 8;
+        if (usage != null) new Span<byte>(usage, 144).Clear();
         int id = child.Process.Id;
         child.Process.Dispose();
         return id;
@@ -407,7 +539,9 @@ public static unsafe partial class HostSyscalls
     private static string HomeDirectory => Environment.GetEnvironmentVariable("HOME") ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
 
     /// <summary>The synthetic /etc/passwd: root and the one user every portable program runs as.</summary>
-    private static string PasswordFile() => $"root:x:0:0:root:/root:/bin/sh\n{UserName}:x:{UserId}:{GroupId}:{UserName}:{HomeDirectory}:/bin/sh\n";
+    // The home directory in the program's form: a Windows drive's colon would end the field.
+    internal static string PasswordFile() =>
+        $"root:x:0:0:root:/root:/bin/sh\n{UserName}:x:{UserId}:{GroupId}:{UserName}:{HostPaths.ToProgram(HomeDirectory)}:/bin/sh\n";
 
     private static string GroupFile() => $"root:x:0:\n{UserName}:x:{GroupId}:\n";
 
@@ -497,10 +631,9 @@ public static unsafe partial class HostSyscalls
     /// <summary>getrusage: CPU times and peak resident size of this process (also for RUSAGE_THREAD); children report zero.</summary>
     private static long ResourceUsage(int who, long* usage)
     {
-        const int Self = 0, Children = -1, Thread = 1;
-        if (who is not (Self or Children or Thread)) return -EINVAL;
+        if (who is not (RUSAGE_SELF or RUSAGE_CHILDREN or RUSAGE_THREAD)) return -EINVAL;
         new Span<byte>(usage, 144).Clear();
-        if (who == Children) return 0;
+        if (who == RUSAGE_CHILDREN) return 0;
         using Process process = Process.GetCurrentProcess();
         WriteTimeval(usage, process.UserProcessorTime);
         WriteTimeval(usage + 2, process.PrivilegedProcessorTime);

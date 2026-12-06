@@ -2,8 +2,9 @@
  * __cp_end and __cp_cancel in src/thread/x86_64/syscall_cp.s). pthread_cancel marks the target and sends it
  * SIGCANCEL; the host does not run a handler for it but interrupts the target's blocking system call with
  * -EINTR (src/LlvmNet.Runtime/Host/HostThreads.cs). A cancellation point acts on a request it finds before
- * the call or after an interrupted call, which is what the window achieves natively. Asynchronous
- * cancellation takes effect at cancellation points only. Otherwise as upstream src/thread/pthread_cancel.c. */
+ * the call or after an interrupted call, which is what the window achieves natively. A thread whose
+ * cancellation is disabled is not interrupted. Asynchronous cancellation takes effect at cancellation points
+ * only. Otherwise as upstream src/thread/pthread_cancel.c. */
 #define _GNU_SOURCE
 #include <string.h>
 #include "pthread_impl.h"
@@ -56,5 +57,9 @@ int pthread_cancel(pthread_t t)
 			pthread_exit(PTHREAD_CANCELED);
 		return 0;
 	}
+	/* A thread with cancellation disabled acts on the request at its first cancellation point once it enables it.
+	 * Interrupting it now would fail its blocking call with EINTR, or the next one if it is not blocked, where the
+	 * native handler returns and the call goes on (pthread_setcancelstate.c here orders this look). */
+	if (t->canceldisable == PTHREAD_CANCEL_DISABLE) return 0;
 	return pthread_kill(t, SIGCANCEL);
 }

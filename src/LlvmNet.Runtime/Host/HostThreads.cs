@@ -12,10 +12,12 @@ public static unsafe partial class HostSyscalls
     private static nint processThreadPointer;
     private static int nextThreadId = 1;
     private static int clonedThreads;
-    private static readonly ConcurrentDictionary<nint, object> priorityFutexes = new();
+    private static readonly Dictionary<nint, PriorityFutex> priorityFutexes = [];
     private static bool priorityFutexesUsed;
     private static readonly ConcurrentDictionary<int, Thread> threads = new();
     [ThreadStatic] private static nint robustList;
+    /// <summary>The word set_tid_address named (CLONE_CHILD_CLEARTID's for a new thread): cleared and woken when the thread exits.</summary>
+    [ThreadStatic] private static nint clearChildTid;
 
     [CExport("__llvmnet_get_tp")]
     public static long GetThreadPointer() => threadPointer;
@@ -29,21 +31,49 @@ public static unsafe partial class HostSyscalls
     {
         threadPointer = pointer;
         // The first thread pointer is the main thread's; .NET signal threads borrow it to run handlers.
-        if (Interlocked.CompareExchange(ref processThreadPointer, pointer, 0) == 0) threads[CurrentThreadId] = Thread.CurrentThread;
+        if (Interlocked.CompareExchange(ref processThreadPointer, pointer, 0) == 0)
+        {
+            threads[CurrentThreadId] = Thread.CurrentThread;
+            BecomeMainThread();
+        }
         return 0;
     }
 
     /// <summary>
     /// tkill and tgkill. SIGCANCEL for another thread interrupts its blocking call, which returns -EINTR so its
-    /// cancellation point acts (ports/musl/src/thread/llvmnet/pthread_cancel.c); other signals are raised on the calling thread.
+    /// cancellation point acts (ports/musl/src/thread/llvmnet/pthread_cancel.c); other signals are raised on the calling
+    /// thread. A thread id that names no running thread fails with ESRCH, as does tgkill for another process.
     /// </summary>
-    private static long SendSignal(int thread, int signal)
+    private static long SendSignal(int thread, int signal, int process = 0)
     {
-        if (thread <= 0) return -EINVAL;
-        if (thread == CurrentThreadId || signal != SIGCANCEL) return signal == SIGCANCEL ? 0 : Raise(signal);
-        if (!threads.TryGetValue(thread, out Thread? target)) return -ESRCH;
+        if (thread <= 0 || process < 0 || signal is < 0 or > NSIG) return -EINVAL;
+        if (process != 0 && process != Environment.ProcessId) return -ESRCH;
+        Thread? target = null;
+        if (thread != CurrentThreadId && !threads.TryGetValue(thread, out target)) return -ESRCH;
+        if (target is null || signal != SIGCANCEL) return signal == SIGCANCEL ? 0 : Raise(signal);
         target.Interrupt();
         return 0;
+    }
+
+    /// <summary>
+    /// set_tid_address: the word the kernel clears and wakes when the calling thread exits. musl names its thread-list
+    /// lock on the main thread, which pthread_exit leaves held for the exit to release, and a start-up control word when
+    /// explicit scheduling fails, so the creating thread stops waiting.
+    /// </summary>
+    private static long SetTidAddress(nint address)
+    {
+        clearChildTid = address;
+        return CurrentThreadId;
+    }
+
+    /// <summary>Clears the calling thread's set_tid_address word and wakes a waiter, as the kernel does when a thread exits.</summary>
+    private static void ClearChildTid()
+    {
+        nint address = clearChildTid;
+        if (address == 0) return;
+        clearChildTid = 0;
+        Volatile.Write(ref *(int*)address, 0);
+        FutexWake(address, 1, uint.MaxValue);
     }
 
     /// <summary>set_robust_list: musl releases a dead thread's robust mutexes itself, so the head is only remembered.</summary>
@@ -171,11 +201,15 @@ public static unsafe partial class HostSyscalls
                 return FutexWake(address, value, command == FUTEX_WAKE ? uint.MaxValue : (uint)value3);
             case FUTEX_REQUEUE or FUTEX_CMP_REQUEUE:
                 return Requeue(address, address2, value, (int)(nint)timeout, command == FUTEX_CMP_REQUEUE ? value3 : null);
-            case FUTEX_LOCK_PI or FUTEX_TRYLOCK_PI:
+            case FUTEX_LOCK_PI or FUTEX_TRYLOCK_PI or FUTEX_UNLOCK_PI:
                 Volatile.Write(ref priorityFutexesUsed, true);
-                return LockPriorityInheritance(address, priorityFutexes.GetOrAdd(address, _ => new object()), command == FUTEX_TRYLOCK_PI, timeout);
-            case FUTEX_UNLOCK_PI:
-                return UnlockPriorityInheritance(address, priorityFutexes.GetOrAdd(address, _ => new object()));
+                PriorityFutex queue = EnterPriorityFutex(address);
+                try
+                {
+                    return command == FUTEX_UNLOCK_PI ? UnlockPriorityInheritance(address, queue)
+                        : LockPriorityInheritance(address, queue, command == FUTEX_TRYLOCK_PI, timeout);
+                }
+                finally { ExitPriorityFutex(queue); }
             default:
                 return -ENOSYS;
         }
@@ -187,8 +221,12 @@ public static unsafe partial class HostSyscalls
         if (bitset == 0) return -EINVAL;
         // A dead thread's robust priority-inheritance mutex: musl marks it owner-died and wakes it with FUTEX_WAKE,
         // where the kernel would act on the robust list itself, so the FUTEX_LOCK_PI waiters are woken to retry.
-        if (Volatile.Read(ref priorityFutexesUsed) && priorityFutexes.TryGetValue(address, out object? queue))
-            lock (queue) Monitor.PulseAll(queue);
+        if (Volatile.Read(ref priorityFutexesUsed))
+        {
+            PriorityFutex? queue;
+            lock (priorityFutexes) queue = priorityFutexes.GetValueOrDefault(address);
+            if (queue is not null) lock (queue) Monitor.PulseAll(queue);
+        }
         FutexBucket bucket = BucketOf(address);
         FutexWaiter? woken = null;
         int number = 0;
@@ -266,6 +304,9 @@ public static unsafe partial class HostSyscalls
         waiter.Woken.Reset();
         return 0;
     }
+
+    /// <summary>The calling thread's futex wait event, for tests (tests/LlvmNet.UnitTests/HostFutexTests.cs).</summary>
+    internal static ManualResetEventSlim? FutexWaiterEvent => futexWaiter?.Woken;
 
     /// <summary>The waiters queued on an address, for tests (tests/LlvmNet.UnitTests/HostFutexTests.cs).</summary>
     internal static int QueuedFutexWaiters(nint address)
@@ -352,10 +393,55 @@ public static unsafe partial class HostSyscalls
     }
 
     /// <summary>
+    /// The monitor of one priority-inheritance futex, with the threads inside a PI operation on it and the ones waiting
+    /// for its owner. It exists while a thread uses it: the last one out removes it, so the table does not grow with
+    /// every mutex a program ever contended for.
+    /// </summary>
+    private sealed class PriorityFutex(nint address)
+    {
+        internal readonly nint Address = address;
+        internal int Users;                  // under the table's lock
+        internal int Waiters;                // under the monitor
+    }
+
+    private static PriorityFutex EnterPriorityFutex(nint address)
+    {
+        lock (priorityFutexes)
+        {
+            if (!priorityFutexes.TryGetValue(address, out PriorityFutex? queue)) priorityFutexes[address] = queue = new PriorityFutex(address);
+            queue.Users++;
+            return queue;
+        }
+    }
+
+    private static void ExitPriorityFutex(PriorityFutex queue)
+    {
+        lock (priorityFutexes)
+            if (--queue.Users == 0) priorityFutexes.Remove(queue.Address);
+    }
+
+    /// <summary>The priority-inheritance futexes in use, for tests (tests/LlvmNet.UnitTests/HostFutexTests.cs).</summary>
+    internal static int PriorityFutexesInUse
+    {
+        get { lock (priorityFutexes) return priorityFutexes.Count; }
+    }
+
+    /// <summary>The threads waiting for a priority-inheritance futex's owner, for tests.</summary>
+    internal static int PriorityFutexWaiters(nint address)
+    {
+        PriorityFutex? queue;
+        lock (priorityFutexes) queue = priorityFutexes.GetValueOrDefault(address);
+        if (queue is null) return 0;
+        lock (queue) return queue.Waiters;
+    }
+
+    /// <summary>
     /// FUTEX_LOCK_PI: the futex word holds the owner's thread id, with FUTEX_WAITERS while others wait. There are no
     /// thread priorities to inherit on .NET, so this is an ordinary owner-tracking mutex. The timeout is absolute (realtime).
+    /// A thread that takes the word while others still wait keeps FUTEX_WAITERS set, so its unlock comes back here to
+    /// wake the next one instead of releasing the word in user space.
     /// </summary>
-    private static long LockPriorityInheritance(nint address, object queue, bool tryOnly, Timespec* timeout)
+    private static long LockPriorityInheritance(nint address, PriorityFutex queue, bool tryOnly, Timespec* timeout)
     {
         int tid = CurrentThreadId;
         TimeSpan? absolute = timeout == null ? null : timeout->Duration;
@@ -367,30 +453,36 @@ public static unsafe partial class HostSyscalls
                 int word = Volatile.Read(ref *(int*)address);
                 if ((word & FUTEX_TID_MASK) == 0)
                 {
-                    int waiters = word & FUTEX_WAITERS;
+                    int waiters = queue.Waiters > 0 ? FUTEX_WAITERS : 0;
                     if (Interlocked.CompareExchange(ref *(int*)address, tid | waiters | (word & FUTEX_OWNER_DIED), word) == word) return 0;
                     continue;
                 }
                 if ((word & FUTEX_TID_MASK) == tid) return -EDEADLK;
                 if (tryOnly) return -EAGAIN;
                 if ((word & FUTEX_WAITERS) == 0 && Interlocked.CompareExchange(ref *(int*)address, word | FUTEX_WAITERS, word) != word) continue;
-                if (absolute is null) Monitor.Wait(queue);
-                else
+                queue.Waiters++;
+                try
                 {
-                    int milliseconds = MillisecondsUntil(deadline);
-                    if (milliseconds == 0) return -ETIMEDOUT;
-                    Monitor.Wait(queue, milliseconds);
+                    if (absolute is null) Monitor.Wait(queue);
+                    else
+                    {
+                        int milliseconds = MillisecondsUntil(deadline);
+                        if (milliseconds == 0) return -ETIMEDOUT;
+                        Monitor.Wait(queue, milliseconds);
+                    }
                 }
+                finally { queue.Waiters--; }
             }
     }
 
-    /// <summary>FUTEX_UNLOCK_PI: only the owner releases; one waiter wakes to compete for the word.</summary>
-    private static long UnlockPriorityInheritance(nint address, object queue)
+    /// <summary>FUTEX_UNLOCK_PI: only the owner releases; one waiter wakes to take the word.</summary>
+    private static long UnlockPriorityInheritance(nint address, PriorityFutex queue)
     {
         lock (queue)
         {
             int word = Volatile.Read(ref *(int*)address);
             if ((word & FUTEX_TID_MASK) != CurrentThreadId) return -EPERM;
+            // A waiter that timed out or was cancelled has left; the one woken sets FUTEX_WAITERS again if others remain.
             Volatile.Write(ref *(int*)address, 0);
             Monitor.Pulse(queue);
         }
@@ -421,46 +513,63 @@ public static unsafe partial class HostSyscalls
     /// <summary>
     /// musl's __clone for pthread_create: runs <paramref name="function"/>(<paramref name="argument"/>) on a new
     /// managed thread with CLONE_SETTLS, CLONE_PARENT_SETTID and CLONE_CHILD_CLEARTID semantics, with a stack sized
-    /// by <see cref="StackSizeFor"/>. SYS_exit on that thread unwinds to here, then the child-tid word is cleared and
-    /// its futex woken, as the kernel does.
+    /// by <see cref="StackSizeFor"/> and the calling thread's signal mask. SYS_exit on that thread unwinds to here, then
+    /// the child-tid word (or the one a later set_tid_address named) is cleared and its futex woken, as the kernel does.
+    /// When no thread can be started, it fails with -EAGAIN, which pthread_create returns.
     /// </summary>
     [CExport("__llvmnet_clone")]
     public static int Clone(nint function, nint argument, int flags, nint parentTid, nint tls, nint childTid, nint stack)
     {
         int tid = Interlocked.Increment(ref nextThreadId) + 100;
         if ((flags & CLONE_PARENT_SETTID) != 0) Volatile.Write(ref *(int*)parentTid, tid);
+        ulong mask = blockedSignals;
         Interlocked.Increment(ref clonedThreads);
-        var thread = new Thread(() =>
+        try
         {
-            threadId = tid;
-            clonedThread = true;
-            if ((flags & CLONE_SETTLS) != 0) threadPointer = tls;
-            try { ((delegate* managed<nint, int>)function)(argument); }
-            catch (ThreadExit) { }
-            catch (CxxException exception) { Cxx.CallTerminate(exception.Handle); }
-            finally
+            var thread = new Thread(() =>
             {
-                if ((flags & CLONE_CHILD_CLEARTID) != 0)
+                threadId = tid;
+                clonedThread = true;
+                blockedSignals = mask;
+                if ((flags & CLONE_SETTLS) != 0) threadPointer = tls;
+                if ((flags & CLONE_CHILD_CLEARTID) != 0) clearChildTid = childTid;
+                try { ((delegate* managed<nint, int>)function)(argument); }
+                catch (ThreadExit) { }
+                catch (CxxException exception) { Cxx.CallTerminate(exception.Handle); }
+                finally
                 {
-                    Volatile.Write(ref *(int*)childTid, 0);
-                    Futex(childTid, FUTEX_WAKE, 1, null, 0, 0);
+                    // Gone from the thread table before pthread_join can return, so a tkill for it then fails with ESRCH.
+                    threads.TryRemove(tid, out _);
+                    ClearChildTid();
+                    // The thread's own native memory: thread-local globals, the stack arena, and the futex waiter's event.
+                    ThreadStorage.Release();
+                    StackMemory.ReleaseThread();
+                    futexWaiter?.Woken.Dispose();
+                    futexWaiter = null;
+                    Interlocked.Decrement(ref clonedThreads);
                 }
-                threads.TryRemove(tid, out _);
-                StackMemory.ReleaseThread();
-                Interlocked.Decrement(ref clonedThreads);
-            }
-        }, StackSizeFor(stack))
-        { IsBackground = true, Name = $"musl thread {tid}" };
-        // Registered before it runs, so pthread_cancel right after pthread_create finds it.
-        threads[tid] = thread;
-        thread.Start();
+            }, StackSizeFor(stack))
+            { IsBackground = true, Name = $"musl thread {tid}" };
+            // Registered before it runs, so pthread_cancel right after pthread_create finds it.
+            threads[tid] = thread;
+            thread.Start();
+        }
+        catch (Exception error) when (error is OutOfMemoryException or ThreadStartException)
+        {
+            // The system or a task limit refused the thread.
+            threads.TryRemove(tid, out _);
+            Interlocked.Decrement(ref clonedThreads);
+            return -EAGAIN;
+        }
         return tid;
     }
 
     private static long ExitThread(int status)
     {
         if (clonedThread) throw new ThreadExit();
-        // pthread_exit on the main thread: the process ends once every other thread has exited.
+        // pthread_exit on the main thread: musl holds its thread-list lock for the exit to release, as the kernel does
+        // through set_tid_address, and the process ends once every other thread has exited.
+        ClearChildTid();
         SpinWait.SpinUntil(() => Volatile.Read(ref clonedThreads) == 0);
         return ExitProcess(status);
     }

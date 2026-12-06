@@ -39,11 +39,29 @@ public static unsafe partial class HostSyscalls
         return 0;
     }
 
-    private static long Sleep(Timespec* request)
+    private static long Sleep(Timespec* request, Timespec* remaining)
     {
         if (request->Duration is not TimeSpan duration) return -EINVAL;
-        long deadline = DeadlineAfter(duration);
-        for (int milliseconds; (milliseconds = MillisecondsUntil(deadline)) > 0;) Thread.Sleep(milliseconds);
+        return SleepUntil(DeadlineAfter(duration), remaining);
+    }
+
+    /// <summary>
+    /// Sleeps until the deadline. The interrupt pthread_cancel sends ends the sleep with -EINTR (see
+    /// <see cref="Syscall"/>), after the time left is written to <paramref name="remaining"/>, as Linux does for a relative
+    /// sleep: musl's sleep and a program that resumes the sleep read it.
+    /// </summary>
+    private static long SleepUntil(long deadline, Timespec* remaining)
+    {
+        try
+        {
+            for (int milliseconds; (milliseconds = MillisecondsUntil(deadline)) > 0;) Thread.Sleep(milliseconds);
+        }
+        catch (ThreadInterruptedException)
+        {
+            if (remaining != null)
+                *remaining = Timespec.From(TimeSpan.FromSeconds(Math.Max(0, deadline - Stopwatch.GetTimestamp()) / (double)Stopwatch.Frequency));
+            throw;
+        }
         return 0;
     }
 
@@ -62,14 +80,18 @@ public static unsafe partial class HostSyscalls
         return remaining <= 0 ? 0 : (int)Math.Min(int.MaxValue, Math.Ceiling(remaining * 1000.0 / Stopwatch.Frequency));
     }
 
-    private static long ClockSleep(int clock, int flags, Timespec* request)
+    /// <summary>
+    /// clock_nanosleep. As on Linux, the raw and coarse clocks cannot be slept on (EOPNOTSUPP), nor a thread's CPU clock
+    /// (EINVAL), and flags other than TIMER_ABSTIME are ignored; an absolute sleep reports no time left.
+    /// </summary>
+    private static long ClockSleep(int clock, int flags, Timespec* request, Timespec* remaining)
     {
+        if (clock is CLOCK_MONOTONIC_RAW or CLOCK_REALTIME_COARSE or CLOCK_MONOTONIC_COARSE) return -EOPNOTSUPP;
         if (clock is CLOCK_THREAD_CPUTIME_ID || ClockValue(clock) is not TimeSpan now) return -EINVAL;
         if (request->Duration is not TimeSpan duration) return -EINVAL;
-        if ((flags & TIMER_ABSTIME) != 0) duration -= now;
-        long deadline = DeadlineAfter(duration);
-        for (int milliseconds; (milliseconds = MillisecondsUntil(deadline)) > 0;) Thread.Sleep(milliseconds);
-        return 0;
+        bool absolute = (flags & TIMER_ABSTIME) != 0;
+        if (absolute) duration -= now;
+        return SleepUntil(DeadlineAfter(duration), absolute ? null : remaining);
     }
 
     private static long TimeOfDay(long* result)
@@ -88,9 +110,14 @@ public static unsafe partial class HostSyscalls
         return seconds;
     }
 
-    private static long Random(byte* buffer, long length)
+    /// <summary>
+    /// getrandom: as on Linux, the length is unsigned, at most 33554431 bytes come from one call, and unknown flags or
+    /// GRND_INSECURE with GRND_RANDOM fail with EINVAL. The host's generator never blocks, so GRND_NONBLOCK changes nothing.
+    /// </summary>
+    private static long Random(byte* buffer, ulong length, int flags)
     {
-        if (length < 0) return -EINVAL;
+        if ((flags & ~(GRND_NONBLOCK | GRND_RANDOM | GRND_INSECURE)) != 0 || (flags & (GRND_RANDOM | GRND_INSECURE)) == (GRND_RANDOM | GRND_INSECURE))
+            return -EINVAL;
         int count = (int)Math.Min(length, 33554431);
         HostRandom.Fill(new Span<byte>(buffer, count));
         return count;

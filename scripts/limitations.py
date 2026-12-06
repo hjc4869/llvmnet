@@ -43,7 +43,7 @@ A portable program (`dotnet64-v2`) contains musl, libc++ and flang-rt, and reach
 
 Behavior that differs from a Linux kernel, in short ([dev/host-abi.md](../dev/host-abi.md#behavior-that-differs-from-a-linux-kernel) has the full list):
 
-- Signals raised inside the process are delivered synchronously on the raising thread; `SIGINT`, `SIGTERM`, `SIGHUP` and `SIGQUIT` from outside reach a handler on a .NET signal thread; faults such as `SIGSEGV` are not delivered, the CLR reports them.
+- Signals raised inside the process are delivered synchronously on the raising thread; `SIGINT`, `SIGTERM`, `SIGHUP` and `SIGQUIT` from outside honor the main thread's mask and otherwise reach a handler on a .NET signal thread, which shares the main thread's `errno` and thread-local variables; faults such as `SIGSEGV` are not delivered, the CLR reports them.
 - Child processes are host processes that inherit only the standard descriptors; `system` and `popen` need `/bin/sh` on the host.
 - File mappings are copies written back at `msync` and `munmap`; there is no memory protection.
 - The process runs as user and group 1000 and owns every file it can see; inode numbers are hashes of the path.

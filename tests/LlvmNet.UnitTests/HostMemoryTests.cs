@@ -9,9 +9,9 @@ namespace LlvmNet.UnitTests;
 /// </summary>
 public sealed unsafe class HostMemoryTests
 {
-    private const long SysMmap = 9, SysMunmap = 11, SysMremap = 25, SysMadvise = 28;
+    private const long SysMmap = 9, SysMunmap = 11, SysMremap = 25, SysMsync = 26, SysMadvise = 28, SysClose = 3, SysOpenat = 257;
     private const int ReadWrite = 3, Private = 2, Fixed = 0x10, Anonymous = 0x20, FixedNoReplace = 0x100000;
-    private const int MayMove = 1, DontNeed = 4;
+    private const int MayMove = 1, RemapFixed = 2, DontUnmap = 4, DontNeed = 4, Async = 1, Invalidate = 2, Sync = 4;
     private const long EINVAL = 22, ENOMEM = 12, EEXIST = 17, EFAULT = 14;
     private const int Page = 4096;
 
@@ -184,6 +184,145 @@ public sealed unsafe class HostMemoryTests
         Assert.Equal(-EINVAL, Unmap((byte*)Page + 1, Page));
         Assert.Equal(-EINVAL, Unmap((byte*)Page, 0));
         Assert.Equal(0, Unmap((byte*)Page, Page));
+    }
+
+    // review 1.83: a range that starts above the address space or wraps past its end reaches no mapping.
+    [Fact]
+    public void RangesThatWrapPastTheAddressSpaceFail()
+    {
+        byte* mapping = MapPages(1);
+        mapping[0] = 7;
+        const nint top = -Page;
+        const long everything = 1L << 47;
+        Assert.Equal(-EINVAL, HostSyscalls.Syscall(SysMunmap, top, everything, 0, 0, 0, 0));
+        Assert.Equal(-EINVAL, HostSyscalls.Syscall(SysMadvise, top, everything, DontNeed, 0, 0, 0));
+        Assert.Equal(-ENOMEM, HostSyscalls.Syscall(SysMsync, top, everything, Sync, 0, 0, 0));
+        Assert.Equal(-EFAULT, HostSyscalls.Syscall(SysMremap, top, Page, 2 * Page, MayMove, 0, 0));
+        Assert.Equal(-ENOMEM, Map(Page, Private | Anonymous | Fixed, top));
+        Assert.Equal(7, mapping[0]);
+        Assert.Equal(0, Unmap(mapping, Page));
+    }
+
+    // review 1.82: flags mremap cannot honour fail instead of being ignored.
+    [Fact]
+    public void RemapRefusesFlagsItCannotHonour()
+    {
+        byte* mapping = MapPages(2);
+        mapping[0] = 4;
+        Assert.Equal(-EINVAL, Remap(mapping, 2 * Page, 4 * Page, MayMove | RemapFixed));
+        Assert.Equal(-EINVAL, Remap(mapping, 2 * Page, 2 * Page, MayMove | DontUnmap));
+        Assert.Equal(-EINVAL, Remap(mapping, 2 * Page, 4 * Page, 8));
+        Assert.Equal(4, mapping[0]);
+        Assert.Equal(0, Unmap(mapping, 2 * Page));
+    }
+
+    // review 1.82: mremap copies a moved mapping while holding it, so a munmap of the old range on another thread waits
+    // for the move: the moved copy is whole and the munmap finds the old range unmapped, or the munmap goes first and
+    // mremap fails with EFAULT. The mappings are larger than glibc's largest mmap threshold, so the host returns a
+    // freed one to the system at once and a copy from it would fault.
+    [Fact]
+    public void RemapAndAConcurrentUnmapOfTheSameMappingDoNotOverlap()
+    {
+        const long size = 48L << 20, grown = 96L << 20;
+        for (int round = 0; round < 12; round++)
+        {
+            byte* mapping = MapPages((int)(size / Page));
+            new Span<byte>(mapping, (int)size).Fill(6);
+            using var start = new Barrier(2);
+            long moved = 0;
+            var remapper = new Thread(() =>
+            {
+                start.SignalAndWait();
+                moved = Remap(mapping, size, grown, MayMove);
+            });
+            remapper.Start();
+            start.SignalAndWait();
+            Assert.Equal(0, Unmap(mapping, size));
+            remapper.Join();
+            if (moved == -EFAULT) continue;
+            Assert.True(moved > 0, $"mremap failed with {moved}");
+            byte* copy = (byte*)moved;
+            for (long index = 0; index < size; index += Page) Assert.True(copy[index] == 6, $"byte {index} of the moved copy is {copy[index]}");
+            Assert.Equal(6, copy[size - 1]);
+            Assert.Equal(0, Unmap(copy, grown));
+        }
+    }
+
+    // review 1.81: pages that MAP_FIXED replaced in a file mapping are the replacement's: MADV_DONTNEED gives them the
+    // anonymous mapping's zeroes, not the file's bytes, and munmap of the whole range still works.
+    [Fact]
+    public void FixedAnonymousPagesInAFileMappingAreTheirOwn()
+    {
+        string path = Path.GetTempFileName();
+        try
+        {
+            File.WriteAllBytes(path, Enumerable.Repeat((byte)'F', 4 * Page).ToArray());
+            long descriptor = Open(path);
+            Assert.True(descriptor >= 0, $"open failed with {descriptor}");
+            long file = HostSyscalls.Syscall(SysMmap, 0, 4 * Page, ReadWrite, Private, descriptor, 0);
+            Assert.True(file > 0, $"mmap failed with {file}");
+            Assert.Equal(0, HostSyscalls.Syscall(SysClose, descriptor, 0, 0, 0, 0, 0));
+            byte* bytes = (byte*)file;
+            Assert.Equal(file + Page, Map(2 * Page, Private | Anonymous | Fixed, (nint)(file + Page)));
+            new Span<byte>(bytes, 4 * Page).Fill(9);
+            Assert.Equal(0, HostSyscalls.Syscall(SysMadvise, (nint)file, 4 * Page, DontNeed, 0, 0, 0));
+            Assert.Equal((byte)'F', bytes[0]);
+            AssertZero(bytes + Page, 2 * Page);
+            Assert.Equal((byte)'F', bytes[3 * Page]);
+            // The anonymous pages are a mapping of their own, as on Linux: mremap of the whole range finds three.
+            Assert.Equal(-EFAULT, Remap(bytes, 4 * Page, 8 * Page, MayMove));
+            Assert.Equal(0, Unmap(bytes, 4 * Page));
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    // review 4.12: msync checks its flags, and a range with unmapped pages fails with ENOMEM.
+    [Fact]
+    public void MsyncChecksFlagsAndReportsUnmappedPages()
+    {
+        byte* mapping = MapPages(3);
+        Assert.Equal(0, HostSyscalls.Syscall(SysMsync, (nint)mapping, 3 * Page, Sync, 0, 0, 0));
+        Assert.Equal(0, HostSyscalls.Syscall(SysMsync, (nint)mapping, 3 * Page, Async | Invalidate, 0, 0, 0));
+        Assert.Equal(-EINVAL, HostSyscalls.Syscall(SysMsync, (nint)mapping, Page, Async | Sync, 0, 0, 0));
+        Assert.Equal(-EINVAL, HostSyscalls.Syscall(SysMsync, (nint)mapping, Page, 8, 0, 0, 0));
+        Assert.Equal(0, Unmap(mapping + Page, Page));
+        Assert.Equal(-ENOMEM, HostSyscalls.Syscall(SysMsync, (nint)mapping, 3 * Page, Sync, 0, 0, 0));
+        Assert.Equal(0, HostSyscalls.Syscall(SysMsync, (nint)(mapping + Page), 0, Sync, 0, 0, 0));
+        Assert.Equal(0, Unmap(mapping, 3 * Page));
+    }
+
+    // review 4.12: msync with MS_SYNC writes a shared mapping to its file and flushes it to the disk.
+    [Fact]
+    public void MsyncWritesASharedMappingToItsFile()
+    {
+        const int Shared = 1;
+        string path = Path.GetTempFileName();
+        try
+        {
+            File.WriteAllBytes(path, new byte[2 * Page]);
+            long descriptor = Open(path);
+            Assert.True(descriptor >= 0, $"open failed with {descriptor}");
+            long file = HostSyscalls.Syscall(SysMmap, 0, 2 * Page, ReadWrite, Shared, descriptor, 0);
+            Assert.True(file > 0, $"mmap failed with {file}");
+            new Span<byte>((byte*)file, 2 * Page).Fill(0x5a);
+            Assert.Equal(0, HostSyscalls.Syscall(SysMsync, (nint)file, 2 * Page, Sync, 0, 0, 0));
+            Assert.All(File.ReadAllBytes(path), value => Assert.Equal(0x5a, value));
+            Assert.Equal(0, Unmap((byte*)file, 2 * Page));
+            Assert.Equal(0, HostSyscalls.Syscall(SysClose, descriptor, 0, 0, 0, 0, 0));
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    private static long Open(string path)
+    {
+        byte[] name = System.Text.Encoding.UTF8.GetBytes(path + "\0");
+        fixed (byte* bytes = name) return HostSyscalls.Syscall(SysOpenat, -100, (nint)bytes, 2, 0, 0, 0);
     }
 
     // The C library allocator's blocks (__llvmnet_memory_allocate and __llvmnet_memory_free, PF-25).
