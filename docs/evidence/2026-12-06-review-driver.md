@@ -67,4 +67,4 @@ A code review of the toolchain (master `c965333`; the review file is not in the 
 
 ## Tests
 
-The unit tests (207) pass, as do `tests/run.sh driver link-inputs cmake-toolchain driver-reference ext-install aot-offline launcher-identity x86-intrinsics native-kernels system-abi abi-freeze` at the commits that touched them. The PR gate (`tests/run.sh --tag core --tag toolchain --exclude-tag slow`, in a 16 GB memory scope) on the final commit: see below.
+The unit tests (207) pass, as do `tests/run.sh driver link-inputs cmake-toolchain driver-reference ext-install aot-offline launcher-identity x86-intrinsics native-kernels system-abi abi-freeze` at the commits that touched them. The PR gate (`tests/run.sh --tag core --tag toolchain --exclude-tag slow`, in a 16 GB memory scope) passes on `684b8e3`: 123 tests, 0 failures, in 695 s. Its first run, on `18666b2`, failed `jit-validation` alone, which compiles every method uncalled and so bound the NativeAOT import of the optional-kernel fixture's absent library through the method `881fdea` added; `f52f8e5` fixes that.
